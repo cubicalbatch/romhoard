@@ -394,6 +394,26 @@ class TestDetectSystemsFromArchive:
 
         assert result == []
 
+    def test_reports_unidentified_rom_files(self, tmp_path, gba_system):
+        """ROM files no extension or hash identifies are listed without a system."""
+        import zipfile
+        from library.upload import detect_systems_from_archive
+
+        archive_path = tmp_path / "mixed.zip"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("Alpha.gba", b"gba rom data")
+            zf.writestr("Hacks/Beta (Hack).bin", b"unknown rom data")
+            zf.writestr("readme.txt", b"some text")
+            zf.writestr("Nested.zip", b"nested archive")
+
+        with patch("library.upload.identify_system_by_hash", return_value=None):
+            result = detect_systems_from_archive(str(archive_path))
+
+        assert [(name, system) for name, system, _ in result] == [
+            ("Alpha.gba", gba_system),
+            ("Hacks/Beta (Hack).bin", None),
+        ]
+
 
 class TestIdentifyRomByHash:
     """Tests for identify_rom_by_hash function."""
@@ -591,7 +611,7 @@ class TestProcessSingleGameArchive:
         import zipfile
 
         from library.archive import list_archive_contents
-        from library.models import ROM, Setting, UploadJob
+        from library.models import ROM, Setting
         from library.scanner import filter_rom_files_in_archive
         from library.tasks import _process_single_game_archive
 
@@ -616,13 +636,10 @@ class TestProcessSingleGameArchive:
         outer_crc = format(zlib.crc32(archive_path.read_bytes()) & 0xFFFFFFFF, "08x")
         assert outer_crc != member_crc
 
-        job = UploadJob.objects.create()
         result = _process_single_game_archive(
             str(archive_path),
             "Pokemon - Red.zip",
             gba_system,
-            str(library),
-            job,
             rom_files,
             fetch_metadata=False,
         )

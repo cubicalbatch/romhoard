@@ -1046,11 +1046,9 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
     import os
 
     from .archive import is_archive_file
-    from .extensions import get_full_extension, is_archive_extension
     from .upload import (
         check_duplicate,
         detect_system_from_extension,
-        detect_systems_from_archive,
         get_library_root,
         get_upload_job_dir,
         identify_rom_by_hash,
@@ -1086,79 +1084,35 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
             job.current_file = filename
             job.save()
 
-            # Detect system from extension
-            system = detect_system_from_extension(filename)
-
-            # For archives without exclusive extension, look inside
-            if not system and is_archive_file(filename):
-                identified_roms = detect_systems_from_archive(temp_path)
-                if identified_roms:
-                    # Extract and process each ROM individually
-                    for path_in_archive, rom_system, crc32 in identified_roms:
-                        _process_extracted_rom(
-                            temp_path,
-                            path_in_archive,
-                            rom_system,
-                            library_root,
-                            job,
-                            crc32,
-                            fetch_metadata=job.fetch_metadata,
-                        )
-                    # Remove the original archive after processing
-                    os.remove(temp_path)
-                    continue
-                # If nothing identified in archive, fall through to unidentified
-
-            # For regular files, try Hasheous CRC32 lookup
-            if not system:
-                system = identify_rom_by_hash(temp_path)
-
-            if not system:
-                # Still can't identify - queue for user input
-                unidentified.append(
-                    {
-                        "temp_path": temp_path,
-                        "filename": filename,
-                    }
-                )
+            # Archives (never an exclusive extension) are judged by their members
+            if is_archive_file(filename):
+                _process_uploaded_archive(temp_path, filename, job, unidentified)
                 continue
 
-            # Check for duplicate
+            # Exclusive extension first, then Hasheous CRC32 lookup
+            system = detect_system_from_extension(filename) or identify_rom_by_hash(
+                temp_path
+            )
+            if not system:
+                # Still can't identify - queue for user input
+                unidentified.append({"temp_path": temp_path, "filename": filename})
+                continue
+
             if check_duplicate(filename, system):
                 job.games_skipped += 1
                 os.remove(temp_path)
                 job.save()
                 continue
 
-            # Handle archives vs regular files
-            ext = get_full_extension(filename)
-            if is_archive_extension(ext):
-                result = _process_uploaded_archive(
-                    temp_path,
-                    filename,
-                    system,
-                    library_root,
-                    job,
-                    fetch_metadata=job.fetch_metadata,
-                )
-            else:
-                result = _process_uploaded_file(
-                    temp_path,
-                    filename,
-                    system,
-                    library_root,
-                    job,
-                    fetch_metadata=job.fetch_metadata,
-                )
-
-            if result["success"]:
-                job.games_added += result.get("added", 1)
-            else:
-                job.games_failed += 1
-                if result.get("error"):
-                    job.errors = job.errors + [result["error"]]
-
-            job.save()
+            result = _process_uploaded_file(
+                temp_path,
+                filename,
+                system,
+                library_root,
+                job,
+                fetch_metadata=job.fetch_metadata,
+            )
+            _record_upload_result(job, filename, result)
 
         # Handle unidentified files
         if unidentified:
@@ -1272,73 +1226,100 @@ def _process_uploaded_file(
         return {"success": False, "error": str(e)}
 
 
-def _process_uploaded_archive(
-    temp_path: str,
-    filename: str,
-    system,
-    library_root: str,
-    job: UploadJob,
-    fetch_metadata: bool = True,
-) -> dict:
-    """Process an uploaded archive file.
+def _record_upload_result(job: UploadJob, name: str, result: dict) -> None:
+    """Add one processed upload's outcome to the job's counters and errors."""
+    if result["success"]:
+        job.games_added += result.get("added", 0)
+        job.games_skipped += result.get("skipped", 0)
+    else:
+        job.games_failed += 1
+        job.errors = job.errors + [f"{name}: {result['error']}"]
+    job.save()
 
-    If archive contains a single game, keep as-is.
-    If archive contains multiple games, extract and process individually.
+
+def _process_uploaded_archive(
+    temp_path: str, filename: str, job: UploadJob, unidentified: list[dict]
+) -> None:
+    """Import an uploaded .zip/.7z, recording every outcome on the job.
+
+    ROM members identified by exclusive extension or Hasheous CRC are
+    extracted and imported one by one; the archive's other ROM members are
+    extracted next to it and join `unidentified`, waiting for the user's
+    system choice like loose files. An archive without identified members is
+    looked up as a whole by its CRC: a single game stays intact, a multi-game
+    archive is split as above, and an unknown archive waits intact.
     """
     import os
 
     from .archive import list_archive_contents
-    from .scanner import (
-        should_expand_archive,
-        filter_rom_files_in_archive,
+    from .scanner import filter_rom_files_in_archive, should_expand_archive
+    from .upload import (
+        check_duplicate,
+        detect_systems_from_archive,
+        identify_rom_by_hash,
     )
 
     try:
-        contents = list_archive_contents(temp_path)
-        rom_files = filter_rom_files_in_archive(contents, system)
-
-        if not rom_files:
-            os.remove(temp_path)
-            return {
-                "success": False,
-                "error": f"No valid ROM files in archive: {filename}",
-            }
-
-        # Check if archive contains multiple games
-        if should_expand_archive(rom_files, arcade=system.archive_as_rom):
-            # Multiple games - extract and process individually
-            return _process_multi_game_archive(
-                temp_path,
-                filename,
-                system,
-                library_root,
-                job,
-                rom_files,
-                fetch_metadata,
+        members = detect_systems_from_archive(temp_path)
+        if not any(system for _, system, _ in members):
+            system = identify_rom_by_hash(temp_path)
+            if system is None:
+                unidentified.append({"temp_path": temp_path, "filename": filename})
+                return
+            if check_duplicate(filename, system):
+                os.remove(temp_path)
+                _record_upload_result(job, filename, {"success": True, "skipped": 1})
+                return
+            rom_files = filter_rom_files_in_archive(
+                list_archive_contents(temp_path), system
             )
-        else:
-            # Single game - keep archive intact
-            return _process_single_game_archive(
-                temp_path,
-                filename,
-                system,
-                library_root,
-                job,
-                rom_files,
-                fetch_metadata,
-            )
-
+            if not rom_files:
+                os.remove(temp_path)
+                _record_upload_result(
+                    job, filename, {"success": False, "error": "No valid ROM files"}
+                )
+                return
+            if not should_expand_archive(rom_files, arcade=system.archive_as_rom):
+                result = _process_single_game_archive(
+                    temp_path, filename, system, rom_files, job.fetch_metadata
+                )
+                _record_upload_result(job, filename, result)
+                return
+            members = [(item.name, system, item.crc32) for item in rom_files]
     except Exception as e:
         logger.exception(f"Failed to process archive: {filename}")
-        return {"success": False, "error": str(e)}
+        _record_upload_result(job, filename, {"success": False, "error": str(e)})
+        return
+
+    for path_in_archive, system, crc32 in members:
+        if system:
+            result = _process_extracted_rom(
+                temp_path,
+                path_in_archive,
+                system,
+                crc32,
+                fetch_metadata=job.fetch_metadata,
+            )
+            _record_upload_result(job, path_in_archive, result)
+            continue
+        try:
+            member_path = _extract_upload_member(temp_path, path_in_archive)
+        except Exception as e:
+            logger.exception(f"Failed to extract {path_in_archive} from {filename}")
+            _record_upload_result(
+                job, path_in_archive, {"success": False, "error": str(e)}
+            )
+            continue
+        unidentified.append(
+            {"temp_path": member_path, "filename": Path(path_in_archive).name}
+        )
+    os.remove(temp_path)
 
 
 def _process_single_game_archive(
     temp_path: str,
     filename: str,
     system,
-    library_root: str,
-    job: UploadJob,
     rom_files: list,
     fetch_metadata: bool = True,
 ) -> dict:
@@ -1401,117 +1382,59 @@ def _process_single_game_archive(
         return {"success": False, "error": str(e)}
 
 
-def _process_multi_game_archive(
-    temp_path: str,
-    filename: str,
-    system,
-    library_root: str,
-    job: UploadJob,
-    rom_files: list,
-    fetch_metadata: bool = True,
-) -> dict:
-    """Process archive containing multiple games - extract and process individually."""
+def _extract_upload_member(archive_path: str, path_in_archive: str) -> str:
+    """Extract an archive member to a new temp file next to the archive.
+
+    The archive sits in the upload job's temp directory, so a killed worker
+    leaves nothing outside it. The caller owns the returned file.
+
+    Args:
+        archive_path: Path to the uploaded archive
+        path_in_archive: Path of the member inside the archive
+
+    Returns:
+        Path of the extracted file.
+    """
     import os
     import tempfile
-    import shutil
 
-    from .archive import extract_from_archive
-    from .upload import check_duplicate
+    from .archive import extract_file_from_archive
 
-    added = 0
-    skipped = 0
-    errors = []
-
+    with tempfile.NamedTemporaryFile(
+        delete=False,
+        suffix=os.path.basename(path_in_archive),
+        dir=os.path.dirname(archive_path),
+    ) as tmp:
+        temp_path = tmp.name
     try:
-        # Create temp directory for extraction
-        extract_dir = tempfile.mkdtemp()
-
-        try:
-            for rom_info in rom_files:
-                try:
-                    # Extract individual file
-                    extracted_path = os.path.join(
-                        extract_dir, os.path.basename(rom_info.name)
-                    )
-                    extract_from_archive(temp_path, rom_info.name, extracted_path)
-
-                    # Check for duplicate
-                    extracted_filename = os.path.basename(rom_info.name)
-                    if check_duplicate(extracted_filename, system):
-                        os.remove(extracted_path)
-                        skipped += 1
-                        continue
-
-                    # Process as regular file
-                    result = _process_uploaded_file(
-                        extracted_path,
-                        extracted_filename,
-                        system,
-                        library_root,
-                        job,
-                        fetch_metadata=fetch_metadata,
-                    )
-
-                    if result["success"]:
-                        added += result.get("added", 1)
-                    else:
-                        errors.append(result.get("error", "Unknown error"))
-
-                except Exception as e:
-                    errors.append(f"Failed to extract {rom_info.name}: {str(e)}")
-
-        finally:
-            # Clean up extraction directory
-            shutil.rmtree(extract_dir, ignore_errors=True)
-
-        # Remove original archive
-        os.remove(temp_path)
-
-        if errors:
-            return {
-                "success": added > 0,
-                "added": added,
-                "error": "; ".join(errors[:3]),
-            }
-        return {"success": True, "added": added}
-
-    except Exception as e:
-        logger.exception(f"Failed to process multi-game archive: {filename}")
-        return {"success": False, "error": str(e)}
+        extract_file_from_archive(archive_path, path_in_archive, temp_path)
+    except BaseException:
+        Path(temp_path).unlink(missing_ok=True)
+        raise
+    return temp_path
 
 
 def _process_extracted_rom(
     archive_path: str,
     path_in_archive: str,
     system,
-    library_root: str,
-    job: UploadJob,
     crc32: str = "",
     fetch_metadata: bool = True,
 ) -> dict:
-    """Process a ROM extracted from an archive with known system.
-
-    This is used when we've identified the system for files inside an archive
-    (via extension or hash lookup) and need to extract and process each file.
-    The ROM is extracted next to the archive, inside the upload job's temp
-    directory, so a killed worker leaves nothing outside it.
+    """Import one ROM member of an uploaded archive under a known system.
 
     Args:
         archive_path: Path to the archive file
         path_in_archive: Path of the ROM inside the archive
         system: The identified System object
-        library_root: Library root path
-        job: The UploadJob for tracking progress
         crc32: Pre-computed CRC32 from archive headers (optional)
         fetch_metadata: Auto-queue ScreenScraper metadata for new games
 
     Returns:
-        Dict with success status and added count or error message.
+        Dict with success status and added/skipped count or error message.
     """
     import os
-    import tempfile
 
-    from .archive import extract_file_from_archive
     from .parser import parse_rom_filename
     from .scanner import get_or_create_rom_set
     from .upload import check_duplicate, ensure_destination_dir, move_uploaded_file
@@ -1521,17 +1444,11 @@ def _process_extracted_rom(
 
         # Check for duplicate before extracting
         if check_duplicate(filename, system):
-            job.games_skipped += 1
-            job.save()
             return {"success": True, "added": 0, "skipped": 1}
 
-        # Extract to a temp file, which the move consumes on success
-        with tempfile.NamedTemporaryFile(
-            delete=False, suffix=filename, dir=os.path.dirname(archive_path)
-        ) as tmp:
-            temp_path = tmp.name
+        # The move into the library consumes the temp file on success
+        temp_path = _extract_upload_member(archive_path, path_in_archive)
         try:
-            extract_file_from_archive(archive_path, path_in_archive, temp_path)
             dest_dir = ensure_destination_dir(system.slug)
             dest_path = move_uploaded_file(temp_path, dest_dir, filename)
         finally:
@@ -1577,15 +1494,10 @@ def _process_extracted_rom(
                 rom_set.game, use_hasheous=True, fetch_metadata=fetch_metadata
             )
 
-        job.games_added += 1
-        job.save()
-
         return {"success": True, "added": 1}
 
     except Exception as e:
         logger.exception(f"Failed to extract ROM from archive: {path_in_archive}")
-        job.games_failed += 1
-        job.save()
         return {"success": False, "error": str(e)}
 
 

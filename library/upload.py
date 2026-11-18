@@ -390,18 +390,19 @@ def identify_rom_by_hash(file_path: str) -> "System | None":
 
 def detect_systems_from_archive(
     archive_path: str,
-) -> list[tuple[str, "System", str]]:
+) -> list[tuple[str, "System | None", str]]:
     """Detect systems for all ROM files inside an archive.
 
     Examines each file in the archive and attempts to identify its system
     using extension matching first, then Hasheous CRC32 lookup as fallback.
+    Non-ROM extensions and nested archives are not ROM files.
 
     Args:
         archive_path: Path to the archive file (.zip or .7z)
 
     Returns:
-        List of (path_in_archive, system, crc32) for each identified ROM.
-        Files that cannot be identified are not included.
+        List of (path_in_archive, system, crc32) for each ROM file; system is
+        None for files that cannot be identified. Empty for unreadable archives.
     """
     from .models import System
 
@@ -415,7 +416,7 @@ def detect_systems_from_archive(
     all_systems = list(System.objects.all())
     exclusive_map = build_exclusive_extension_map(all_systems)
 
-    identified: list[tuple[str, System, str]] = []
+    roms: list[tuple[str, System | None, str]] = []
 
     for item in contents:
         filename = Path(item.name).name
@@ -453,7 +454,6 @@ def detect_systems_from_archive(
                         system.slug,
                     )
 
-        if system:
-            identified.append((item.name, system, crc32))
+        roms.append((item.name, system, crc32))
 
-    return identified
+    return roms

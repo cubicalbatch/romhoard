@@ -313,7 +313,7 @@ def test_failed_extraction_leaves_no_temp_file(
     with patch(
         "library.upload.ensure_destination_dir", side_effect=OSError("disk full")
     ):
-        result = tasks._process_extracted_rom(str(archive), member, system, "", job)
+        result = tasks._process_extracted_rom(str(archive), member, system)
 
     assert result["success"] is False
     assert list(system_tmp.iterdir()) == []
