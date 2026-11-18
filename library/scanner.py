@@ -5,12 +5,14 @@ Scans directories for ROM files and adds them to the database.
 
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from django.conf import settings
 from django.db import DatabaseError, IntegrityError, models, transaction
+from procrastinate.exceptions import JobAborted
 
 from . import archive as archive_utils
 from .chd import extract_chd_sha1, is_chd_file
@@ -33,6 +35,62 @@ from .parser import (
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Most seconds between progress reports. Each report also lets the callback
+# cancel the scan (run_scan raises JobAborted from it), so this bounds how long
+# a cancelled scan keeps going beyond the file it is working on.
+PROGRESS_INTERVAL_SECONDS = 1.0
+
+
+class ScanProgress:
+    """Scan counters, reported to the scan's progress callback.
+
+    The first report goes out at once, later ones at most every
+    PROGRESS_INTERVAL_SECONDS, at file and archive-member boundaries. The
+    callback may raise JobAborted to cancel the scan: report outside per-file
+    error handlers, or re-raise JobAborted ahead of them, so the abort reaches
+    the caller instead of being logged as a failed file.
+
+    Attributes:
+        files_processed: Files walked plus members of the archives opened
+        roms_found: ROMs added so far
+        images_found: Images found so far
+        current_directory: What the scan is working on
+    """
+
+    def __init__(self, callback: Callable[[dict], None] | None) -> None:
+        self.callback = callback
+        self.files_processed = 0
+        self.roms_found = 0
+        self.images_found = 0
+        self.current_directory = ""
+        self._last_report: float | None = None
+
+    def file_seen(self) -> None:
+        """Count one file or archive member and report if a report is due."""
+        self.files_processed += 1
+        self.report()
+
+    def report(self, force: bool = False) -> None:
+        """Send the counters to the callback when a report is due (or forced)."""
+        if self.callback is None:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_report is not None
+            and now - self._last_report < PROGRESS_INTERVAL_SECONDS
+        ):
+            return
+        self._last_report = now
+        self.callback(
+            {
+                "files_processed": self.files_processed,
+                "roms_found": self.roms_found,
+                "images_found": self.images_found,
+                "current_directory": self.current_directory,
+            }
+        )
 
 
 def get_library_root() -> str:
@@ -810,7 +868,7 @@ def process_archive(
     systems_cache: list,
     exclusive_map: dict,
     seen_paths: set,
-    progress_state: dict | None = None,
+    progress: ScanProgress | None = None,
 ) -> dict:
     """
     Process an archive file, potentially extracting multiple ROMs.
@@ -827,12 +885,8 @@ def process_archive(
         systems_cache: List of all System objects
         exclusive_map: Map of exclusive extensions to systems
         seen_paths: Set of paths seen in scan
-        progress_state: Optional dict for tracking progress with keys:
-            - files_processed: current count (will be incremented)
-            - callback: function to call with progress updates
-            - roms_found: current ROMs found count
-            - images_found: current images found count
-            - current_directory: current directory being scanned
+        progress: Scan progress; each ROM member counts as a processed file
+            and its reports may raise JobAborted to cancel the scan
 
     Returns:
         dict with keys: added, skipped, reclassified, errors, game_ids
@@ -845,6 +899,7 @@ def process_archive(
         "errors": [],
         "game_ids": [],
     }
+    progress = progress or ScanProgress(None)
 
     # List archive contents first (we always open archives now)
     contents: list[archive_utils.ArchiveInfo] | None = None
@@ -899,25 +954,11 @@ def process_archive(
     # Extract just the ArchiveInfo objects for should_expand_archive check
     rom_files = [item for item, _ in regular_files]
 
-    # Helper to update progress for each archive entry processed
-    def update_archive_progress():
-        if progress_state and progress_state.get("callback"):
-            progress_state["files_processed"] += 1
-            progress_state["callback"](
-                {
-                    "files_processed": progress_state["files_processed"],
-                    "roms_found": progress_state.get("roms_found", 0),
-                    "images_found": progress_state.get("images_found", 0),
-                    "current_directory": progress_state.get("current_directory", ""),
-                }
-            )
-
     # Check if we should expand the archive (multiple games)
     if should_expand_archive(rom_files):
         # Multiple games - create individual ROM entries
         for item, system in regular_files:
-            # Update progress for each archive entry
-            update_archive_progress()
+            progress.file_seen()
 
             result = create_archived_rom(
                 archive_path=archive_path,
@@ -932,19 +973,12 @@ def process_archive(
             results["skipped"] += result["skipped"]
             results["reclassified"] += result["reclassified"]
             results["game_ids"].extend(result.get("game_ids", []))
-
-            # Update roms_found in progress_state for next callback
-            if progress_state:
-                progress_state["roms_found"] = (
-                    progress_state.get("roms_found", 0) + result["added"]
-                )
+            progress.roms_found += result["added"]
     else:
         # Single game - create one ROM entry using the first file
         # Still count all files in archive as processed for accurate progress
-        if progress_state:
-            # Count all entries but only create one ROM
-            for _ in regular_files:
-                update_archive_progress()
+        for _ in regular_files:
+            progress.file_seen()
 
         first_item, first_system = regular_files[0]
         result = create_archived_rom(
@@ -961,12 +995,7 @@ def process_archive(
         results["skipped"] += result["skipped"]
         results["reclassified"] += result["reclassified"]
         results["game_ids"].extend(result.get("game_ids", []))
-
-        # Update roms_found in progress_state
-        if progress_state:
-            progress_state["roms_found"] = (
-                progress_state.get("roms_found", 0) + result["added"]
-            )
+        progress.roms_found += result["added"]
 
     return results
 
@@ -1017,7 +1046,9 @@ def scan_directory(
 
     Args:
         base_path: Path to scan recursively
-        progress_callback: Optional callback function to report progress
+        progress_callback: Optional callback receiving progress dicts (see
+            ScanProgress); it may raise JobAborted to cancel the scan, which
+            then propagates before any stored ROM is deleted
         use_hasheous: If True, queue Hasheous naming for new games (runs
             alongside their metadata fetch)
         fetch_metadata: If True, auto-queue ScreenScraper metadata for new games
@@ -1047,15 +1078,7 @@ def scan_directory(
     all_systems = list(System.objects.all())
     exclusive_map = build_extension_map(all_systems)
 
-    # Mutable progress state for tracking across archive processing
-    # This allows process_archive() to update counters and trigger callbacks
-    progress_state = {
-        "files_processed": 0,
-        "roms_found": 0,
-        "images_found": 0,
-        "current_directory": "",
-        "callback": progress_callback,
-    }
+    progress = ScanProgress(progress_callback)
 
     def walk_error(error: OSError) -> None:
         """Record directories os.walk cannot list; their ROMs must survive."""
@@ -1065,24 +1088,13 @@ def scan_directory(
 
     # Walk directory - process ALL files, let detect_system filter
     for root, _dirs, files in os.walk(base_path, onerror=walk_error):
-        current_dir = root  # Track current directory
-        progress_state["current_directory"] = current_dir
+        progress.current_directory = root
         for filename in files:
-            progress_state["files_processed"] += 1
+            # Re-sync live counts (an archive rolled back may have bumped them).
+            progress.roms_found = added
+            progress.images_found = len(collected_images)
+            progress.file_seen()
 
-            # Update progress frequently (every 10 files, and immediately on first file)
-            if progress_callback and (
-                progress_state["files_processed"] == 1
-                or progress_state["files_processed"] % 10 == 0
-            ):
-                progress_callback(
-                    {
-                        "files_processed": progress_state["files_processed"],
-                        "roms_found": added,
-                        "images_found": len(collected_images),
-                        "current_directory": current_dir,
-                    }
-                )
             file_path = os.path.join(root, filename)
             extension = Path(filename).suffix.lower()
 
@@ -1106,10 +1118,6 @@ def scan_directory(
 
             # Handle archives specially - look inside for ROMs
             if extension in COMPRESSED_EXTENSIONS:
-                # Update progress_state with current totals before archive processing
-                progress_state["roms_found"] = added
-                progress_state["images_found"] = len(collected_images)
-
                 try:
                     with transaction.atomic():
                         archive_results = process_archive(
@@ -1117,8 +1125,12 @@ def scan_directory(
                             all_systems,
                             exclusive_map,
                             seen_paths,
-                            progress_state=progress_state,
+                            progress=progress,
                         )
+                except JobAborted:
+                    # Cancelled mid-archive: the savepoint rolled the archive
+                    # back; stop the scan instead of logging a broken archive.
+                    raise
                 except Exception as e:
                     logger.error("Failed to process %s: %s", file_path, e)
                     errors.append(f"Failed to process {file_path}: {e}")
@@ -1242,7 +1254,12 @@ def scan_directory(
             )
 
     # Process collected images - match to games
+    progress.roms_found = added
+    progress.images_found = len(collected_images)
+    progress.current_directory = "(matching images)"
     for img_path, img_filename, img_system in collected_images:
+        progress.report()  # Matching can take long; let a cancel stop it
+
         # Skip if already in database
         if GameImage.objects.filter(file_path=img_path).exists():
             images_skipped += 1
@@ -1279,16 +1296,12 @@ def scan_directory(
             continue
         images_added += 1
 
-    # Final progress update before deleting missing ROMs
-    if progress_callback:
-        progress_callback(
-            {
-                "files_processed": progress_state["files_processed"],
-                "roms_found": added,
-                "images_found": images_added,
-                "current_directory": "(cleaning up)",
-            }
-        )
+    # Final progress update (and last chance to cancel) before deleting
+    # missing ROMs
+    progress.roms_found = added
+    progress.images_found = images_added
+    progress.current_directory = "(cleaning up)"
+    progress.report(force=True)
 
     # Delete stored ROMs this scan did not find as ROMs: files gone from disk,
     # files no longer recognized (e.g. now non-ROM types), and stale members
@@ -1304,7 +1317,7 @@ def scan_directory(
 
     # A path with no files at all is more likely an unmounted drive than a
     # library the user emptied; keep its ROMs rather than wipe them.
-    if progress_state["files_processed"] == 0 and roms_under_path.exists():
+    if progress.files_processed == 0 and roms_under_path.exists():
         message = (
             f"No files found under {base_path}; kept its stored ROMs instead "
             "of deleting them. Is the drive mounted?"

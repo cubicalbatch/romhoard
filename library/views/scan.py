@@ -1,22 +1,29 @@
 """ROM scanning views."""
 
+import logging
 import os
 from pathlib import Path
 
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import CharField, Exists, OuterRef, Q
+from django.db.models.functions import Cast
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 from procrastinate.contrib.django import app as procrastinate_app
+from procrastinate.contrib.django.models import ProcrastinateJob
 
 from ..metadata.screenscraper import screenscraper_available
 from ..queues import enqueue_job
 from ..models import Game, GameImage, ROM, ROMSet, ScanJob, ScanPath
 from ..queues import PRIORITY_LOW
 from ..tasks import run_scan
+
+logger = logging.getLogger(__name__)
+
+ACTIVE_SCAN_STATUSES = (ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING)
 
 
 def _get_path_counts(scan_path):
@@ -73,16 +80,35 @@ def _annotate_saved_paths_with_counts(saved_paths):
     return paths_with_counts
 
 
+def _scan_jobs_context() -> dict:
+    """Active and recent scans, for the scan page and its status poll.
+
+    Active scans are annotated with `cancelling`: the user asked the scan to
+    stop and its worker has not stopped yet (Procrastinate's abort flag is set
+    on the running job).
+    """
+    abort_requested = ProcrastinateJob.objects.annotate(
+        id_text=Cast("id", CharField())
+    ).filter(id_text=OuterRef("task_id"), status="doing", abort_requested=True)
+    return {
+        "active_jobs": ScanJob.objects.filter(status__in=ACTIVE_SCAN_STATUSES).annotate(
+            cancelling=Exists(abort_requested)
+        ),
+        "recent_jobs": ScanJob.objects.filter(
+            status__in=[
+                ScanJob.STATUS_COMPLETED,
+                ScanJob.STATUS_FAILED,
+                ScanJob.STATUS_CANCELLED,
+            ]
+        )[:5],
+    }
+
+
 def scan_form(request):
     """Form to trigger a ROM scan."""
     context = {
         "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all()),
-        "active_jobs": ScanJob.objects.filter(
-            status__in=[ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING]
-        ),
-        "recent_jobs": ScanJob.objects.filter(
-            status__in=[ScanJob.STATUS_COMPLETED, ScanJob.STATUS_FAILED]
-        )[:5],
+        **_scan_jobs_context(),
         "default_path": getattr(settings, "ROM_LIBRARY_ROOT", ""),
         "screenscraper_configured": screenscraper_available(),
     }
@@ -346,39 +372,36 @@ def clear_library(request):
 
 def scan_status(request):
     """HTMX endpoint to poll scan status."""
-    active_jobs = ScanJob.objects.filter(
-        status__in=[ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING]
-    )
-    recent_jobs = ScanJob.objects.filter(
-        status__in=[
-            ScanJob.STATUS_COMPLETED,
-            ScanJob.STATUS_FAILED,
-            ScanJob.STATUS_CANCELLED,
-        ]
-    )[:5]
-
-    context = {
-        "active_jobs": active_jobs,
-        "recent_jobs": recent_jobs,
-    }
-    return render(request, "library/_scan_status.html", context)
+    return render(request, "library/_scan_status.html", _scan_jobs_context())
 
 
 @require_POST
 def cancel_scan_job(request, job_id):
-    """Cancel a scan job."""
+    """Cancel a scan job.
+
+    A pending scan has not started, so it is cancelled at once (Procrastinate
+    drops its queued task). A running scan is only asked to abort: it stays
+    active, shown as cancelling, until its worker stops and run_scan records
+    CANCELLED. Until then the path still counts as busy, so neither the user
+    nor the scheduler can start a second scan of it. A running record whose
+    task cannot be aborted any more (finished, or unknown) is cancelled at once.
+    """
     job = get_object_or_404(ScanJob, pk=job_id)
+    if job.status not in ACTIVE_SCAN_STATUSES:
+        return redirect("library:scan")
 
-    if job.status in [ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING]:
-        # Cancel in Procrastinate
-        try:
-            procrastinate_app.job_manager.cancel_job_by_id(int(job.task_id), abort=True)
-        except (ValueError, Exception):
-            pass  # Job may have already finished
+    try:
+        abort_requested = procrastinate_app.job_manager.cancel_job_by_id(
+            int(job.task_id), abort=True
+        )
+    except Exception as e:
+        logger.warning("Could not cancel task of scan job %s: %s", job.pk, e)
+        abort_requested = False
 
-        # Update Django model
-        job.status = ScanJob.STATUS_CANCELLED
-        job.completed_at = timezone.now()
-        job.save()
+    if job.status == ScanJob.STATUS_PENDING or not abort_requested:
+        # Conditional update: a scan that finished meanwhile keeps its result.
+        ScanJob.objects.filter(pk=job.pk, status__in=ACTIVE_SCAN_STATUSES).update(
+            status=ScanJob.STATUS_CANCELLED, completed_at=timezone.now()
+        )
 
     return redirect("library:scan")

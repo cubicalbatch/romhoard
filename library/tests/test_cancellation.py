@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.db import connection
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -16,6 +17,19 @@ from library.models import (
     System,
     SystemMetadataJob,
 )
+
+
+def procrastinate_scan_job(abort_requested: bool) -> str:
+    """Insert a running Procrastinate scan job and return its ID as task_id."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO procrastinate_jobs "
+            "(queue_name, task_name, status, abort_requested) "
+            "VALUES ('background', 'library.tasks.run_scan', 'doing', %s) "
+            "RETURNING id",
+            [abort_requested],
+        )
+        return str(cursor.fetchone()[0])
 
 
 @pytest.fixture
@@ -61,22 +75,61 @@ class TestCancelScanJob:
         assert job.completed_at is not None
         mock_cancel.assert_called_once_with(123, abort=True)
 
-    def test_cancel_running_scan_job(self, client, db):
-        """Test cancelling a running scan job."""
+    def test_cancel_running_scan_job_waits_for_worker(self, client, db):
+        """A running scan stays active until its worker honors the abort."""
         job = ScanJob.objects.create(
             path="/test/path", task_id="456", status=ScanJob.STATUS_RUNNING
         )
 
         with patch(
-            "library.views.scan.procrastinate_app.job_manager.cancel_job_by_id"
+            "library.views.scan.procrastinate_app.job_manager.cancel_job_by_id",
+            return_value=True,
         ) as mock_cancel:
             response = client.post(reverse("library:cancel_scan_job", args=[job.pk]))
 
         assert response.status_code == 302
 
         job.refresh_from_db()
-        assert job.status == ScanJob.STATUS_CANCELLED
+        # run_scan's JobAborted handler records CANCELLED once the walk stops;
+        # until then the path still counts as busy for new scans.
+        assert job.status == ScanJob.STATUS_RUNNING
+        assert job.completed_at is None
         mock_cancel.assert_called_once_with(456, abort=True)
+
+    def test_cancel_running_scan_job_without_live_task(self, client, db):
+        """A running scan whose task is gone is cancelled right away."""
+        job = ScanJob.objects.create(
+            path="/test/path", task_id="456", status=ScanJob.STATUS_RUNNING
+        )
+
+        with patch(
+            "library.views.scan.procrastinate_app.job_manager.cancel_job_by_id",
+            return_value=False,
+        ):
+            client.post(reverse("library:cancel_scan_job", args=[job.pk]))
+
+        job.refresh_from_db()
+        assert job.status == ScanJob.STATUS_CANCELLED
+        assert job.completed_at is not None
+
+    def test_cancel_keeps_result_of_scan_that_just_finished(self, client, db):
+        """A scan completing while the cancel request runs keeps its result."""
+        job = ScanJob.objects.create(
+            path="/test/path", task_id="456", status=ScanJob.STATUS_RUNNING
+        )
+
+        def finish_first(task_id, abort):
+            ScanJob.objects.filter(pk=job.pk).update(status=ScanJob.STATUS_COMPLETED)
+            return False  # Procrastinate job is no longer cancellable
+
+        with patch(
+            "library.views.scan.procrastinate_app.job_manager.cancel_job_by_id",
+            side_effect=finish_first,
+        ):
+            client.post(reverse("library:cancel_scan_job", args=[job.pk]))
+
+        job.refresh_from_db()
+        assert job.status == ScanJob.STATUS_COMPLETED
 
     def test_cancel_already_completed_job_no_change(self, client, db):
         """Test that cancelling an already completed job doesn't change it."""
@@ -337,6 +390,49 @@ class TestScanStatusView:
 
         assert response.status_code == 200
         assert b"cancelled" in response.content.lower()
+
+    @pytest.mark.parametrize("url_name", ["library:scan_status", "library:scan"])
+    def test_running_scan_shows_cancelling_after_abort_request(
+        self, client, db, url_name
+    ):
+        """A scan asked to stop shows as cancelling, without a Cancel button."""
+        job = ScanJob.objects.create(
+            path="/roms/stopping",
+            task_id=procrastinate_scan_job(abort_requested=True),
+            status=ScanJob.STATUS_RUNNING,
+        )
+
+        content = client.get(reverse(url_name)).content.decode()
+
+        assert "Cancelling" in content
+        assert reverse("library:cancel_scan_job", args=[job.pk]) not in content
+
+    @pytest.mark.parametrize("url_name", ["library:scan_status", "library:scan"])
+    def test_running_scan_offers_cancel(self, client, db, url_name):
+        """A scan nobody asked to stop keeps its Cancel button."""
+        job = ScanJob.objects.create(
+            path="/roms/busy",
+            task_id=procrastinate_scan_job(abort_requested=False),
+            status=ScanJob.STATUS_RUNNING,
+        )
+
+        content = client.get(reverse(url_name)).content.decode()
+
+        assert "Cancelling" not in content
+        assert reverse("library:cancel_scan_job", args=[job.pk]) in content
+
+    def test_scan_page_lists_cancelled_scans(self, client, db):
+        """The scan page shows cancelled scans with the other recent ones."""
+        ScanJob.objects.create(
+            path="/roms/cancelled-earlier",
+            task_id="124",
+            status=ScanJob.STATUS_CANCELLED,
+            completed_at=timezone.now(),
+        )
+
+        response = client.get(reverse("library:scan"))
+
+        assert "/roms/cancelled-earlier" in response.content.decode()
 
 
 class TestSystemMetadataStatusView:

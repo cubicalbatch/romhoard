@@ -24,7 +24,7 @@
                 <div class="min-w-0 flex-1">
                     <div class="font-medium text-[var(--color-text)] break-all">{{ job.path }}</div>
                     <div class="text-base text-[var(--color-text-muted)]">
-                        Status: <span class="capitalize {% if job.status == 'running' %}text-[var(--color-primary)]{% else %}text-yellow-600{% endif %}">{{ job.status }}</span>
+                        Status: {% if job.cancelling %}<span class="text-yellow-600">Cancelling&hellip;</span>{% else %}<span class="capitalize {% if job.status == 'running' %}text-[var(--color-primary)]{% else %}text-yellow-600{% endif %}">{{ job.status }}</span>{% endif %}
                         {% if job.running_duration %}
                         - Running for {{ job.running_duration|format_duration }}
                         {% elif job.started_at %}
@@ -32,12 +32,18 @@
                         {% endif %}
                     </div>
                 </div>
+                {% if job.cancelling %}
+                <button type="button" class="retro-btn retro-btn-danger retro-btn-sm flex-shrink-0" disabled>
+                    Cancelling&hellip;
+                </button>
+                {% else %}
                 <form method="post" action="{% url 'library:cancel_scan_job' job.pk %}" class="flex-shrink-0">
                     {% csrf_token %}
                     <button type="submit" class="retro-btn retro-btn-danger retro-btn-sm">
                         Cancel
                     </button>
                 </form>
+                {% endif %}
             </div>
 
             {% if job.status == 'running' %}
