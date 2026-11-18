@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from django.contrib import messages
+from django.db import transaction
 from django.db.models import Count
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -563,6 +564,12 @@ def cancel_metadata_batch(request, batch_id):
     """Cancel all pending jobs in a metadata batch."""
     batch = get_object_or_404(MetadataBatch, pk=batch_id)
 
+    # Mark the batch first: a producer still queueing stops, and any job it
+    # creates meanwhile aborts when a worker picks it up.
+    batch.status = MetadataBatch.STATUS_CANCELLED
+    batch.completed_at = timezone.now()
+    batch.save()
+
     # Cancel pending jobs in Procrastinate and mark in Django
     pending_jobs = batch.jobs.filter(status=MetadataJob.STATUS_PENDING)
     for job in pending_jobs:
@@ -584,11 +591,6 @@ def cancel_metadata_batch(request, batch_id):
             procrastinate_app.job_manager.cancel_job_by_id(int(job.task_id), abort=True)
         except (ValueError, Exception):
             pass  # Job may have already finished
-
-    # Update batch status
-    batch.status = MetadataBatch.STATUS_CANCELLED
-    batch.completed_at = timezone.now()
-    batch.save()
 
     return redirect("library:metadata")
 
@@ -654,21 +656,29 @@ def cancel_system_metadata_job(request, job_id):
 
 @require_POST
 def fetch_game_metadata(request, pk):
-    """Fetch metadata for a single game."""
-    from ..queues import PRIORITY_HIGH
+    """Fetch (or refresh) metadata for a single game.
+
+    A game keeps at most one active job: clicking again, or clicking while a
+    scan's job still waits, reuses that job instead of spending ScreenScraper
+    quota twice. A waiting job moves up to high priority (user is viewing
+    this game).
+    """
+    from ..queues import PRIORITY_HIGH, raise_priority
     from ..tasks import run_metadata_job_for_game
 
-    game = get_object_or_404(Game, pk=pk)
-
-    # Create job for single game (no batch)
-    job = MetadataJob.objects.create(task_id=None, game=game)
-
-    # Enqueue task with high priority (user is viewing this game)
-    enqueue_job(
-        job,
-        run_metadata_job_for_game.configure(priority=PRIORITY_HIGH),
-        metadata_job_id=job.pk,
-    )
+    with transaction.atomic():
+        # Lock the game so a double-click cannot create two jobs
+        game = get_object_or_404(Game.objects.select_for_update(), pk=pk)
+        job = game.metadata_jobs.filter(status__in=MetadataJob.ACTIVE_STATUSES).first()
+        if job:
+            raise_priority(job, PRIORITY_HIGH)
+        else:
+            job = MetadataJob.objects.create(task_id=None, game=game)
+            enqueue_job(
+                job,
+                run_metadata_job_for_game.configure(priority=PRIORITY_HIGH),
+                metadata_job_id=job.pk,
+            )
 
     # Return partial for HTMX requests
     if request.headers.get("HX-Request"):

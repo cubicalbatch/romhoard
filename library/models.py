@@ -871,6 +871,8 @@ class MetadataJob(models.Model):
         (STATUS_FAILED, "Failed"),
         (STATUS_CANCELLED, "Cancelled"),
     ]
+    # Statuses of a job that is queued or running; a game gets at most one.
+    ACTIVE_STATUSES = (STATUS_PENDING, STATUS_RUNNING)
 
     task_id = models.CharField(max_length=64, unique=True, null=True)
     status = models.CharField(

@@ -37,3 +37,21 @@ def enqueue_job(job, task, **task_kwargs) -> int:
         type(job).objects.filter(pk=job.pk).update(task_id=str(task_id))
     job.task_id = str(task_id)
     return task_id
+
+
+def raise_priority(job, priority: int) -> None:
+    """Move a job's waiting task up to at least `priority`.
+
+    Workers pick the highest-priority waiting task first, so this lets a job
+    queued in bulk run next. A task a worker already claimed is left alone.
+    """
+    from django.db import connection
+
+    if not job.task_id:
+        return
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE procrastinate_jobs SET priority = %s "
+            "WHERE id = %s AND status = 'todo' AND priority < %s",
+            [priority, int(job.task_id), priority],
+        )

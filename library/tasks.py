@@ -74,8 +74,7 @@ def metadata_skip_reason(game: Game) -> str | None:
     if not game.system.screenscraper_id:
         return "system has no SS ID"
     if MetadataJob.objects.filter(
-        game=game,
-        status__in=[MetadataJob.STATUS_PENDING, MetadataJob.STATUS_RUNNING],
+        game=game, status__in=MetadataJob.ACTIVE_STATUSES
     ).exists():
         return "job already pending"
     return None
@@ -391,12 +390,18 @@ def run_send_upload(context: job_context.JobContext, send_job_id: int) -> dict:
         raise
 
 
+# Games queued by queue_metadata_batch between checks for a cancelled batch
+BATCH_CANCEL_CHECK_INTERVAL = 50
+
+
 @app.task(queue=QUEUE_USER_ACTIONS)
 def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
     """Queue metadata jobs for all games in a batch.
 
     This task runs quickly and creates individual MetadataJob records
     for each game needing metadata, then defers the actual fetch tasks.
+    Games that already have a pending or running job (e.g. queued by a scan)
+    are skipped. Queueing stops once the user cancels the batch.
 
     Args:
         batch_id: ID of the MetadataBatch record
@@ -417,7 +422,9 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
         return {"jobs_queued": 0, "skipped": "no credentials"}
 
     # Get games without metadata, filtered by system if specified
-    games = Game.objects.filter(metadata_updated_at__isnull=True)
+    games = Game.objects.filter(metadata_updated_at__isnull=True).exclude(
+        metadata_jobs__status__in=MetadataJob.ACTIVE_STATUSES
+    )
     if batch.system_slug:
         games = games.filter(system__slug=batch.system_slug)
 
@@ -428,6 +435,8 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
 
     job_count = 0
     for game in games:
+        if job_count % BATCH_CANCEL_CHECK_INTERVAL == 0 and _batch_cancelled(batch_id):
+            break
         job = MetadataJob.objects.create(
             task_id=None,
             batch=batch,
@@ -446,7 +455,12 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
     # their timestamps and a user's cancellation, then check current jobs.
     with transaction.atomic():
         batch = MetadataBatch.objects.select_for_update().get(pk=batch_id)
-        if batch.status != MetadataBatch.STATUS_CANCELLED:
+        if batch.status == MetadataBatch.STATUS_CANCELLED:
+            # Jobs created after the cancel (before the next check) must not run.
+            batch.jobs.filter(status=MetadataJob.STATUS_PENDING).update(
+                status=MetadataJob.STATUS_CANCELLED, completed_at=timezone.now()
+            )
+        else:
             batch.status = (
                 MetadataBatch.STATUS_RUNNING
                 if batch.started_at
@@ -470,14 +484,23 @@ def run_metadata_job_for_game(
     )
 
     try:
-        job = MetadataJob.objects.get(pk=metadata_job_id)
+        job = MetadataJob.objects.select_related("batch").get(pk=metadata_job_id)
     except MetadataJob.DoesNotExist:
-        # Job was deleted (parent game or batch was removed) - nothing to do
+        # Job was deleted with its game or batch. A rescan deleting the game
+        # may have removed the last job a batch was waiting for.
         logger.info(f"MetadataJob {metadata_job_id} no longer exists, skipping")
+        complete_finished_batches()
         return {"status": "skipped", "reason": "job_deleted"}
 
-    # Check if already cancelled before starting
-    if context.should_abort() or job.status == MetadataJob.STATUS_CANCELLED:
+    # Check if already cancelled (the job or its whole batch) before starting
+    batch_cancelled = (
+        job.batch is not None and job.batch.status == MetadataBatch.STATUS_CANCELLED
+    )
+    if (
+        context.should_abort()
+        or job.status == MetadataJob.STATUS_CANCELLED
+        or batch_cancelled
+    ):
         job.status = MetadataJob.STATUS_CANCELLED
         job.completed_at = timezone.now()
         job.save()
@@ -506,6 +529,7 @@ def run_metadata_job_for_game(
             f"Game for MetadataJob {metadata_job_id} no longer exists, skipping"
         )
         job.delete()
+        _check_batch_completion(job.batch)
         return {"status": "skipped", "reason": "game_deleted"}
     try:
         # Try to match and fetch metadata
@@ -595,12 +619,29 @@ def _check_batch_completion(batch):
             MetadataBatch.STATUS_RUNNING,
         }:
             return
-        if not batch.jobs.filter(
-            status__in=[MetadataJob.STATUS_PENDING, MetadataJob.STATUS_RUNNING]
-        ).exists():
+        if not batch.jobs.filter(status__in=MetadataJob.ACTIVE_STATUSES).exists():
             batch.status = MetadataBatch.STATUS_COMPLETED
             batch.completed_at = timezone.now()
             batch.save(update_fields=["status", "completed_at"])
+
+
+def complete_finished_batches() -> None:
+    """Complete every pending or running batch that has no active job left.
+
+    Jobs can end without running to their completion check: deleted with
+    their game, or failed by orphan cleanup after their worker died.
+    """
+    for batch in MetadataBatch.objects.filter(
+        status__in=[MetadataBatch.STATUS_PENDING, MetadataBatch.STATUS_RUNNING]
+    ):
+        _check_batch_completion(batch)
+
+
+def _batch_cancelled(batch_id: int) -> bool:
+    """Return whether the user cancelled the batch."""
+    return MetadataBatch.objects.filter(
+        pk=batch_id, status=MetadataBatch.STATUS_CANCELLED
+    ).exists()
 
 
 def _trigger_cover_for_collections_if_done(game: Game) -> None:
@@ -1608,7 +1649,9 @@ def cleanup_orphaned_jobs(timestamp) -> dict:
     """Fail job records whose worker died (crash, OOM kill, container stop)."""
     from .job_cleanup import mark_orphaned_jobs
 
-    return {"failed": mark_orphaned_jobs()}
+    failed = mark_orphaned_jobs()
+    complete_finished_batches()
+    return {"failed": failed}
 
 
 @app.periodic(cron="*/10 * * * *")
