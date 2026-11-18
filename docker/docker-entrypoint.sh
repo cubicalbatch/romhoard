@@ -29,6 +29,14 @@ conn.close()
     echo "Database is ready!"
 }
 
+# Queue a rescan when the scanner's classification rules changed since the
+# last start. Best effort: a failure must not keep the app from starting.
+check_scanner_rules() {
+    echo "Checking scanner rules..."
+    python manage.py rescan_if_rules_changed \
+        || echo "Scanner rules check failed; starting without a rescan" >&2
+}
+
 case "$1" in
     all)
         wait_for_db
@@ -36,6 +44,7 @@ case "$1" in
         python manage.py migrate --no-input
         echo "Syncing system definitions..."
         python manage.py sync_systems
+        check_scanner_rules
         echo "Syncing device presets..."
         python manage.py sync_presets
         echo "Starting supervisord..."
@@ -47,6 +56,7 @@ case "$1" in
         python manage.py migrate --no-input
         echo "Syncing system definitions..."
         python manage.py sync_systems
+        check_scanner_rules
         echo "Syncing device presets..."
         python manage.py sync_presets
         echo "Starting Gunicorn server..."

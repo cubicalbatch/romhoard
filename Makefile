@@ -1,11 +1,11 @@
 .PHONY: dev dev-proxy workers workers-proxy proxy hasheous-proxy
 
 dev:
-	bash -c 'source .env && mkdir -p data/logs && LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py migrate && uv run python manage.py runserver 0.0.0.0:4567'
+	bash -c 'source .env && mkdir -p data/logs && LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py migrate && uv run python manage.py sync_systems && { LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py rescan_if_rules_changed || true; } && uv run python manage.py runserver 0.0.0.0:4567'
 
 # Same as dev, with ScreenScraper and Hasheous calls routed through the local caching proxies.
 dev-proxy:
-	bash -c 'source .env && export SCREENSCRAPER_API_BASE=http://127.0.0.1:8765/api2/ HASHEOUS_API_BASE=http://127.0.0.1:8766/api/v1/ && mkdir -p data/logs && LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py migrate && uv run python manage.py runserver 0.0.0.0:4567'
+	bash -c 'source .env && export SCREENSCRAPER_API_BASE=http://127.0.0.1:8765/api2/ HASHEOUS_API_BASE=http://127.0.0.1:8766/api/v1/ && mkdir -p data/logs && LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py migrate && uv run python manage.py sync_systems && { LOG_FILE=$$PWD/data/logs/server.log uv run python manage.py rescan_if_rules_changed || true; } && uv run python manage.py runserver 0.0.0.0:4567'
 
 workers:
 	bash -c 'source .env && trap "kill 0" EXIT SIGTERM SIGINT; uv run manage.py worker --queues=user_actions --concurrency=2 & uv run manage.py worker --queues=background,metadata --concurrency=8 & uv run manage.py worker --queues=identification --concurrency=1 & wait'

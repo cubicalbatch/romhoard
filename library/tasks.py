@@ -1501,6 +1501,41 @@ def _process_extracted_rom(
         return {"success": False, "error": str(e)}
 
 
+# ScanJob statuses of a scan that has yet to finish
+ACTIVE_SCAN_STATUSES = (ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING)
+
+
+def queue_path_scan(scan_path: ScanPath, priority: int) -> ScanJob | None:
+    """Queue a scan of a saved path with its saved options.
+
+    Args:
+        scan_path: Saved path; its use_hasheous and fetch_metadata settings
+            apply to the scan
+        priority: Procrastinate priority of the scan task
+
+    Returns:
+        The queued ScanJob, or None when the path already has a pending or
+        running scan.
+    """
+    if ScanJob.objects.filter(
+        path=scan_path.path, status__in=ACTIVE_SCAN_STATUSES
+    ).exists():
+        return None
+
+    scan_job = ScanJob.objects.create(
+        path=scan_path.path,
+        use_hasheous=scan_path.use_hasheous,
+        fetch_metadata=scan_path.fetch_metadata,
+        task_id=None,
+    )
+    enqueue_job(
+        scan_job,
+        run_scan.configure(priority=priority),
+        scan_job_id=scan_job.pk,
+    )
+    return scan_job
+
+
 @app.periodic(cron="*/10 * * * *")
 @app.task(queue=QUEUE_BACKGROUND, queueing_lock="scan_scheduler")
 def check_scheduled_scans(timestamp) -> dict:
@@ -1518,32 +1553,12 @@ def check_scheduled_scans(timestamp) -> dict:
         if not scan_path.is_due_for_scan():
             continue
 
-        # Check if there's already an active scan for this path
-        active_scan = ScanJob.objects.filter(
-            path=scan_path.path,
-            status__in=[ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING],
-        ).exists()
-
-        if active_scan:
+        # Same priority as user-initiated scans
+        if queue_path_scan(scan_path, priority=PRIORITY_LOW) is None:
             logger.debug(
                 f"Skipping scheduled scan for {scan_path.path}: scan already active"
             )
             continue
-
-        # Create ScanJob and enqueue task
-        scan_job = ScanJob.objects.create(
-            path=scan_path.path,
-            use_hasheous=scan_path.use_hasheous,
-            fetch_metadata=scan_path.fetch_metadata,
-            task_id=None,
-        )
-
-        # Use same priority as user-initiated scans
-        enqueue_job(
-            scan_job,
-            run_scan.configure(priority=PRIORITY_LOW),
-            scan_job_id=scan_job.pk,
-        )
 
         logger.info(f"Triggered scheduled scan for {scan_path.path}")
         scans_triggered += 1

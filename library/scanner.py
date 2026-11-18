@@ -3,6 +3,8 @@
 Scans directories for ROM files and adds them to the database.
 """
 
+import hashlib
+import json
 import os
 import re
 import time
@@ -23,6 +25,8 @@ from .extensions import (
     is_acceptable_extension,
     is_compound_rom_extension,
     is_non_rom_extension,
+    load_non_rom_extensions,
+    load_non_rom_filenames,
     COMPRESSED_EXTENSIONS,
     IMAGE_EXTENSIONS,
 )
@@ -32,6 +36,7 @@ from .parser import (
     get_switch_content_info,
     parse_rom_filename,
 )
+from .system_loader import get_systems_config
 import logging
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,28 @@ PROGRESS_INTERVAL_SECONDS = 1.0
 # ("bios.bin", "bios7.bin", "bios_CD_U.bin"), No-Intro names with a "[BIOS]"
 # tag. A following letter means a title such as "BioShock" or "Biosphere".
 BIOS_FILENAME_PATTERN = re.compile(r"bios(?![a-z])|\[bios\]", re.IGNORECASE)
+
+# Version of the scanner's classification code: which files are imported as
+# ROMs, and under which system. Bump it when a change to this module or to
+# library/extensions.py changes that outcome for files already on disk (e.g.
+# the BIOS name rule). Each container start compares
+# classification_rules_fingerprint() with the one last applied and, when they
+# differ, rescans every saved path (manage.py rescan_if_rules_changed).
+# Edits to systems.json and non_rom_extensions.json need no bump.
+SCANNER_RULES_VERSION = 1
+
+# systems.json fields the scanner classifies with, and the value an entry
+# that omits one gets (as sync_systems fills it in). The name counts because
+# the scanner walks systems in name order (System.Meta.ordering), which
+# settles an exclusive extension two systems both claim.
+CLASSIFICATION_SYSTEM_FIELDS = {
+    "slug": "",
+    "name": "",
+    "extensions": [],
+    "exclusive_extensions": [],
+    "folder_names": [],
+    "archive_as_rom": False,
+}
 
 
 class ScanProgress:
@@ -96,6 +123,42 @@ class ScanProgress:
                 "current_directory": self.current_directory,
             }
         )
+
+
+def _classification_fields(system: dict) -> dict:
+    """Return a systems.json entry's CLASSIFICATION_SYSTEM_FIELDS, lists sorted."""
+    fields = {}
+    for name, default in CLASSIFICATION_SYSTEM_FIELDS.items():
+        value = system.get(name, default)
+        fields[name] = sorted(value) if isinstance(value, list) else value
+    return fields
+
+
+def classification_rules_fingerprint() -> str:
+    """Hash every input that decides which files a scan imports, and where.
+
+    Covers SCANNER_RULES_VERSION, the CLASSIFICATION_SYSTEM_FIELDS of each
+    systems.json entry, and the non-ROM extension and filename lists. Fields
+    detection ignores (screenscraper_ids, skip_checksum), the order of
+    entries and the order within their lists are left out: none of them
+    changes a scan's result.
+
+    Returns:
+        Hex SHA-256 digest; an unchanged digest means a rescan would classify
+        every file the way the last one did.
+    """
+    systems = sorted(
+        (_classification_fields(system) for system in get_systems_config()),
+        key=lambda system: system["slug"],
+    )
+    rules = {
+        "version": SCANNER_RULES_VERSION,
+        "systems": systems,
+        "non_rom_extensions": sorted(load_non_rom_extensions()),
+        "non_rom_filenames": sorted(load_non_rom_filenames()),
+    }
+    encoded = json.dumps(rules, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def get_library_root() -> str:
