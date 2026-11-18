@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 # a cancelled scan keeps going beyond the file it is working on.
 PROGRESS_INTERVAL_SECONDS = 1.0
 
+# BIOS file names: emulator names start with "bios" plus a non-letter
+# ("bios.bin", "bios7.bin", "bios_CD_U.bin"), No-Intro names with a "[BIOS]"
+# tag. A following letter means a title such as "BioShock" or "Biosphere".
+BIOS_FILENAME_PATTERN = re.compile(r"bios(?![a-z])|\[bios\]", re.IGNORECASE)
+
 
 class ScanProgress:
     """Scan counters, reported to the scan's progress callback.
@@ -140,6 +145,9 @@ def is_bios_file(filename: str, file_path: str) -> bool:
     """
     Check if a file is a BIOS file based on filename or path.
 
+    A file is BIOS when its name matches BIOS_FILENAME_PATTERN (so
+    "BioShock (USA).iso" is a game) or any folder in its path is "bios".
+
     Args:
         filename: The file name (e.g., "bios.bin")
         file_path: The full file path (e.g., "/roms/snes/bios/bios.bin")
@@ -147,8 +155,7 @@ def is_bios_file(filename: str, file_path: str) -> bool:
     Returns:
         True if the file is a BIOS file, False otherwise
     """
-    # Check if filename starts with "bios" (case-insensitive)
-    if filename.lower().startswith("bios"):
+    if BIOS_FILENAME_PATTERN.match(filename):
         return True
 
     # Check if any directory component in the path is "bios" (case-insensitive)

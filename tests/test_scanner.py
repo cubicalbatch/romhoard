@@ -28,11 +28,32 @@ class TestIsBiosFile:
     @pytest.mark.parametrize(
         "filename,path,expected",
         [
-            # Filename starts with "bios" (various cases)
+            # Filename starts with "bios" not followed by a letter (various
+            # cases), as emulator BIOS names do
             ("bios.bin", "/roms/snes/bios.bin", True),
             ("BIOS.bin", "/roms/snes/BIOS.bin", True),
+            ("BIOS.BIN", "/roms/snes/BIOS.BIN", True),
             ("Bios.bin", "/roms/snes/Bios.bin", True),
             ("bios_ps2.bin", "/roms/ps2/bios_ps2.bin", True),
+            ("bios7.bin", "/roms/nds/bios7.bin", True),
+            ("bios9.bin", "/roms/nds/bios9.bin", True),
+            ("bios_CD_U.bin", "/roms/segacd/bios_CD_U.bin", True),
+            ("bios.gg", "/roms/gg/bios.gg", True),
+            ("bios.min", "/roms/pokemini/bios.min", True),
+            ("bios-something.rom", "/roms/msx/bios-something.rom", True),
+            ("bios (USA).bin", "/roms/psx/bios (USA).bin", True),
+            # No-Intro names BIOS dumps with a leading "[BIOS]" tag
+            (
+                "[BIOS] Game Boy Advance (World).gba",
+                "/roms/gba/[BIOS] Game Boy Advance (World).gba",
+                True,
+            ),
+            (
+                "[BIOS] SNK Neo Geo Pocket (Japan, Europe) (En,Ja).ngp",
+                "/roms/ngp/[BIOS] SNK Neo Geo Pocket (Japan, Europe) (En,Ja).ngp",
+                True,
+            ),
+            ("[bios] Something.zip", "/roms/psx/[bios] Something.zip", True),
             # Path contains "bios" directory (various cases)
             ("system.dat", "/roms/snes/bios/system.dat", True),
             ("system.dat", "/roms/snes/BIOS/system.dat", True),
@@ -42,6 +63,17 @@ class TestIsBiosFile:
             ("Super Mario World.sfc", "/roms/snes/Super Mario World.sfc", False),
             ("symbios.gba", "/roms/gba/symbios.gba", False),  # bios in middle
             ("game.rom", "/roms/mybiosfiles/game.rom", False),  # not exact match
+            # Titles that merely start with the letters "bios"
+            (
+                "BioShock - The Collection [01004A400C320000].nsp",
+                "/roms/Switch/BioShock - The Collection [01004A400C320000].nsp",
+                False,
+            ),
+            ("BioShock (USA).iso", "/roms/PS3/BioShock (USA).iso", False),
+            ("BIOSHOCK 2 (USA).iso", "/roms/XBOX360/BIOSHOCK 2 (USA).iso", False),
+            ("BioShock 2.zip", "/roms/PS3/BioShock 2.zip", False),
+            ("Bioshock Infinite.iso", "/roms/PS3/Bioshock Infinite.iso", False),
+            ("Biosphere (Europe).iso", "/roms/PS2/Biosphere (Europe).iso", False),
         ],
     )
     def test_bios_detection(self, filename, path, expected):
@@ -313,9 +345,7 @@ def test_scan_accepts_long_revision(tmp_path, gba_system):
     rom_path = tmp_path / f"Long Revision ({revision}).gba"
     rom_path.write_bytes(b"rom")
 
-    result = scan_directory(
-        str(tmp_path), use_hasheous=False, fetch_metadata=False
-    )
+    result = scan_directory(str(tmp_path), use_hasheous=False, fetch_metadata=False)
 
     assert result["added"] == 1
     assert ROM.objects.get(file_path=str(rom_path)).rom_set.revision == revision

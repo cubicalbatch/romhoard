@@ -1578,6 +1578,92 @@ class TestRescanReconciliation(TestCase):
         self.assertEqual(ROM.objects.get().pk, rom_pk)
 
 
+class TestBiosFileScan(TestCase):
+    """Only real BIOS dumps are skipped, not games whose title starts "Bios"."""
+
+    def setUp(self):
+        import tempfile
+
+        sync_systems()
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.rom_library = self.temp_dir / "roms"
+        self.rom_library.mkdir(parents=True)
+        ROM.objects.all().delete()
+        Game.objects.all().delete()
+        ROMSet.objects.all().delete()
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _write(self, relative_path: str) -> Path:
+        """Create a small fake ROM file under the library."""
+        path = self.rom_library / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fake rom data")
+        return path
+
+    def test_bioshock_titles_import_and_bios_dumps_do_not(self):
+        """BioShock-style titles are games; emulator and No-Intro BIOS are not."""
+        import zipfile
+
+        games = {
+            "Switch/BioShock - The Collection [01004A400C320000].nsp": "switch",
+            "Switch/bioshock remastered.nsp": "switch",
+            "PS3/BioShock (USA).iso": "ps3",
+            "PS3/Bioshock Infinite (USA).iso": "ps3",
+            "XBOX360/BIOSHOCK 2 (USA).iso": "xbox360",
+            "PS2/Biosphere (Europe).iso": "ps2",
+        }
+        for relative_path in games:
+            self._write(relative_path)
+        archive = self.rom_library / "PS3" / "BioShock 2 (USA).zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("BioShock 2 (USA).iso", b"fake iso")
+        # Each would be imported as a game if not recognized as BIOS
+        for relative_path in (
+            "Sega CD/bios_CD_U.bin",
+            "Game Gear/bios.gg",
+            "Pokemon Mini/bios.min",
+            "SMS/bios_E.sms",
+            "GBA/[BIOS] Game Boy Advance (World).gba",
+            "PS2/BIOS/scph39001.bin",
+        ):
+            self._write(relative_path)
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["errors"], [])
+        stored = dict(
+            ROM.objects.values_list("file_path", "rom_set__game__system__slug")
+        )
+        expected = {str(self.rom_library / path): slug for path, slug in games.items()}
+        expected[f"{archive}!BioShock 2 (USA).iso"] = "ps3"
+        self.assertEqual(stored, expected)
+
+    def test_rescan_keeps_stored_bioshock_rom(self):
+        """A BioShock ROM stored by an upload survives the next rescan."""
+        rom_file = self._write("ps3/BioShock (USA).iso")
+        game = Game.objects.create(
+            name="BioShock", system=System.objects.get(slug="ps3")
+        )
+        rom_set = ROMSet.objects.create(game=game, region="USA")
+        ROM.objects.create(
+            rom_set=rom_set,
+            file_path=str(rom_file),
+            file_name=rom_file.name,
+            file_size=rom_file.stat().st_size,
+        )
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["deleted_roms"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertTrue(Game.objects.filter(pk=game.pk).exists())
+        self.assertEqual(ROM.objects.get().file_path, str(rom_file))
+
+
 class TestMissingScanPath(TestCase):
     """A scan path that does not exist reports the problem with a full result."""
 
