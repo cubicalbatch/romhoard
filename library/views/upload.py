@@ -259,11 +259,14 @@ def resolve_unidentified(request, job_id: int):
         return JsonResponse({"error": "Unknown system selected"}, status=400)
 
     # Atomically claim the job; a concurrent request must not process it twice.
+    # Dropping the finished worker task's ID marks the job as processed inline,
+    # so the orphan sweep does not take this request for a dead worker.
     if not UploadJob.objects.filter(
         pk=job.pk, status=UploadJob.STATUS_AWAITING_INPUT
-    ).update(status=UploadJob.STATUS_PROCESSING):
+    ).update(status=UploadJob.STATUS_PROCESSING, task_id=""):
         return JsonResponse({"error": "Job is already being processed"}, status=409)
     job.status = UploadJob.STATUS_PROCESSING
+    job.task_id = ""
 
     processed_count = 0
     for item in job.unidentified_files:

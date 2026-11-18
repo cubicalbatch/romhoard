@@ -575,3 +575,34 @@ class TestCoverSignal:
         """Test collection deletion with no cover path set."""
         # Should not raise
         collection.delete()
+
+
+class TestGenerateCoversCommand:
+    """Test the generate_covers management command."""
+
+    def test_stores_the_published_task_id(self, collection):
+        """The job's task_id must be the Procrastinate job it publishes.
+
+        The orphan sweep fails a RUNNING CoverJob whose task_id no live
+        worker runs, so a made-up ID would fail every running cover.
+        """
+        from io import StringIO
+        from unittest.mock import patch
+
+        from django.core.management import call_command
+        from django.db import connection
+
+        with patch.object(
+            Collection, "get_sample_covers", return_value=[{"game": None}]
+        ):
+            call_command("generate_covers", stdout=StringIO())
+
+        job = CoverJob.objects.get(collection=collection)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT task_name, args->>'cover_job_id' FROM procrastinate_jobs "
+                "WHERE id::text = %s",
+                [job.task_id],
+            )
+            row = cursor.fetchone()
+        assert row == ("romcollections.tasks.generate_collection_cover", str(job.pk))

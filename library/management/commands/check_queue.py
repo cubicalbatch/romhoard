@@ -3,6 +3,15 @@
 from django.core.management.base import BaseCommand
 from django.db import connection
 
+from library.job_cleanup import (
+    HAS_LIVE_WORKER_SQL,
+    LIVE_WORKER_WINDOW,
+    mark_orphaned_jobs,
+)
+
+# 'doing' jobs whose worker stopped beating (crashed or killed mid-run).
+ORPHANED_JOBS_WHERE = f"j.status = 'doing' AND NOT {HAS_LIVE_WORKER_SQL}"
+
 
 class Command(BaseCommand):
     help = "Display Procrastinate queue status"
@@ -23,7 +32,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--fix-orphaned",
             action="store_true",
-            help="Mark orphaned 'doing' jobs as failed",
+            help="Fail 'doing' jobs whose worker has no recent heartbeat",
         )
 
     def handle(self, *_args, **options):
@@ -50,14 +59,10 @@ class Command(BaseCommand):
             """)
             rows = cursor.fetchall()
 
-            # Check for orphaned jobs (in 'doing' status - these are likely stuck)
-            # Jobs stay in 'doing' only while actively processing, so any 'doing'
-            # job when no worker is running is orphaned
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM procrastinate_jobs
-                WHERE status = 'doing'
-            """)
+            cursor.execute(
+                f"SELECT COUNT(*) FROM procrastinate_jobs j WHERE {ORPHANED_JOBS_WHERE}",
+                [LIVE_WORKER_WINDOW],
+            )
             orphaned_count = cursor.fetchone()[0]
 
         # Organize data
@@ -103,8 +108,9 @@ class Command(BaseCommand):
         if orphaned_count:
             self.stdout.write(
                 self.style.WARNING(
-                    f"  ⚠ {orphaned_count} jobs in 'doing' status\n"
-                    f"    If no worker is running, these are orphaned.\n"
+                    f"  ⚠ {orphaned_count} 'doing' job(s) have no live worker\n"
+                    f"    Their worker sent no heartbeat in the last "
+                    f"{int(LIVE_WORKER_WINDOW.total_seconds())}s.\n"
                     f"    Run with --fix-orphaned to mark them as failed"
                 )
             )
@@ -207,18 +213,25 @@ class Command(BaseCommand):
             sys.exit(0)
 
     def _fix_orphaned_jobs(self) -> None:
-        """Mark all 'doing' jobs as failed (they're orphaned if no worker is running)."""
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                UPDATE procrastinate_jobs
-                SET status = 'failed'
-                WHERE status = 'doing'
-            """)
-            count = cursor.rowcount
+        """Fail 'doing' jobs of dead workers, then their application records.
 
-        if count:
+        Jobs of workers with a recent heartbeat are still running and stay.
+        """
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE procrastinate_jobs AS j SET status = 'failed' "
+                f"WHERE {ORPHANED_JOBS_WHERE}",
+                [LIVE_WORKER_WINDOW],
+            )
+            count = cursor.rowcount
+        records = mark_orphaned_jobs()
+
+        if count or records:
             self.stdout.write(
-                self.style.SUCCESS(f"Marked {count} orphaned jobs as failed")
+                self.style.SUCCESS(
+                    f"Marked {count} orphaned job(s) and {records} job record(s) "
+                    "as failed"
+                )
             )
         else:
             self.stdout.write("No orphaned jobs to fix")

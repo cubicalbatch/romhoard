@@ -1,10 +1,8 @@
 """Management command to auto-generate collection covers from box art."""
 
-import uuid
-
 from django.core.management.base import BaseCommand
 
-from library.queues import PRIORITY_HIGH
+from library.queues import PRIORITY_HIGH, enqueue_job
 from romcollections.models import Collection, CoverJob
 from romcollections.tasks import generate_collection_cover
 
@@ -71,16 +69,15 @@ class Command(BaseCommand):
                 continue
 
             # Create cover job and queue task
-            task_id = str(uuid.uuid4())
             job = CoverJob.objects.create(
                 collection=collection,
-                task_id=task_id,
                 job_type=CoverJob.JOB_TYPE_GENERATE,
                 image_type=image_type,
             )
-
-            generate_collection_cover.configure(priority=PRIORITY_HIGH).defer(
-                cover_job_id=job.pk
+            enqueue_job(
+                job,
+                generate_collection_cover.configure(priority=PRIORITY_HIGH),
+                cover_job_id=job.pk,
             )
 
             self.stdout.write(
