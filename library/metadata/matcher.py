@@ -18,6 +18,7 @@ from library.metadata.screenscraper import (
     ALLOWED_MEDIA_TYPES,
     ScreenScraperClient,
     ScreenScraperRateLimited,
+    strip_credentials,
 )
 from library.parser import parse_rom_filename
 
@@ -130,11 +131,31 @@ def get_cached_metadata(game: Game) -> dict | None:
     try:
         with open(cache_path, "r", encoding="utf-8") as f:
             cached = json.load(f)
-        logger.info(f"Using cached metadata for '{game.name}'")
-        return cached
     except (json.JSONDecodeError, OSError) as e:
         logger.warning(f"Failed to read metadata cache for '{game.name}': {e}")
         return None
+
+    # Older caches stored media URLs with the ScreenScraper credentials.
+    if _strip_media_credentials(cached):
+        save_metadata_cache(game, cached)
+    logger.info(f"Using cached metadata for '{game.name}'")
+    return cached
+
+
+def _strip_media_credentials(metadata: dict) -> bool:
+    """Remove credentials from the media URLs in metadata, in place.
+
+    Returns:
+        True if any URL changed.
+    """
+    changed = False
+    for media in metadata.get("media") or []:
+        url = media.get("url")
+        clean = strip_credentials(url) if url else url
+        if clean != url:
+            media["url"] = clean
+            changed = True
+    return changed
 
 
 def save_metadata_cache(game: Game, metadata: dict) -> None:
@@ -578,6 +599,10 @@ def download_images_for_game(game: Game, media_list: list[dict]) -> int:
 
     Returns:
         Number of images downloaded
+
+    Raises:
+        ScreenScraperRateLimited: When ScreenScraper is paused or throttles a
+            download; images downloaded before it are kept.
     """
     if not media_list:
         return 0
@@ -649,10 +674,11 @@ def download_images_for_game(game: Game, media_list: list[dict]) -> int:
                     _ensure_image_in_db(game, existing_minis[0], "wheel_mini")
             continue
 
-        # Download to temporary file first (to get actual extension from Content-Type)
+        # Download to temporary file first (to get actual extension from
+        # Content-Type); only a complete download is renamed to its final name.
+        # A throttled download raises ScreenScraperRateLimited so the job
+        # reschedules and its rerun downloads the images still missing.
         temp_path = game_dir / f"{media_type}.tmp"
-
-        # Download image and get actual extension
         ext = client.download_image(media_url, str(temp_path))
         if ext:
             # Construct final path with correct extension
@@ -819,18 +845,13 @@ def _download_system_icon(
         logger.debug(f"Icon already exists for {system.slug}: {existing[0]}")
         return existing[0]
 
-    # Download to temp file
+    # Download to temp file (download_image removes it if the download fails)
     temp_path = system_dir / "icon.tmp"
     ext = client.download_image(icon_url, str(temp_path))
+    if not ext:
+        return None
 
-    if ext:
-        final_path = system_dir / f"icon{ext}"
-        temp_path.rename(final_path)
-        logger.info(f"Downloaded icon for system '{system.name}'")
-        return final_path
-
-    # Cleanup temp file if download failed
-    if temp_path.exists():
-        temp_path.unlink()
-
-    return None
+    final_path = system_dir / f"icon{ext}"
+    temp_path.rename(final_path)
+    logger.info(f"Downloaded icon for system '{system.name}'")
+    return final_path

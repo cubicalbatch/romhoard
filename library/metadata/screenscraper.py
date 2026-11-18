@@ -15,10 +15,12 @@ import logging
 import os
 import re
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -65,9 +67,18 @@ QUOTA_WRITE_INTERVAL = 30.0  # seconds between quota usage snapshots
 # Timeout configuration (connect_timeout, read_timeout)
 # Popular games can take 60-90 seconds due to server-side processing
 DEFAULT_TIMEOUT = (10, 180)  # 10s connect, 180s read
+CREDENTIAL_PARAMS = ("devid", "devpassword", "ssid", "sspassword")
 _CREDENTIAL_QUERY_PATTERN = re.compile(
-    r"([?&](?:devid|devpassword|ssid|sspassword)=)[^&\s]+", re.IGNORECASE
+    rf"([?&](?:{'|'.join(CREDENTIAL_PARAMS)})=)[^&\s]+", re.IGNORECASE
 )
+
+# Content types accepted as images, with the file extension each is saved as
+IMAGE_CONTENT_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 
 
 def _redact_credentials(value: str) -> str:
@@ -75,6 +86,31 @@ def _redact_credentials(value: str) -> str:
     return _CREDENTIAL_QUERY_PATTERN.sub(r"\1[REDACTED]", value)
 
 
+def _with_credentials(url: str, credentials: dict[str, str]) -> str:
+    """Return url with its credential query params replaced by `credentials`."""
+    parts = urlsplit(url)
+    params = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key.lower() not in CREDENTIAL_PARAMS
+    ]
+    params.extend(credentials.items())
+    return urlunsplit(parts._replace(query=urlencode(params, safe="()")))
+
+
+def strip_credentials(url: str) -> str:
+    """Remove the credentials ScreenScraper echoes into its media URLs.
+
+    Media URLs are stored without them (metadata.json); download_image adds
+    the current credentials back when it fetches one.
+    """
+    return _with_credentials(url, {})
+
+
+def _is_screenscraper_url(url: str) -> bool:
+    """Whether url points at ScreenScraper (and may be sent credentials)."""
+    host = urlsplit(url).hostname or ""
+    return host == "screenscraper.fr" or host.endswith(".screenscraper.fr")
 
 
 def _normalize_search_name(name: str) -> str:
@@ -146,7 +182,9 @@ def _get_app_identifier() -> tuple[str, str]:
 
 # Search variant regex patterns
 DATE_PREFIX_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}\s+")
-RANK_PREFIX_PATTERN = re.compile(r"^(?!007\s+(?:James|Bond)\b)(0\d{1,2})\s+(?=[A-Za-z])")
+RANK_PREFIX_PATTERN = re.compile(
+    r"^(?!007\s+(?:James|Bond)\b)(0\d{1,2})\s+(?=[A-Za-z])"
+)
 HARDWARE_PREFIX_PATTERN = re.compile(r"^2C0\d(-\d+)?\s+", re.IGNORECASE)
 VS_PREFIX_PATTERN = re.compile(r"^VS\.\s+", re.IGNORECASE)
 INVERTED_ARTICLE_PATTERN = re.compile(r"^(.*?),\s*(The|A|An)(\s+.*)?$", re.IGNORECASE)
@@ -234,15 +272,14 @@ LONE_LETTER_DASH_PATTERN = re.compile(r"(?<=\s)([A-Za-z0-9])(?=\s+-\s+)")
 ACRONYM_EXPANSIONS = {"SMB": "Super Mario Bros"}
 
 # P2 #10: trailing "<word> Version" platform qualifier.
-WORD_VERSION_SUFFIX_PATTERN = re.compile(
-    r"\s+\S+\s+Version\s*$", re.IGNORECASE
-)
+WORD_VERSION_SUFFIX_PATTERN = re.compile(r"\s+\S+\s+Version\s*$", re.IGNORECASE)
 
 
 def _drop_digraph(match: re.Match) -> str:
     """Fold one ASCII digraph to its plain vowel, keeping case."""
     plain = {"ae": "a", "oe": "o", "ue": "u"}[match.group(0).lower()]
     return plain.capitalize() if match.group(0)[0].isupper() else plain
+
 
 def _get_search_variants(name: str) -> list[str]:
     """Generate search query variants for retry logic.
@@ -324,7 +361,11 @@ def _get_search_variants(name: str) -> list[str]:
     # f) Quality-of-Life Patch / Edition / Mod suffixes
     # g) Unbracketed Version and Author suffixes
     # h) Trailing "Hack" suffix
-    suffix_patterns = [PATCH_SUFFIX_PATTERN, VERSION_AUTHOR_PATTERN, HACK_SUFFIX_PATTERN]
+    suffix_patterns = [
+        PATCH_SUFFIX_PATTERN,
+        VERSION_AUTHOR_PATTERN,
+        HACK_SUFFIX_PATTERN,
+    ]
     for current in list(variants):
         for pat in suffix_patterns:
             stripped = pat.sub("", current).strip().rstrip("-").strip()
@@ -522,9 +563,7 @@ def _get_search_variants(name: str) -> list[str]:
     for acronym, expansion in ACRONYM_EXPANSIONS.items():
         if re.match(rf"{acronym}\b", base, re.IGNORECASE):
             _add_variant(
-                re.sub(
-                    rf"{acronym}\b", expansion, base, count=1, flags=re.IGNORECASE
-                )
+                re.sub(rf"{acronym}\b", expansion, base, count=1, flags=re.IGNORECASE)
             )
 
     # P2 #13: leave-one-word-out for exactly-3-word titles (<= 3 outputs);
@@ -852,27 +891,63 @@ class ScreenScraperClient:
 
         # Dev proxy support: SCREENSCRAPER_API_BASE routes requests to a local
         # caching proxy (default stays the official API).
-        base = (os.environ.get("SCREENSCRAPER_API_BASE") or SCREENSCRAPER_API_BASE).rstrip("/") + "/"
+        base = (
+            os.environ.get("SCREENSCRAPER_API_BASE") or SCREENSCRAPER_API_BASE
+        ).rstrip("/") + "/"
         return f"{base}{endpoint}.php?{urlencode(all_params)}"
 
-    def _make_request(self, endpoint: str, params: dict[str, Any]) -> dict:
-        """Make API request with rate limiting and error handling."""
+    def _authorize(self, url: str) -> str:
+        """Put the current credentials on a ScreenScraper media URL.
+
+        Stored media URLs carry no credentials, and URLs that still carry old
+        ones get the current values. Other hosts never receive credentials.
+        """
+        if not _is_screenscraper_url(url):
+            return url
+        self._check_credentials()  # raises unless all four are set
+        return _with_credentials(
+            url,
+            {
+                "devid": self.devid or "",
+                "devpassword": self.devpassword or "",
+                "ssid": self.username or "",
+                "sspassword": self.password or "",
+            },
+        )
+
+    def _get(self, url: str, **kwargs: Any) -> requests.Response:
+        """GET a ScreenScraper URL (API or media), honoring throttling pauses.
+
+        Args:
+            url: Full URL, including credentials
+            **kwargs: Extra arguments for requests.get (e.g. stream=True)
+
+        Returns:
+            The response for any non-throttling status.
+
+        Raises:
+            ScreenScraperRateLimited: While paused, or when ScreenScraper answers
+                with a throttling or closure status (which starts the pause).
+        """
         pause_until = get_pause_until()
         if pause_until:
             raise ScreenScraperRateLimited(pause_until)
 
         self._rate_limit()
+        response = requests.get(url, timeout=DEFAULT_TIMEOUT, **kwargs)
 
+        reason = THROTTLE_STATUS_REASONS.get(response.status_code)
+        if reason:
+            raise ScreenScraperRateLimited(set_pause(reason))
+        return response
+
+    def _make_request(self, endpoint: str, params: dict[str, Any]) -> dict:
+        """Make API request with rate limiting and error handling."""
         url = self._build_url(endpoint, params)
         logger.debug("ScreenScraper request: %s with params %s", endpoint, params)
 
         try:
-            response = requests.get(url, timeout=DEFAULT_TIMEOUT)
-
-            # ScreenScraper uses these statuses for throttling and closures.
-            reason = THROTTLE_STATUS_REASONS.get(response.status_code)
-            if reason:
-                raise ScreenScraperRateLimited(set_pause(reason))
+            response = self._get(url)
 
             # A missing game is a documented no-match response. ScreenScraper
             # also answers 400 for values it has no entry for (e.g. unknown
@@ -894,7 +969,9 @@ class ScreenScraperClient:
                 ) from e
 
             if not isinstance(data, dict) or not isinstance(data.get("response"), dict):
-                raise requests.RequestException("ScreenScraper returned an invalid response")
+                raise requests.RequestException(
+                    "ScreenScraper returned an invalid response"
+                )
 
             if isinstance(data["response"].get("ssuser"), dict):
                 record_quota_usage(data["response"]["ssuser"])
@@ -913,7 +990,6 @@ class ScreenScraperClient:
                 e.args = (safe_error,)
             logger.error("ScreenScraper %s request failed: %s", endpoint, safe_error)
             raise
-
 
     def _extract_text(
         self, items: list[dict], language: str = "en", fallback: bool = True
@@ -1015,7 +1091,6 @@ class ScreenScraperClient:
             "system_id": self._game_system_id(game, system_id),
         }
 
-
     def has_credentials(self) -> bool:
         """Check if ScreenScraper credentials are configured.
 
@@ -1103,9 +1178,7 @@ class ScreenScraperClient:
                     "id": game_id,
                     "name": self._extract_text(game.get("noms", [])),
                     "all_names": [
-                        n.get("text", "")
-                        for n in game.get("noms", [])
-                        if n.get("text")
+                        n.get("text", "") for n in game.get("noms", []) if n.get("text")
                     ],
                     "system_id": self._game_system_id(game, system_id),
                 }
@@ -1249,47 +1322,59 @@ class ScreenScraperClient:
         for media_type in media_types:
             best = self._select_best_media(medias, media_type)
             if best:
-                info["media"].append({"type": media_type, "url": best["url"]})
+                info["media"].append(
+                    {"type": media_type, "url": strip_credentials(best["url"])}
+                )
 
         return info
 
     def download_image(self, url: str, save_path: str) -> str | None:
-        """Download an image from URL to local path.
+        """Download a ScreenScraper media URL to a local path.
+
+        Media URLs are API calls: the current credentials are added at request
+        time (and redacted from logs), and they are throttled like any other
+        request. A failed download, including a non-image body such as
+        ScreenScraper's "NOMEDIA" text, leaves nothing at save_path.
 
         Args:
-            url: Image URL
+            url: Media URL from a ScreenScraper response
             save_path: Local path to save image
 
         Returns:
-            The file extension (e.g., '.jpg') if successful, None otherwise
+            The file extension (e.g., '.jpg') if successful, None if this image
+            could not be downloaded.
+
+        Raises:
+            ScreenScraperRateLimited: While paused or when the download was
+                throttled, so the caller can retry once the pause ends.
         """
-        self._rate_limit()
-
         try:
-            response = requests.get(url, timeout=DEFAULT_TIMEOUT, stream=True)
-            response.raise_for_status()
+            with closing(self._get(self._authorize(url), stream=True)) as response:
+                response.raise_for_status()
 
-            # Detect extension from Content-Type header
-            content_type = response.headers.get("Content-Type", "")
-            ext_map = {
-                "image/jpeg": ".jpg",
-                "image/png": ".png",
-                "image/gif": ".gif",
-                "image/webp": ".webp",
-            }
-            # Strip any parameters from content-type (e.g., "image/jpeg; charset=utf-8")
-            ext = ext_map.get(content_type.split(";")[0].strip(), ".png")
+                # Strip parameters (e.g., "image/jpeg; charset=utf-8")
+                content_type = response.headers.get("Content-Type", "")
+                media_type = content_type.split(";")[0].strip().lower()
+                ext = IMAGE_CONTENT_TYPES.get(media_type)
+                if not ext:
+                    raise ValueError(f"not an image (Content-Type {content_type!r})")
 
-            with open(save_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-
-            logger.info(f"Downloaded image to {save_path}")
-            return ext
-
+                with open(save_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        f.write(chunk)
+        except ScreenScraperRateLimited:
+            raise
         except Exception as e:
-            logger.error(f"Failed to download image from {url}: {e}")
+            Path(save_path).unlink(missing_ok=True)
+            logger.error(
+                "Failed to download image from %s: %s",
+                _redact_credentials(url),
+                _redact_credentials(str(e)),
+            )
             return None
+
+        logger.info("Downloaded image to %s", save_path)
+        return ext
 
     def get_systems_list(self) -> list[dict]:
         """Fetch all systems from ScreenScraper.
@@ -1305,8 +1390,8 @@ class ScreenScraperClient:
             # Find icon URL from medias
             icon_url = None
             for media in sys.get("medias", []):
-                if media.get("type") == "icon":
-                    icon_url = media.get("url")
+                if media.get("type") == "icon" and media.get("url"):
+                    icon_url = strip_credentials(media["url"])
                     break
 
             results.append(
