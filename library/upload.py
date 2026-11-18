@@ -12,10 +12,12 @@ import logging
 import os
 import shutil
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from django.conf import settings
+from django.utils import timezone
 
 from .archive import compute_file_crc32, is_archive_file, list_archive_contents
 from .extensions import (
@@ -23,7 +25,7 @@ from .extensions import (
     get_full_extension,
     is_non_rom_extension,
 )
-from .models import ROM, Setting
+from .models import ROM, Setting, UploadJob
 
 if TYPE_CHECKING:
     from .models import System
@@ -58,6 +60,84 @@ def get_upload_temp_dir() -> str:
         base = os.path.join(tempfile.gettempdir(), "romhoard_uploads")
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def get_upload_job_dir(job_id: int) -> str:
+    """Get the temp directory holding one upload job's files.
+
+    Args:
+        job_id: UploadJob primary key
+
+    Returns:
+        Path to the job's directory inside the upload temp directory.
+    """
+    return os.path.join(get_upload_temp_dir(), str(job_id))
+
+
+def remove_upload_job_dir(job_id: int) -> None:
+    """Delete an upload job's temp directory and everything in it.
+
+    Args:
+        job_id: UploadJob primary key
+    """
+    shutil.rmtree(get_upload_job_dir(job_id), ignore_errors=True)
+
+
+# An upload that received no file for this long was abandoned (browser closed
+# mid-upload). Generous, because Django receives a whole file before the job
+# records it and one huge file over a slow link can take hours.
+UPLOAD_ABANDONED_AFTER = timedelta(hours=24)
+ABANDONED_UPLOAD_ERROR = "Upload abandoned: no file arrived for 24 hours"
+
+# Statuses whose temp files are still needed. AWAITING_INPUT holds the files
+# the user has yet to assign a system to.
+UPLOAD_STATUSES_USING_TEMP_FILES = (
+    UploadJob.STATUS_UPLOADING,
+    UploadJob.STATUS_PROCESSING,
+    UploadJob.STATUS_AWAITING_INPUT,
+)
+
+
+def sweep_upload_temp_dirs() -> int:
+    """Fail abandoned uploads and delete temp directories nothing needs.
+
+    An upload still UPLOADING whose last file arrived more than
+    `UPLOAD_ABANDONED_AFTER` ago is marked FAILED. A job directory is then
+    deleted unless its job is in `UPLOAD_STATUSES_USING_TEMP_FILES`; this
+    catches finished jobs whose worker died before cleaning up and
+    directories of deleted jobs. Entries not named after a job are ignored.
+
+    Returns:
+        Number of job directories deleted.
+    """
+    now = timezone.now()
+    # Conditional UPDATE: an upload_file request holding the row lock bumps
+    # updated_at first, so a job receiving a file is never failed.
+    UploadJob.objects.filter(
+        status=UploadJob.STATUS_UPLOADING,
+        updated_at__lt=now - UPLOAD_ABANDONED_AFTER,
+    ).update(
+        status=UploadJob.STATUS_FAILED,
+        errors=[ABANDONED_UPLOAD_ERROR],
+        completed_at=now,
+    )
+
+    # List directories before reading jobs: a job exists before its directory
+    # does, so one created during the sweep is never mistaken for an orphan.
+    job_dirs = {
+        int(entry.name): entry
+        for entry in Path(get_upload_temp_dir()).iterdir()
+        if entry.name.isdigit() and entry.is_dir()
+    }
+    in_use = set(
+        UploadJob.objects.filter(
+            pk__in=job_dirs, status__in=UPLOAD_STATUSES_USING_TEMP_FILES
+        ).values_list("pk", flat=True)
+    )
+    orphans = [path for job_id, path in job_dirs.items() if job_id not in in_use]
+    for path in orphans:
+        shutil.rmtree(path, ignore_errors=True)
+    return len(orphans)
 
 
 def compute_destination_path(filename: str, system_slug: str) -> str:

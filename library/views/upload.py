@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 
 from django.db import transaction
 from django.http import JsonResponse
@@ -119,7 +118,7 @@ def check_duplicates(request):
 @transaction.atomic
 def upload_file(request, job_id: int):
     """Handle individual file upload within a job."""
-    from ..upload import get_upload_temp_dir
+    from ..upload import get_upload_job_dir
 
     job = get_object_or_404(UploadJob.objects.select_for_update(), pk=job_id)
 
@@ -131,8 +130,7 @@ def upload_file(request, job_id: int):
         return JsonResponse({"error": "No file provided"}, status=400)
 
     # Save to temp location
-    temp_dir = get_upload_temp_dir()
-    job_temp_dir = os.path.join(temp_dir, str(job.pk))
+    job_temp_dir = get_upload_job_dir(job.pk)
     os.makedirs(job_temp_dir, exist_ok=True)
 
     # Sanitize filename to prevent path traversal attacks
@@ -225,7 +223,7 @@ def resolve_unidentified(request, job_id: int):
         check_duplicate,
         ensure_destination_dir,
         move_uploaded_file,
-        get_upload_temp_dir,
+        remove_upload_job_dir,
     )
 
     job = get_object_or_404(UploadJob, pk=job_id)
@@ -355,9 +353,6 @@ def resolve_unidentified(request, job_id: int):
     job.completed_at = timezone.now()
     job.save()
 
-    # Cleanup temp directory
-    temp_dir = os.path.join(get_upload_temp_dir(), str(job.pk))
-    if os.path.exists(temp_dir):
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    remove_upload_job_dir(job.pk)
 
     return JsonResponse({"status": "completed", "processed": processed_count})

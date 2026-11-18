@@ -196,8 +196,6 @@ def create_collection_export(export_job_id: int) -> dict:
             job.file_name = f"{collection.slug}_with_images.zip"
             job.file_size = final_zip_path.stat().st_size
             job.completed_at = timezone.now()
-            # No expiration for hub exports - they persist until regenerated
-            job.expires_at = None
             job.save()
 
             # Preserve the previous usable export until the replacement is
@@ -263,42 +261,6 @@ def _sanitize_filename(name: str) -> str:
     for char, replacement in replacements.items():
         name = name.replace(char, replacement)
     return name.strip(". ")
-
-
-@app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_expired_exports")
-def cleanup_expired_exports() -> int:
-    """Delete expired export bundles and their database records.
-
-    This task runs periodically (every hour) to clean up export files
-    that have passed their expiration time. It reschedules itself.
-
-    Returns:
-        Number of exports cleaned up
-    """
-    expired = ExportJob.objects.filter(expires_at__lt=timezone.now())
-
-    count = 0
-    for job in expired:
-        if job.file_path and Path(job.file_path).exists():
-            try:
-                Path(job.file_path).unlink()
-            except (OSError, IOError):
-                pass
-        job.delete()
-        count += 1
-
-    if count > 0:
-        logger.info(f"Cleaned up {count} expired export jobs")
-
-    # Reschedule to run again in 1 hour (queueing_lock prevents duplicates)
-    try:
-        cleanup_expired_exports.configure(
-            schedule_at=timezone.now() + timedelta(hours=1)
-        ).defer()
-    except Exception as e:
-        logger.warning(f"Failed to reschedule cleanup_expired_exports: {e}")
-
-    return count
 
 
 @app.task(queue=QUEUE_USER_ACTIONS)
@@ -523,37 +485,28 @@ def maybe_generate_cover(collection: "Collection") -> "CoverJob | None":
     return job
 
 
-@app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_old_cover_jobs")
-def cleanup_old_cover_jobs(max_age_days: int = 7) -> int:
-    """Delete old completed/failed cover jobs.
+# Finished cover jobs are kept this long before the daily cleanup drops them.
+COVER_JOB_RETENTION = timedelta(days=7)
 
-    This task runs periodically (every 24 hours) to clean up
-    old job records from the database. It reschedules itself.
+
+@app.periodic(cron="30 3 * * *")
+@app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_old_cover_jobs")
+def cleanup_old_cover_jobs(timestamp: int) -> int:
+    """Delete completed/failed cover jobs older than COVER_JOB_RETENTION.
+
+    Runs daily.
 
     Args:
-        max_age_days: Delete jobs older than this many days
+        timestamp: Scheduled run time (Unix seconds), passed by Procrastinate.
 
     Returns:
-        Number of jobs deleted
+        Number of jobs deleted.
     """
-    cutoff = timezone.now() - timedelta(days=max_age_days)
-    old_jobs = CoverJob.objects.filter(
+    count, _ = CoverJob.objects.filter(
         status__in=[CoverJob.STATUS_COMPLETED, CoverJob.STATUS_FAILED],
-        created_at__lt=cutoff,
-    )
+        created_at__lt=timezone.now() - COVER_JOB_RETENTION,
+    ).delete()
 
-    count = old_jobs.count()
-    old_jobs.delete()
-
-    if count > 0:
+    if count:
         logger.info(f"Cleaned up {count} old cover jobs")
-
-    # Reschedule to run again in 24 hours (queueing_lock prevents duplicates)
-    try:
-        cleanup_old_cover_jobs.configure(
-            schedule_at=timezone.now() + timedelta(hours=24)
-        ).defer(max_age_days=max_age_days)
-    except Exception as e:
-        logger.warning(f"Failed to reschedule cleanup_old_cover_jobs: {e}")
-
     return count

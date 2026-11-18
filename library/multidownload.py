@@ -4,15 +4,25 @@ This module provides functions to create ZIP bundles containing multiple games.
 Designed to be reusable by the Collections feature (Phase 2).
 """
 
+import os
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Generator
 
+from django.conf import settings
+from django.db.models import Q
+from django.utils import timezone
+
 from .download import get_rom_file, roms_have_file_references
 from .image_utils import prepare_image_for_device
-from .models import Game, ROMSet
+from .models import DownloadJob, Game, ROMSet
+
+# A finished bundle stays downloadable this long; a failed job's record is
+# kept as long so the user can read its error.
+BUNDLE_LIFETIME = timedelta(hours=1)
 
 
 @dataclass
@@ -24,6 +34,36 @@ class BundleProgress:
     current_game: str = ""
     bytes_written: int = 0
     images_added: int = 0
+
+
+def get_download_bundle_dir() -> Path:
+    """Get the directory holding multi-game download bundles.
+
+    Creates the directory if it doesn't exist.
+
+    Returns:
+        Path to the bundle directory.
+    """
+    base = getattr(settings, "DOWNLOAD_BUNDLE_DIR", None)
+    if not base:
+        base = os.path.join(tempfile.gettempdir(), "romhoard_downloads")
+    os.makedirs(base, exist_ok=True)
+    return Path(base)
+
+
+def get_bundle_path(job_id: int) -> Path:
+    """Return the path a DownloadJob's bundle is written to.
+
+    The name derives from the job ID so `sweep_download_bundles` can find the
+    partial bundle of a killed worker, which never records `file_path`.
+
+    Args:
+        job_id: DownloadJob primary key
+
+    Returns:
+        Path of the job's bundle inside the bundle directory.
+    """
+    return get_download_bundle_dir() / f"{job_id}.zip"
 
 
 def get_default_romset(game: Game) -> ROMSet | None:
@@ -119,26 +159,23 @@ def _add_game_image_to_zip(
 
 def create_multi_game_bundle(
     games: list[Game],
-    bundle_name: str = "download",
+    zip_path: Path,
     progress_callback: Callable[[BundleProgress], None] | None = None,
     device_id: int | None = None,
-) -> tuple[str, str]:
+) -> None:
     """Create ZIP bundle containing multiple games.
 
     Games are organized into folders by game name. Multi-disc games have their
     ROMs added directly to the game folder (not nested archives).
 
     Handles missing files gracefully by skipping them and adding a
-    "missing_files.txt" log to the ZIP.
+    "missing_files.txt" log to the ZIP. The ZIP is removed if bundling fails.
 
     Args:
         games: List of Game instances to bundle
-        bundle_name: Base name for the ZIP file
+        zip_path: Where to write the ZIP (see `get_bundle_path`)
         progress_callback: Optional callback called as games are processed
         device_id: Optional Device ID for device-specific path configuration
-
-    Returns:
-        Tuple of (temp_zip_path, suggested_filename)
 
     Raises:
         ValueError: If no games provided or all games have no available ROMs
@@ -159,10 +196,6 @@ def create_multi_game_bundle(
         device = Device.objects.filter(pk=device_id).first()
 
     progress = BundleProgress(total_games=len(games_with_roms))
-
-    # Create temp ZIP file
-    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp_file:
-        zip_path = temp_file.name
 
     try:
         missing_files = []
@@ -221,18 +254,10 @@ def create_multi_game_bundle(
 
         # Raise error only if ALL files failed
         if added_files == 0 and missing_files:
-            if Path(zip_path).exists():
-                Path(zip_path).unlink()
             raise ValueError(f"All game files are missing: {', '.join(missing_files)}")
 
-        # Generate filename
-        suggested_filename = f"{bundle_name}.zip"
-        return (zip_path, suggested_filename)
-
     except Exception:
-        # Clean up temp file on error
-        if Path(zip_path).exists():
-            Path(zip_path).unlink()
+        zip_path.unlink(missing_ok=True)
         raise
 
 
@@ -260,28 +285,37 @@ def _sanitize_filename(name: str) -> str:
     return name.strip(". ")
 
 
-def cleanup_expired_downloads() -> int:
-    """Delete expired download bundles and their database records.
+def sweep_download_bundles() -> int:
+    """Delete expired download jobs and every bundle no live job owns.
 
-    Should be called periodically (e.g., when worker starts).
+    Completed jobs expire `BUNDLE_LIFETIME` after completion; failed jobs are
+    dropped `BUNDLE_LIFETIME` after they failed. A bundle is kept only while
+    its job is pending, running, or completed and unexpired. Any other bundle
+    is deleted: one of a failed job (`cleanup_orphaned_jobs` fails the jobs of
+    killed workers), of a deleted job, or of an expired one.
 
     Returns:
-        Number of downloads cleaned up
+        Number of bundle files deleted.
     """
-    from django.utils import timezone
+    now = timezone.now()
+    DownloadJob.objects.filter(
+        Q(expires_at__lt=now)
+        | Q(status=DownloadJob.STATUS_FAILED, completed_at__lt=now - BUNDLE_LIFETIME)
+    ).delete()
 
-    from .models import DownloadJob
-
-    expired = DownloadJob.objects.filter(expires_at__lt=timezone.now())
-
-    count = 0
-    for job in expired:
-        if job.file_path and Path(job.file_path).exists():
-            try:
-                Path(job.file_path).unlink()
-            except (OSError, IOError):
-                pass  # File might already be deleted
-        job.delete()
-        count += 1
-
-    return count
+    # List files before reading jobs: a job exists before its bundle does, so
+    # a bundle started during the sweep is never mistaken for an orphan.
+    bundles = {
+        int(path.stem): path
+        for path in get_download_bundle_dir().glob("*.zip")
+        if path.stem.isdigit()
+    }
+    owned = set(
+        DownloadJob.objects.filter(pk__in=bundles)
+        .exclude(status=DownloadJob.STATUS_FAILED)
+        .values_list("pk", flat=True)
+    )
+    orphans = [path for job_id, path in bundles.items() if job_id not in owned]
+    for path in orphans:
+        path.unlink(missing_ok=True)
+    return len(orphans)

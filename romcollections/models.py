@@ -167,8 +167,7 @@ class Collection(models.Model):
     def get_latest_export(self):
         """Get the most recent completed export for this collection.
 
-        For persistent hub exports, we don't check expires_at since they
-        remain valid until a new export is generated.
+        Exports persist until a newer export of the collection replaces them.
         """
         return (
             self.export_jobs.filter(status=ExportJob.STATUS_COMPLETED)
@@ -260,7 +259,6 @@ class ExportJob(models.Model):
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, blank=True)
-    expires_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -276,15 +274,6 @@ class ExportJob(models.Model):
         if total == 0:
             return 0
         return int((processed / total) * 100)
-
-    @property
-    def is_expired(self) -> bool:
-        """Check if the export file should be cleaned up."""
-        if not self.expires_at:
-            return False
-        from django.utils import timezone
-
-        return timezone.now() > self.expires_at
 
 
 class CoverJob(models.Model):

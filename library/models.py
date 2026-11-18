@@ -741,6 +741,8 @@ class UploadJob(models.Model):
 
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
+    # Bumped by every save(); while uploading, the last file's arrival
+    updated_at = models.DateTimeField(auto_now=True)
     upload_completed_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
 

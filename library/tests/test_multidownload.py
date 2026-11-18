@@ -1,10 +1,11 @@
 """Tests for multi-game download functionality."""
 
 import json
+import tempfile
 import zipfile
 from pathlib import Path
 
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 from library.models import DownloadJob, Game, GameImage, ROM, ROMSet, System
@@ -36,30 +37,29 @@ class TestMultiDownloadCore(TestCase):
         Game.objects.all().delete()
         GameImage.objects.all().delete()
         scan_directory(str(FIXTURES_PATH))
+        out_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(out_dir.cleanup)
+        self.zip_path = Path(out_dir.name) / "bundle.zip"
 
     def test_create_bundle_with_multiple_games(self):
         """Test creating ZIP with multiple games."""
         games = list(Game.objects.all()[:3])
         self.assertGreaterEqual(len(games), 1, "Need at least 1 game in fixtures")
 
-        zip_path, filename = create_multi_game_bundle(games, "test_bundle")
-        try:
-            self.assertTrue(Path(zip_path).exists())
-            self.assertEqual(filename, "test_bundle.zip")
+        create_multi_game_bundle(games, self.zip_path)
+        self.assertTrue(self.zip_path.exists())
 
-            # Verify ZIP contents
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                names = zf.namelist()
-                # Each game should have a folder
-                folders = set(n.split("/")[0] for n in names if "/" in n)
-                self.assertGreaterEqual(len(folders), 1)
-        finally:
-            Path(zip_path).unlink(missing_ok=True)
+        # Verify ZIP contents
+        with zipfile.ZipFile(self.zip_path, "r") as zf:
+            names = zf.namelist()
+            # Each game should have a folder
+            folders = set(n.split("/")[0] for n in names if "/" in n)
+            self.assertGreaterEqual(len(folders), 1)
 
     def test_create_bundle_empty_games_raises(self):
         """Test that empty games list raises ValueError."""
         with self.assertRaises(ValueError) as context:
-            create_multi_game_bundle([], "empty")
+            create_multi_game_bundle([], self.zip_path)
         self.assertIn("No games provided", str(context.exception))
 
     def test_create_bundle_no_roms_raises(self):
@@ -69,8 +69,9 @@ class TestMultiDownloadCore(TestCase):
         game = Game.objects.create(name="Empty Game", system=system)
 
         with self.assertRaises(ValueError) as context:
-            create_multi_game_bundle([game], "empty")
+            create_multi_game_bundle([game], self.zip_path)
         self.assertIn("No games have available ROMs", str(context.exception))
+        self.assertFalse(self.zip_path.exists())
 
     def test_get_default_romset_uses_explicit_default(self):
         """Test that explicit default_rom_set is respected."""
@@ -124,16 +125,11 @@ class TestMultiDownloadCore(TestCase):
                 }
             )
 
-        zip_path, _ = create_multi_game_bundle(
-            games, "test", progress_callback=track_progress
-        )
-        try:
-            # Should have at least one progress update
-            self.assertGreater(len(progress_updates), 0)
-            # Last update should have all games processed
-            self.assertEqual(progress_updates[-1]["games_processed"], len(games))
-        finally:
-            Path(zip_path).unlink(missing_ok=True)
+        create_multi_game_bundle(games, self.zip_path, progress_callback=track_progress)
+        # Should have at least one progress update
+        self.assertGreater(len(progress_updates), 0)
+        # Last update should have all games processed
+        self.assertEqual(progress_updates[-1]["games_processed"], len(games))
 
 
 class TestMultiDownloadViews(TestCase):
@@ -451,6 +447,9 @@ class TestCreateDownloadBundleTask(TestCase):
         GameImage.objects.all().delete()
         DownloadJob.objects.all().delete()
         scan_directory(str(FIXTURES_PATH))
+        bundle_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(bundle_dir.cleanup)
+        self.enterContext(override_settings(DOWNLOAD_BUNDLE_DIR=bundle_dir.name))
 
     def test_task_creates_bundle(self):
         """Test that the task creates a bundle successfully."""
@@ -473,20 +472,15 @@ class TestCreateDownloadBundleTask(TestCase):
         # Refresh from database
         job.refresh_from_db()
 
-        try:
-            self.assertEqual(job.status, DownloadJob.STATUS_COMPLETED)
-            self.assertTrue(Path(job.file_path).exists())
-            self.assertIsNotNone(job.expires_at)
-            self.assertGreater(job.file_size, 0)
-            # Filename should include timestamp: {system_slug}_yyyy-mm-dd-hh-mm.zip
-            self.assertRegex(
-                job.file_name,
-                rf"{system.slug}_\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}-\d{{2}}\.zip",
-            )
-        finally:
-            # Clean up
-            if job.file_path and Path(job.file_path).exists():
-                Path(job.file_path).unlink()
+        self.assertEqual(job.status, DownloadJob.STATUS_COMPLETED)
+        self.assertTrue(Path(job.file_path).exists())
+        self.assertIsNotNone(job.expires_at)
+        self.assertGreater(job.file_size, 0)
+        # Filename should include timestamp: {system_slug}_yyyy-mm-dd-hh-mm.zip
+        self.assertRegex(
+            job.file_name,
+            rf"{system.slug}_\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}-\d{{2}}\.zip",
+        )
 
     def test_task_handles_error(self):
         """Test that the task handles errors gracefully."""

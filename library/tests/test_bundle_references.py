@@ -56,7 +56,8 @@ def test_disc_bundle_preserves_companion_filenames(
         )
 
     if multi_game:
-        bundle_path, _ = create_multi_game_bundle([game])
+        bundle_path = tmp_path / "bundle.zip"
+        create_multi_game_bundle([game], bundle_path)
         prefix = "Adventure/"
     else:
         bundle_path, _ = create_romset_bundle(rom_set)

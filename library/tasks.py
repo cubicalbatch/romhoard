@@ -1,7 +1,7 @@
 """Background tasks using Procrastinate task queue."""
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,7 +30,12 @@ from .models import (
     SystemMetadataJob,
     UploadJob,
 )
-from .multidownload import create_multi_game_bundle
+from .multidownload import (
+    BUNDLE_LIFETIME,
+    create_multi_game_bundle,
+    get_bundle_path,
+    sweep_download_bundles,
+)
 from .queues import (
     enqueue_job,
     QUEUE_BACKGROUND,
@@ -215,12 +220,13 @@ def create_download_bundle(download_job_id: int) -> dict:
 
         # Add timestamp to filename
         timestamp = datetime.now().strftime("%Y-%m-%d-%H-%M")
-        bundle_name = f"{bundle_name}_{timestamp}"
+        filename = f"{bundle_name}_{timestamp}.zip"
 
         # Create the bundle
-        zip_path, filename = create_multi_game_bundle(
+        zip_path = get_bundle_path(job.pk)
+        create_multi_game_bundle(
             games=games,
-            bundle_name=bundle_name,
+            zip_path=zip_path,
             progress_callback=update_progress,
             device_id=job.device_id,
         )
@@ -230,13 +236,13 @@ def create_download_bundle(download_job_id: int) -> dict:
 
         # Update job with results
         job.status = DownloadJob.STATUS_COMPLETED
-        job.file_path = zip_path
+        job.file_path = str(zip_path)
         job.file_name = filename
-        job.file_size = Path(zip_path).stat().st_size
+        job.file_size = zip_path.stat().st_size
         job.games_included = job.games_processed
         job.games_failed = len(games) - job.games_included
         job.completed_at = timezone.now()
-        job.expires_at = timezone.now() + timedelta(hours=1)  # Keep for 1 hour
+        job.expires_at = job.completed_at + BUNDLE_LIFETIME
         job.save()
 
         return {
@@ -990,9 +996,13 @@ def recalculate_all_default_romsets() -> dict:
 
 @app.task(queue=QUEUE_USER_ACTIONS, pass_context=True)
 def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> dict:
-    """Process uploaded files - detect systems, handle duplicates, create DB records."""
+    """Process uploaded files - detect systems, handle duplicates, create DB records.
+
+    The job's temp directory is deleted when the job ends, unless it awaits
+    the user's system choice for unidentified files (`resolve_unidentified`
+    then cleans up).
+    """
     import os
-    import shutil
 
     from .archive import is_archive_file
     from .extensions import get_full_extension, is_archive_extension
@@ -1001,8 +1011,9 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
         detect_system_from_extension,
         detect_systems_from_archive,
         get_library_root,
-        get_upload_temp_dir,
+        get_upload_job_dir,
         identify_rom_by_hash,
+        remove_upload_job_dir,
     )
 
     job = UploadJob.objects.get(pk=upload_job_id)
@@ -1010,7 +1021,7 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
     job.save()
 
     library_root = get_library_root()
-    temp_dir = os.path.join(get_upload_temp_dir(), str(job.pk))
+    temp_dir = get_upload_job_dir(job.pk)
 
     if not os.path.exists(temp_dir):
         job.status = UploadJob.STATUS_FAILED
@@ -1114,8 +1125,6 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
             job.status = UploadJob.STATUS_AWAITING_INPUT
         else:
             job.status = UploadJob.STATUS_COMPLETED
-            # Cleanup temp directory
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
         job.current_file = ""
         job.completed_at = timezone.now()
@@ -1144,6 +1153,9 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
         job.completed_at = timezone.now()
         job.save()
         raise
+    finally:
+        if job.status != UploadJob.STATUS_AWAITING_INPUT:
+            remove_upload_job_dir(job.pk)
 
 
 def _process_uploaded_file(
@@ -1440,6 +1452,8 @@ def _process_extracted_rom(
 
     This is used when we've identified the system for files inside an archive
     (via extension or hash lookup) and need to extract and process each file.
+    The ROM is extracted next to the archive, inside the upload job's temp
+    directory, so a killed worker leaves nothing outside it.
 
     Args:
         archive_path: Path to the archive file
@@ -1470,15 +1484,17 @@ def _process_extracted_rom(
             job.save()
             return {"success": True, "added": 0, "skipped": 1}
 
-        # Extract to temp file
-        with tempfile.NamedTemporaryFile(delete=False, suffix=filename) as tmp:
+        # Extract to a temp file, which the move consumes on success
+        with tempfile.NamedTemporaryFile(
+            delete=False, suffix=filename, dir=os.path.dirname(archive_path)
+        ) as tmp:
             temp_path = tmp.name
-
-        extract_file_from_archive(archive_path, path_in_archive, temp_path)
-
-        # Ensure destination directory exists
-        dest_dir = ensure_destination_dir(system.slug)
-        dest_path = move_uploaded_file(temp_path, dest_dir, filename)
+        try:
+            extract_file_from_archive(archive_path, path_in_archive, temp_path)
+            dest_dir = ensure_destination_dir(system.slug)
+            dest_path = move_uploaded_file(temp_path, dest_dir, filename)
+        finally:
+            Path(temp_path).unlink(missing_ok=True)
 
         # Parse filename
         parsed = parse_rom_filename(filename, arcade=system.archive_as_rom)
@@ -1593,6 +1609,28 @@ def cleanup_orphaned_jobs(timestamp) -> dict:
     from .job_cleanup import mark_orphaned_jobs
 
     return {"failed": mark_orphaned_jobs()}
+
+
+@app.periodic(cron="*/10 * * * *")
+@app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_download_bundles")
+def cleanup_download_bundles(timestamp) -> dict:
+    """Delete expired multi-game download bundles and those of dead jobs."""
+    deleted = sweep_download_bundles()
+    if deleted:
+        logger.info(f"Deleted {deleted} download bundle(s)")
+    return {"deleted": deleted}
+
+
+@app.periodic(cron="*/30 * * * *")
+@app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_upload_temp_dirs")
+def cleanup_upload_temp_dirs(timestamp) -> dict:
+    """Fail abandoned uploads and delete upload temp files nothing needs."""
+    from .upload import sweep_upload_temp_dirs
+
+    removed = sweep_upload_temp_dirs()
+    if removed:
+        logger.info(f"Removed {removed} upload temp director(ies)")
+    return {"removed": removed}
 
 
 @app.periodic(cron="*/30 * * * *")
