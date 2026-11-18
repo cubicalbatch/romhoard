@@ -2,7 +2,7 @@
 
 import json
 
-from django.http import HttpResponse, JsonResponse
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_POST
 
@@ -22,62 +22,24 @@ def start_send(request, slug):
     }
     Returns: { "job_id": 123 }
     """
-    from devices.models import Device
-
     from ..queues import PRIORITY_CRITICAL
+    from ..send import SendRequestError, get_send_files, prepare_send_device
     from ..tasks import run_send_upload
 
     try:
         data = json.loads(request.body)
-        game_ids = data.get("game_ids", [])
-        rom_ids = data.get("rom_ids", [])
-        device_id = data.get("device_id")
     except json.JSONDecodeError:
-        return HttpResponse("Invalid JSON", status=400)
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    if not device_id:
-        return HttpResponse("Device not selected", status=400)
+    try:
+        device = prepare_send_device(data)
+    except SendRequestError as e:
+        return JsonResponse({"error": str(e)}, status=400)
 
-    # Validate device exists and has WiFi capability
-    device = get_object_or_404(Device, pk=device_id)
-
-    if not device.has_wifi:
-        return JsonResponse({"error": "Device does not have WiFi"}, status=400)
-
-    # Update transfer configuration if provided
-    transfer_type = data.get("transfer_type")
-    transfer_host = data.get("transfer_host")
-    transfer_port = data.get("transfer_port")
-    transfer_user = data.get("transfer_user")
-    transfer_password = data.get("transfer_password")
-    transfer_path_prefix = data.get("transfer_path_prefix")
-
-    if (
-        transfer_type
-        or transfer_host
-        or transfer_user
-        or transfer_password
-        or transfer_path_prefix is not None
-    ):
-        device.transfer_type = transfer_type or device.transfer_type
-        device.transfer_host = transfer_host or device.transfer_host
-        device.transfer_port = (
-            int(transfer_port) if transfer_port else device.transfer_port
-        )
-        device.transfer_user = transfer_user or device.transfer_user
-        device.transfer_password = transfer_password or device.transfer_password
-        if transfer_path_prefix is not None:
-            device.transfer_path_prefix = transfer_path_prefix
-        device.save()
-
-    if not device.has_transfer_config:
-        return JsonResponse(
-            {"error": "Device has no transfer configuration"}, status=400
-        )
+    game_ids = data.get("game_ids", [])
+    rom_ids = data.get("rom_ids", [])
 
     system = get_object_or_404(System, slug=slug)
-
-    from ..send import get_send_files
 
     # Calculate games and ROMs to send
     if rom_ids:
@@ -92,7 +54,7 @@ def start_send(request, slug):
         # Validate games exist and belong to the system
         valid_games = list(Game.objects.filter(pk__in=game_ids, system=system))
         if not valid_games:
-            return HttpResponse("No valid games selected", status=400)
+            return JsonResponse({"error": "No valid games selected"}, status=400)
         valid_roms = None
 
     # Use the utility to collect all files (ROMs + optionally images) to count total
@@ -112,7 +74,7 @@ def start_send(request, slug):
         )
 
     if files_total == 0:
-        return HttpResponse("No ROM files to upload", status=400)
+        return JsonResponse({"error": "No ROM files to upload"}, status=400)
 
     # Prepare IDs for the job
     job_game_ids = [g.pk for g in valid_games] if valid_games else []

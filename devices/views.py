@@ -18,6 +18,16 @@ from .models import Device, DevicePreset
 logger = logging.getLogger(__name__)
 
 
+def _posted_transfer_settings(post) -> dict:
+    """Transfer settings from the device form, for ``Device.apply_transfer_settings``.
+
+    An unchecked checkbox is not posted, so a missing ``transfer_anonymous``
+    means off. Credential inputs are disabled (not posted) while Anonymous is
+    on, which leaves the stored credentials in place.
+    """
+    return {**post.dict(), "transfer_anonymous": "transfer_anonymous" in post}
+
+
 def device_list(request):
     """List all devices."""
     devices = Device.objects.all()
@@ -92,16 +102,7 @@ def device_create(request):
 
         # Save transfer config if has_wifi is True
         if has_wifi:
-            device.transfer_type = request.POST.get("transfer_type", "").strip()
-            device.transfer_host = request.POST.get("transfer_host", "").strip()
-            transfer_port = request.POST.get("transfer_port", "").strip()
-            device.transfer_port = int(transfer_port) if transfer_port else None
-            device.transfer_user = request.POST.get("transfer_user", "").strip()
-            device.transfer_password = request.POST.get("transfer_password", "").strip()
-            device.transfer_anonymous = request.POST.get("transfer_anonymous") == "on"
-            device.transfer_path_prefix = request.POST.get(
-                "transfer_path_prefix", ""
-            ).strip()
+            device.apply_transfer_settings(_posted_transfer_settings(request.POST))
 
         # Image configuration
         device.include_images = request.POST.get("include_images") == "on"
@@ -170,16 +171,7 @@ def device_edit(request, slug):
 
         # Transfer configuration (only saved if has_wifi is True)
         if device.has_wifi:
-            device.transfer_type = request.POST.get("transfer_type", "").strip()
-            device.transfer_host = request.POST.get("transfer_host", "").strip()
-            transfer_port = request.POST.get("transfer_port", "").strip()
-            device.transfer_port = int(transfer_port) if transfer_port else None
-            device.transfer_user = request.POST.get("transfer_user", "").strip()
-            device.transfer_password = request.POST.get("transfer_password", "").strip()
-            device.transfer_anonymous = request.POST.get("transfer_anonymous") == "on"
-            device.transfer_path_prefix = request.POST.get(
-                "transfer_path_prefix", ""
-            ).strip()
+            device.apply_transfer_settings(_posted_transfer_settings(request.POST))
         else:
             # Clear transfer config if WiFi is disabled
             device.transfer_type = ""
@@ -449,7 +441,7 @@ def test_transfer_connection(request):
     transfer_host = request.POST.get("transfer_host", "").strip()
     transfer_port = request.POST.get("transfer_port", "").strip()
     transfer_user = request.POST.get("transfer_user", "").strip()
-    transfer_password = request.POST.get("transfer_password", "").strip()
+    transfer_password = request.POST.get("transfer_password", "")
     transfer_anonymous = request.POST.get("transfer_anonymous", "").lower() in (
         "true",
         "1",

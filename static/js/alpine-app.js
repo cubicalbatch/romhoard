@@ -246,6 +246,7 @@ document.addEventListener('alpine:init', () => {
 
     // Transfer config store
     Alpine.store('transferConfig', {
+        deviceId: null,  // device whose settings are loaded (null: none/new device)
         type: 'ftp',
         host: '',
         port: '',
@@ -257,6 +258,7 @@ document.addEventListener('alpine:init', () => {
         testMessage: '',
 
         reset() {
+            this.deviceId = null;
             this.type = 'ftp';
             this.host = '';
             this.port = '';
@@ -266,6 +268,20 @@ document.addEventListener('alpine:init', () => {
             this.pathPrefix = '';
             this.testStatus = 'idle';
             this.testMessage = '';
+        },
+
+        // Fill from the transfer form's data-* attributes (strings, already
+        // HTML-decoded by the browser), e.g. load($el.dataset).
+        load(data) {
+            this.reset();
+            this.deviceId = data.deviceId || null;
+            this.type = data.type || 'ftp';
+            this.host = data.host || '';
+            this.port = data.port || '';
+            this.user = data.user || '';
+            this.password = data.password || '';
+            this.anonymous = data.anonymous === 'true';
+            this.pathPrefix = data.pathPrefix || '';
         },
 
         async testConnection(deviceId) {
@@ -310,7 +326,10 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        getPayload() {
+        // Settings to save with a send to `deviceId`. Empty unless that device's
+        // form has loaded, so a send never saves defaults or another device's settings.
+        getPayload(deviceId) {
+            if (this.deviceId === null || String(this.deviceId) !== String(deviceId)) return {};
             return {
                 transfer_type: this.type,
                 transfer_host: this.host,
@@ -436,7 +455,7 @@ document.addEventListener('alpine:init', () => {
             if (contentEl) contentEl.innerHTML = this.progressContent;
 
             try {
-                const transferConfig = Alpine.store('transferConfig').getPayload();
+                const transferConfig = Alpine.store('transferConfig').getPayload(this.deviceId);
                 const response = await fetch(endpoint, {
                     method: 'POST',
                     headers: {

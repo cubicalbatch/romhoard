@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from django.db import models
 
 from library.crypto import decrypt_value, encrypt_value
@@ -272,6 +275,41 @@ class Device(models.Model):
     def has_transfer_config(self) -> bool:
         """Check if transfer is configured."""
         return bool(self.transfer_type and self.transfer_host)
+
+    def apply_transfer_settings(self, data: Mapping[str, Any]) -> None:
+        """Copy posted transfer settings onto this device; the caller saves.
+
+        ``data`` is the send modal's JSON payload or the device form's POST
+        data, keyed by field name (``transfer_host``, ...). Only keys present in
+        ``data`` change anything. Values are applied as posted (blank clears),
+        except that a blank password keeps the stored one. Whitespace is
+        trimmed from every value but the password. ``transfer_anonymous``
+        accepts a JSON boolean or a checkbox value.
+
+        Args:
+            data: Posted transfer settings.
+
+        Raises:
+            ValueError: ``transfer_port`` is not a whole number.
+        """
+        for field in (
+            "transfer_type",
+            "transfer_host",
+            "transfer_user",
+            "transfer_path_prefix",
+        ):
+            if field in data:
+                setattr(self, field, str(data[field] or "").strip())
+        if "transfer_port" in data:
+            port = str(data["transfer_port"] or "").strip()
+            try:
+                self.transfer_port = int(port) if port else None
+            except ValueError:
+                raise ValueError("Invalid port number") from None
+        if data.get("transfer_password"):
+            self.transfer_password = str(data["transfer_password"])
+        if "transfer_anonymous" in data:
+            self.transfer_anonymous = data["transfer_anonymous"] in (True, "on", "true")
 
     def get_effective_transfer_path(self, relative_path: str = "") -> str:
         """Build the full remote path for FTP/SFTP transfers.

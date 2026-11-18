@@ -485,6 +485,45 @@ class SFTPClient(TransferClient):
             return False
 
 
+class SendRequestError(Exception):
+    """A send request that cannot start; the message is shown in the send modal."""
+
+
+def prepare_send_device(data: dict) -> Device:
+    """Resolve a send request's device and save the modal's transfer settings.
+
+    Settings are saved only when they leave the device able to transfer, so a
+    rejected send never overwrites a working configuration.
+
+    Args:
+        data: Decoded send request: ``device_id`` plus the send modal's
+            ``transfer_*`` fields (see ``Device.apply_transfer_settings``).
+
+    Returns:
+        The device, saved with the posted settings.
+
+    Raises:
+        SendRequestError: No or unknown device, no WiFi, an invalid port, or
+            settings without a protocol and host.
+    """
+    device_id = data.get("device_id")
+    if not device_id:
+        raise SendRequestError("Device not selected")
+    device = Device.objects.filter(pk=device_id).first()
+    if device is None:
+        raise SendRequestError("Device not found")
+    if not device.has_wifi:
+        raise SendRequestError("Device does not have WiFi")
+    try:
+        device.apply_transfer_settings(data)
+    except ValueError as e:
+        raise SendRequestError(str(e)) from e
+    if not device.has_transfer_config:
+        raise SendRequestError("Device has no transfer configuration")
+    device.save()
+    return device
+
+
 def create_transfer_client(device: Device) -> TransferClient:
     """Factory function to create appropriate transfer client."""
     if device.transfer_type == Device.TRANSFER_SFTP:

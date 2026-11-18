@@ -25,10 +25,10 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.text import slugify
 from django.views.decorators.http import require_GET, require_POST
 
-from devices.models import Device
 from django.conf import settings
 from library.models import DownloadJob, Game, SendJob, System
 from library.queues import enqueue_job
+from library.send import SendRequestError, get_send_files, prepare_send_device
 from library.tasks import create_download_bundle, run_send_upload
 from library.views.filters import rating_filter_q
 
@@ -1741,37 +1741,13 @@ def send_collection(request, creator, slug):
 
     try:
         data = json.loads(request.body)
-        device_id = data.get("device_id")
     except json.JSONDecodeError:
-        return HttpResponse("Invalid JSON", status=400)
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    if not device_id:
-        return HttpResponse("Device not selected", status=400)
-
-    device = get_object_or_404(Device, pk=device_id)
-
-    if not device.has_wifi:
-        return HttpResponse("Device does not have WiFi", status=400)
-
-    # Update transfer configuration if provided
-    transfer_type = data.get("transfer_type")
-    transfer_host = data.get("transfer_host")
-    transfer_port = data.get("transfer_port")
-    transfer_user = data.get("transfer_user")
-    transfer_password = data.get("transfer_password")
-
-    if transfer_type or transfer_host or transfer_user or transfer_password:
-        device.transfer_type = transfer_type or device.transfer_type
-        device.transfer_host = transfer_host or device.transfer_host
-        device.transfer_port = (
-            int(transfer_port) if transfer_port else device.transfer_port
-        )
-        device.transfer_user = transfer_user or device.transfer_user
-        device.transfer_password = transfer_password or device.transfer_password
-        device.save()
-
-    if not device.has_transfer_config:
-        return HttpResponse("Device has no transfer configuration", status=400)
+    try:
+        device = prepare_send_device(data)
+    except SendRequestError as e:
+        return JsonResponse({"error": str(e)}, status=400)
 
     # Get matched games
     matched_games = []
@@ -1781,10 +1757,7 @@ def send_collection(request, creator, slug):
             matched_games.append(game)
 
     if not matched_games:
-        return HttpResponse("No matched games to send", status=400)
-
-    # Create SendJob
-    from library.send import get_send_files
+        return JsonResponse({"error": "No matched games to send"}, status=400)
 
     # Use the utility to collect all files (ROMs + optionally images) to count total
     all_send_items = get_send_files(
@@ -1802,7 +1775,7 @@ def send_collection(request, creator, slug):
         )
 
     if files_total == 0:
-        return HttpResponse("No ROM files to upload", status=400)
+        return JsonResponse({"error": "No ROM files to upload"}, status=400)
 
     game_ids = [g.pk for g in matched_games]
 
@@ -1936,42 +1909,19 @@ def send_multi_collections(request):
     """
     try:
         data = json.loads(request.body)
-    except (json.JSONDecodeError, ValueError):
-        return HttpResponse("Invalid JSON", status=400)
+    except ValueError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    collection_ids = data.get("collection_ids", [])
-    device_id = data.get("device_id")
-    if not device_id:
-        return HttpResponse("Device not selected", status=400)
+    try:
+        device = prepare_send_device(data)
+    except SendRequestError as e:
+        return JsonResponse({"error": str(e)}, status=400)
 
-    device = get_object_or_404(Device, pk=device_id)
-    if not device.has_wifi:
-        return HttpResponse("Device does not have WiFi", status=400)
-
-    transfer_type = data.get("transfer_type")
-    transfer_host = data.get("transfer_host")
-    transfer_port = data.get("transfer_port")
-    transfer_user = data.get("transfer_user")
-    transfer_password = data.get("transfer_password")
-
-    if transfer_type or transfer_host or transfer_user or transfer_password:
-        device.transfer_type = transfer_type or device.transfer_type
-        device.transfer_host = transfer_host or device.transfer_host
-        device.transfer_port = (
-            int(transfer_port) if transfer_port else device.transfer_port
-        )
-        device.transfer_user = transfer_user or device.transfer_user
-        device.transfer_password = transfer_password or device.transfer_password
-        device.save()
-
-    if not device.has_transfer_config:
-        return HttpResponse("Device has no transfer configuration", status=400)
-
-    matched_games = _resolve_matched_games_for_collections(collection_ids)
+    matched_games = _resolve_matched_games_for_collections(
+        data.get("collection_ids", [])
+    )
     if not matched_games:
-        return HttpResponse("No matched games to send", status=400)
-
-    from library.send import get_send_files
+        return JsonResponse({"error": "No matched games to send"}, status=400)
 
     all_send_items = get_send_files(
         games=matched_games,
@@ -1986,7 +1936,7 @@ def send_multi_collections(request):
         )
 
     if files_total == 0:
-        return HttpResponse("No ROM files to upload", status=400)
+        return JsonResponse({"error": "No ROM files to upload"}, status=400)
 
     game_ids = [g.pk for g in matched_games]
     job = SendJob.objects.create(

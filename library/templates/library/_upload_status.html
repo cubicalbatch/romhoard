@@ -94,7 +94,7 @@
             <div class="flex items-center gap-3 py-2 px-3 bg-[var(--color-surface-alt)] rounded">
                 <span class="flex-1 text-[var(--color-text)] text-base truncate" title="{{ item.filename }}">{{ item.filename }}</span>
                 <select
-                    x-model="assignments['{{ item.temp_path }}']"
+                    x-model="assignments['{{ item.temp_path|escapejs }}']"
                     class="retro-select text-base"
                 >
                     <option value="">-- Select System --</option>

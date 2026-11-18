@@ -1,11 +1,14 @@
+{# Stored values travel as data-* attributes (plain HTML escaping), never inside the JS expression #}
 <div x-data
-     x-init="$store.transferConfig.type = '{{ device.transfer_type|default:'' }}'{% if not allow_none %} || 'ftp'{% endif %};
-             $store.transferConfig.host = '{{ device.transfer_host|default:'' }}';
-             $store.transferConfig.port = '{{ device.transfer_port|default:'' }}';
-             $store.transferConfig.user = '{{ device.transfer_user|default:'' }}';
-             $store.transferConfig.password = '{{ device.transfer_password|default:'' }}';
-             $store.transferConfig.anonymous = {{ device.transfer_anonymous|yesno:'true,false' }};
-             $store.transferConfig.pathPrefix = '{{ device.transfer_path_prefix|default:'' }}';">
+     data-device-id="{{ device.pk|default:'' }}"
+     data-type="{{ device.transfer_type|default:'' }}"
+     data-host="{{ device.transfer_host|default:'' }}"
+     data-port="{{ device.transfer_port|default:'' }}"
+     data-user="{{ device.transfer_user|default:'' }}"
+     data-password="{{ device.transfer_password|default:'' }}"
+     data-anonymous="{{ device.transfer_anonymous|yesno:'true,false' }}"
+     data-path-prefix="{{ device.transfer_path_prefix|default:'' }}"
+     x-init="$store.transferConfig.load($el.dataset)">
 
     <!-- Host (Primary Field) -->
     <div class="mb-4">
@@ -66,7 +69,6 @@
                     Protocol
                 </label>
                 <select name="transfer_type" x-model="$store.transferConfig.type" class="retro-select w-full">
-                    {% if allow_none %}<option value="">None (local only)</option>{% endif %}
                     <option value="ftp">FTP</option>
                     <option value="ftps">FTPS</option>
                     <option value="sftp">SFTP (SSH)</option>

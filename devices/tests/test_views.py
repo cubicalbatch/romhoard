@@ -465,6 +465,7 @@ def test_transfer_connection_without_prefix(client):
         # Verify test_write was called with default path
         mock_client.test_write.assert_called_with(".romhoard_test")
 
+
 @pytest.mark.django_db
 def test_device_edit(client):
     """Test editing a device."""
@@ -491,3 +492,142 @@ def test_device_edit(client):
     device.refresh_from_db()
     assert device.name == "New Name"
     assert device.root_path == "New/"
+
+
+def _edit_form(**transfer):
+    """Device edit POST with WiFi on; unchecked checkboxes are simply absent."""
+    return {"name": "Handheld", "root_path": "Roms/", "has_wifi": "on", **transfer}
+
+
+@pytest.mark.django_db
+def test_device_edit_saves_transfer_settings_verbatim(client):
+    """Passwords keep their spaces; unchecking Anonymous turns it off."""
+    device = Device.objects.create(
+        name="Handheld",
+        slug="handheld",
+        transfer_type=Device.TRANSFER_FTP,
+        transfer_host="10.0.0.2",
+        transfer_anonymous=True,
+    )
+    response = client.post(
+        reverse("devices:device_edit", kwargs={"slug": device.slug}),
+        _edit_form(
+            transfer_type="sftp",
+            transfer_host=" 10.0.0.3 ",
+            transfer_port="2222",
+            transfer_user="retro",
+            transfer_password=" pa'ss\\word ",
+            transfer_path_prefix="/mnt/SDCARD",
+        ),
+    )
+
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert device.transfer_type == Device.TRANSFER_SFTP
+    assert device.transfer_host == "10.0.0.3"
+    assert device.transfer_port == 2222
+    assert device.transfer_user == "retro"
+    assert device.transfer_password == " pa'ss\\word "
+    assert device.transfer_anonymous is False
+    assert device.transfer_path_prefix == "/mnt/SDCARD"
+
+
+@pytest.mark.django_db
+def test_device_edit_blank_password_keeps_stored_one(client):
+    device = Device.objects.create(
+        name="Handheld",
+        slug="handheld",
+        transfer_type=Device.TRANSFER_SFTP,
+        transfer_host="10.0.0.2",
+        transfer_user="retro",
+        transfer_password="keep-me",
+    )
+    client.post(
+        reverse("devices:device_edit", kwargs={"slug": device.slug}),
+        _edit_form(
+            transfer_type="sftp",
+            transfer_host="10.0.0.2",
+            transfer_port="",
+            transfer_user="retro",
+            transfer_password="",
+            transfer_path_prefix="",
+        ),
+    )
+
+    device.refresh_from_db()
+    assert device.transfer_password == "keep-me"
+    assert device.transfer_port is None
+
+
+@pytest.mark.django_db
+def test_device_edit_checking_anonymous_keeps_credentials(client):
+    """Anonymous disables (so omits) the credential inputs; they are kept for later."""
+    device = Device.objects.create(
+        name="Handheld",
+        slug="handheld",
+        transfer_type=Device.TRANSFER_FTP,
+        transfer_host="10.0.0.2",
+        transfer_user="retro",
+        transfer_password="s3cret",
+    )
+    client.post(
+        reverse("devices:device_edit", kwargs={"slug": device.slug}),
+        _edit_form(
+            transfer_type="ftp",
+            transfer_host="10.0.0.2",
+            transfer_port="",
+            transfer_anonymous="on",
+            transfer_path_prefix="",
+        ),
+    )
+
+    device.refresh_from_db()
+    assert device.transfer_anonymous is True
+    assert device.transfer_user == "retro"
+    assert device.transfer_password == "s3cret"
+
+
+@pytest.mark.django_db
+def test_device_create_saves_transfer_settings(client):
+    client.post(
+        reverse("devices:device_create"),
+        _edit_form(
+            transfer_type="ftp",
+            transfer_host="10.0.0.2",
+            transfer_port="2121",
+            transfer_user="retro",
+            transfer_password=" s3cret",
+            transfer_anonymous="on",
+            transfer_path_prefix="/mnt/SDCARD",
+        ),
+    )
+
+    device = Device.objects.get(slug="handheld")
+    assert device.transfer_type == Device.TRANSFER_FTP
+    assert device.transfer_host == "10.0.0.2"
+    assert device.transfer_port == 2121
+    assert device.transfer_user == "retro"
+    assert device.transfer_password == " s3cret"
+    assert device.transfer_anonymous is True
+    assert device.transfer_path_prefix == "/mnt/SDCARD"
+
+
+@pytest.mark.django_db
+def test_transfer_connection_tests_password_verbatim(client):
+    """Test Connection uses the password exactly as typed, like the save does."""
+    mock_client = MagicMock()
+    mock_client.connect.return_value = (True, "")
+    mock_client.test_write.return_value = (True, "")
+
+    with patch("library.send.SFTPClient", return_value=mock_client) as mock_sftp_class:
+        client.post(
+            reverse("devices:test_transfer_connection"),
+            {
+                "transfer_type": "sftp",
+                "transfer_host": "192.168.1.100",
+                "transfer_user": "user",
+                "transfer_password": " pa ss ",
+            },
+        )
+
+    assert mock_sftp_class.call_args.kwargs["password"] == " pa ss "
