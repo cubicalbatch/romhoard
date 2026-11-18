@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from django.urls import reverse
+from django.urls import resolve, reverse
 from devices.models import Device
 
 
@@ -85,6 +85,96 @@ def test_device_create(client):
     device = Device.objects.get(slug="new-device")
     assert device.name == "New Device"
     assert device.root_path == "Roms/"
+
+
+LONG_DEVICE_NAME = (
+    "Anbernic RG35XX Plus running the latest muOS build with a 256 GB card"
+)
+DEVICE_SLUG_MAX = Device._meta.get_field("slug").max_length
+
+
+def _create_device(client, name):
+    """Create a device through the form and check every page that links to it."""
+    response = client.post(
+        reverse("devices:device_create"), {"name": name, "root_path": "Roms/"}
+    )
+    assert response.status_code == 302
+    assert response.url == reverse("devices:device_list")
+    device = Device.objects.get(name=name)
+    assert 0 < len(device.slug) <= DEVICE_SLUG_MAX
+    assert client.get(response.url).status_code == 200
+    edit_url = reverse("devices:device_edit", kwargs={"slug": device.slug})
+    assert client.get(edit_url).status_code == 200
+    return device
+
+
+@pytest.mark.django_db
+def test_device_create_long_name_truncates_slug(client):
+    device = _create_device(client, LONG_DEVICE_NAME)
+    assert device.slug == "anbernic-rg35xx-plus-running-the-latest-muos-build"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("name", ["ミヨミニ", "★★★", "🎮 🕹️"])
+def test_device_create_name_without_ascii_falls_back(client, name):
+    assert _create_device(client, name).slug == "device"
+
+
+@pytest.mark.django_db
+def test_device_create_fallback_slugs_are_unique(client):
+    first = _create_device(client, "ミヨミニ")
+    second = _create_device(client, "★★★")
+    assert (first.slug, second.slug) == ("device", "device-1")
+
+
+@pytest.mark.django_db
+def test_device_create_counter_suffix_fits_at_max_length(client):
+    Device.objects.create(name="Existing", slug="a" * 50)
+    assert _create_device(client, "a" * 60).slug == "a" * 48 + "-1"
+
+
+@pytest.mark.django_db
+def test_device_create_repeated_long_names_stay_unique_and_short(client):
+    slugs = {_create_device(client, f"{LONG_DEVICE_NAME} {i}").slug for i in range(11)}
+    assert len(slugs) == 11
+    assert "anbernic-rg35xx-plus-running-the-latest-muos-bu-10" in slugs
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "name,slug",
+    [("Presets", "presets-1"), ("Import", "import-1"), ("New", "new")],
+)
+def test_device_named_like_static_route_keeps_working_links(client, name, slug):
+    """``presets/<slug>/`` would capture ``presets/edit/`` before the device route."""
+    device = _create_device(client, name)
+    assert device.slug == slug
+    for view in (
+        "devices:device_edit",
+        "devices:device_delete",
+        "devices:export_device",
+    ):
+        url = reverse(view, kwargs={"slug": device.slug})
+        assert resolve(url).view_name == view
+
+
+@pytest.mark.django_db
+def test_device_rename_keeps_slug(client):
+    device = Device.objects.create(name="Miyoo", slug="miyoo")
+    response = client.post(
+        reverse("devices:device_edit", kwargs={"slug": "miyoo"}),
+        {"name": "ミヨミニ", "root_path": "Roms/"},
+    )
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert (device.name, device.slug) == ("ミヨミニ", "miyoo")
+    assert client.get(reverse("devices:device_list")).status_code == 200
+
+
+@pytest.mark.django_db
+def test_device_form_limits_name_length(client):
+    response = client.get(reverse("devices:device_create"))
+    assert 'name="name" id="name" required maxlength="100"' in response.content.decode()
 
 
 @pytest.mark.django_db

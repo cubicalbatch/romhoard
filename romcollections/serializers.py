@@ -19,6 +19,7 @@ from library.merge import find_existing_game
 from library.metadata.screenscraper import ScreenScraperClient
 from library.models import Game, GameImage, MetadataJob, System
 from library.queues import enqueue_job
+from library.slugs import reserved_words
 from library.tasks import run_metadata_job_for_game
 
 from .models import Collection, CollectionEntry
@@ -410,11 +411,13 @@ def validate_import_data(data: dict[str, Any]) -> None:
         raise ImportError(
             "Invalid format: 'slug' must contain only letters, numbers, hyphens or underscores"
         ) from exc
-    for field, max_length in (("description", 1000), ("creator", 255)):
-        if field in collection_data:
-            if field == "creator" and collection_data[field] is None:
-                continue  # Older exports use null for the default local creator.
-            _validate_string(collection_data[field], field, max_length)
+    if "description" in collection_data:
+        _validate_string(collection_data["description"], "description", 1000)
+    if collection_data.get("creator") is not None:
+        # null (older exports) and "" import into the default local creator.
+        _validate_string(collection_data["creator"], "creator", 255)
+        if collection_data["creator"]:
+            _validate_creator(collection_data["creator"])
     for field in ("is_public", "is_community", "is_personal"):
         if field in collection_data and not isinstance(collection_data[field], bool):
             raise ImportError(f"Invalid format: '{field}' must be a boolean")
@@ -459,6 +462,25 @@ def validate_import_data(data: dict[str, Any]) -> None:
                 f"Invalid format: duplicate entry {i}: {entry['game_name']}"
             )
         seen_entries.add(key)
+
+
+def _validate_creator(creator: str) -> None:
+    """Reject a creator the collection URLs cannot carry.
+
+    The creator is the first URL segment and, with the slug, identifies the
+    collection across exports, so it is refused rather than rewritten.
+    """
+    _validate_string(creator, "creator", 255, required=True)
+    try:
+        validate_slug(creator)
+    except ValidationError as exc:
+        raise ImportError(
+            "Invalid format: 'creator' must contain only letters, numbers, hyphens or underscores"
+        ) from exc
+    if creator in reserved_words("romcollections.urls"):
+        raise ImportError(
+            f"Invalid format: 'creator' '{creator}' is reserved by RomHoard's collection URLs"
+        )
 
 
 def _validate_string(
@@ -517,7 +539,7 @@ def import_collection(
     creator = creator_override or collection_data.get("creator") or "local"
 
     # Check for existing collection with same creator+slug
-    _validate_string(creator, "creator", 255, required=True)
+    _validate_creator(creator)
     existing = (
         Collection.objects.select_for_update()
         .filter(creator=creator, slug=slug)

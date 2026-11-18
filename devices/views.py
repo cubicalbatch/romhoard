@@ -8,10 +8,10 @@ from django.contrib import messages
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.utils.text import slugify
 from django.views.decorators.http import require_POST
 
 from library.models import Setting, System
+from library.slugs import reserved_words, unique_slug
 
 from .models import Device, DevicePreset
 
@@ -69,13 +69,9 @@ def device_create(request):
             }
             return render(request, "devices/device_form.html", context)
 
-        # Generate unique slug
-        slug = slugify(name)
-        base_slug = slug
-        counter = 1
-        while Device.objects.filter(slug=slug).exists():
-            slug = f"{base_slug}-{counter}"
-            counter += 1
+        slug = unique_slug(
+            Device, name, "device", reserved=reserved_words("devices.urls")
+        )
 
         # Parse system_paths JSON
         system_paths_json = request.POST.get("system_paths", "{}").strip()

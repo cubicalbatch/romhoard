@@ -25,7 +25,7 @@ def collection_with_entries(db):
         slug="best-platformers",
         name="Best Platformers",
         description="My favorite platforming games",
-        creator="Test User",
+        creator="test-user",
         tags=["platformer", "favorites"],
     )
     CollectionEntry.objects.create(
@@ -58,7 +58,7 @@ class TestExportCollection:
         assert data["collection"]["slug"] == "best-platformers"
         assert data["collection"]["name"] == "Best Platformers"
         assert data["collection"]["description"] == "My favorite platforming games"
-        assert data["collection"]["creator"] == "Test User"
+        assert data["collection"]["creator"] == "test-user"
         assert data["collection"]["tags"] == ["platformer", "favorites"]
         assert data["collection"]["is_community"] is False
 
@@ -276,6 +276,19 @@ class TestImportCollectionOverrides:
 
         assert result["collection"].creator == "hub-user"
 
+    @pytest.mark.parametrize("creator", ["Hub User", "u"])
+    def test_creator_override_must_be_routable(self, db, creator):
+        """An override the collection URLs cannot carry is refused, not rewritten."""
+        data = {
+            "romhoard_collection": {"version": "1.0"},
+            "collection": {"slug": "no-creator", "name": "No Creator"},
+            "entries": [],
+        }
+
+        with pytest.raises(ImportError, match="creator"):
+            import_collection(data, creator_override=creator)
+        assert not Collection.objects.filter(slug="no-creator").exists()
+
     def test_force_public_overrides_is_public_false(self, db):
         """Test force_public=True overrides is_public=False in JSON."""
         data = {
@@ -378,7 +391,7 @@ class TestRoundTrip:
         assert new_collection.slug == "best-platformers"
         assert new_collection.name == "Best Platformers"
         assert new_collection.description == "My favorite platforming games"
-        assert new_collection.creator == "Test User"
+        assert new_collection.creator == "test-user"
         assert new_collection.tags == ["platformer", "favorites"]
 
         entries = list(new_collection.entries.all())
@@ -1080,7 +1093,9 @@ class TestValidateCollectionZip:
         result = validate_collection_zip(str(zip_path), max_uncompressed=1000)
 
         assert result.is_valid is False
-        assert any("zip bomb" in e.lower() or "expand" in e.lower() for e in result.errors)
+        assert any(
+            "zip bomb" in e.lower() or "expand" in e.lower() for e in result.errors
+        )
 
     def test_validate_file_size_limit(self, tmp_path):
         """Test validation fails when file exceeds max size."""
@@ -1100,7 +1115,9 @@ class TestValidateCollectionZip:
         result = validate_collection_zip(str(zip_path), max_size=10)
 
         assert result.is_valid is False
-        assert any("too large" in e.lower() or "max" in e.lower() for e in result.errors)
+        assert any(
+            "too large" in e.lower() or "max" in e.lower() for e in result.errors
+        )
 
     def test_validate_with_cover_image(self, tmp_path):
         """Test validation detects cover image."""
@@ -1149,9 +1166,7 @@ class TestValidateCollectionZip:
         collection_data = {
             "romhoard_collection": {"version": "1.0"},
             "collection": {"slug": "images-test", "name": "Images Test"},
-            "entries": [
-                {"game_name": "Game 1", "system_slug": "snes", "position": 0}
-            ],
+            "entries": [{"game_name": "Game 1", "system_slug": "snes", "position": 0}],
         }
 
         with zipfile.ZipFile(zip_path, "w") as zipf:

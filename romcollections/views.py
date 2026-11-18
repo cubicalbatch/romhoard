@@ -22,13 +22,13 @@ from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
-from django.utils.text import slugify
 from django.views.decorators.http import require_GET, require_POST
 
 from django.conf import settings
 from library.models import DownloadJob, Game, SendJob, System
 from library.queues import enqueue_job
 from library.send import SendRequestError, get_send_files, prepare_send_device
+from library.slugs import fit_slug, reserved_words, unique_slug
 from library.tasks import create_download_bundle, run_send_upload
 from library.views.filters import rating_filter_q
 
@@ -837,22 +837,23 @@ def collection_create(request):
             return render(request, "collections/collection_form.html", context)
 
         # Slugify creator for URL-safe value
-        creator = slugify(creator_input)
+        creator = fit_slug(
+            creator_input, Collection._meta.get_field("creator").max_length
+        )
         if not creator:
             context = {
                 "error": "Creator must contain URL-safe characters",
                 "is_create": True,
             }
             return render(request, "collections/collection_form.html", context)
+        if creator in reserved_words("romcollections.urls"):
+            context = {
+                "error": f"Creator '{creator}' is reserved by RomHoard's collection URLs",
+                "is_create": True,
+            }
+            return render(request, "collections/collection_form.html", context)
 
-        slug = slugify(name)
-        base_slug = slug
-        counter = 1
-        # Check uniqueness within creator namespace
-        while Collection.objects.filter(creator=creator, slug=slug).exists():
-            slug = f"{base_slug}-{counter}"
-            counter += 1
-
+        slug = unique_slug(Collection, name, "collection", creator=creator)
         tags = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
 
         collection = Collection.objects.create(

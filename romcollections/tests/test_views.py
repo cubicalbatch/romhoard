@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from django.urls import reverse
+from django.urls import resolve, reverse
 
 from library.models import DownloadJob, Game, ROM, ROMSet, System
 from romcollections.models import Collection, CollectionEntry
@@ -1080,6 +1080,132 @@ class TestCollectionCreateView:
         assert not Collection.objects.filter(name="Too Long Description").exists()
 
 
+LONG_COLLECTION_NAME = "Every Licensed Game Boy Color Game Released in North America"
+
+
+class TestCollectionCreateSlug:
+    """Names that slugify too long or to nothing still yield a usable collection."""
+
+    SLUG_MAX = Collection._meta.get_field("slug").max_length
+
+    def _create(self, client, name, creator="local"):
+        response = client.post(
+            reverse("romcollections:collection_create"),
+            {"name": name, "creator": creator},
+        )
+        assert response.status_code == 302
+        collection = Collection.objects.get(creator=creator, name=name)
+        assert 0 < len(collection.slug) <= self.SLUG_MAX
+        assert response.url == collection.get_absolute_url()
+        assert client.get(response.url).status_code == 200
+        assert client.get(reverse("romcollections:collection_list")).status_code == 200
+        return collection
+
+    def test_long_name_is_truncated_to_field_length(self, client, db):
+        collection = self._create(client, LONG_COLLECTION_NAME)
+        assert collection.slug == ("every-licensed-game-boy-color-game-released-in-nor")
+
+    def test_truncation_drops_trailing_hyphen(self, client, db):
+        # Cutting "aaa...a-b" to 50 chars would leave a trailing hyphen
+        collection = self._create(client, "a" * 49 + " b")
+        assert collection.slug == "a" * 49
+
+    @pytest.mark.parametrize("name", ["ファミコン名作", "★★★", "🎮 🕹️"])
+    def test_name_without_ascii_falls_back(self, client, db, name):
+        collection = self._create(client, name)
+        assert collection.slug == "collection"
+
+    def test_fallback_slugs_are_unique(self, client, db):
+        first = self._create(client, "ファミコン名作")
+        second = self._create(client, "★★★")
+        assert (first.slug, second.slug) == ("collection", "collection-1")
+
+    def test_counter_suffix_fits_at_max_length(self, client, db):
+        Collection.objects.create(creator="local", slug="a" * 50, name="Existing")
+        collection = self._create(client, "a" * 60)
+        assert collection.slug == "a" * 48 + "-1"
+
+    def test_repeated_long_names_stay_unique_and_short(self, client, db):
+        slugs = {
+            self._create(client, f"{LONG_COLLECTION_NAME} #{i}").slug for i in range(11)
+        }
+        assert len(slugs) == 11
+        assert "every-licensed-game-boy-color-game-released-in-10" in slugs
+
+    def test_same_name_for_other_creator_reuses_slug(self, client, db):
+        first = self._create(client, LONG_COLLECTION_NAME, creator="alice")
+        second = self._create(client, LONG_COLLECTION_NAME, creator="bob")
+        assert first.slug == second.slug
+
+    def test_overlong_creator_is_truncated(self, client, db):
+        max_creator = Collection._meta.get_field("creator").max_length
+        response = client.post(
+            reverse("romcollections:collection_create"),
+            {"name": "Mine", "creator": "x" * (max_creator + 20)},
+        )
+        assert response.status_code == 302
+        collection = Collection.objects.get(name="Mine")
+        assert collection.creator == "x" * max_creator
+        assert client.get(response.url).status_code == 200
+
+    @pytest.mark.parametrize(
+        "creator,name",
+        [("u", "Picks"), ("import", "Preview"), ("favorites", "Toggle")],
+    )
+    def test_creator_shadowed_by_static_route_is_rejected(
+        self, client, db, creator, name
+    ):
+        """``u/<creator>/``, ``import/preview/<token>/`` and
+        ``favorites/toggle/<pk>/`` would capture this collection's pages."""
+        response = client.post(
+            reverse("romcollections:collection_create"),
+            {"name": name, "creator": creator},
+        )
+        assert response.status_code == 200
+        assert "reserved" in response.content.decode()
+        assert not Collection.objects.filter(name=name).exists()
+
+    @pytest.mark.parametrize("creator", ["new", "search", "picker"])
+    def test_creator_matching_single_segment_route_keeps_working_links(
+        self, client, db, creator
+    ):
+        """One-segment static routes never match ``<creator>/<slug>/...``."""
+        collection = self._create(client, "Preview", creator=creator)
+        from romcollections import urls
+
+        for pattern in urls.urlpatterns:
+            if not str(pattern.pattern).startswith("<slug:creator>/<slug:slug>/"):
+                continue
+            kwargs = {name: 1 for name in pattern.pattern.converters}
+            kwargs.update(creator=collection.creator, slug=collection.slug)
+            view = f"romcollections:{pattern.name}"
+            assert resolve(reverse(view, kwargs=kwargs)).view_name == view
+
+    def test_rename_keeps_slug(self, client, collection):
+        """Edit never re-slugifies: the URL stays stable whatever the new name."""
+        response = client.post(
+            reverse(
+                "romcollections:collection_edit",
+                kwargs={"creator": collection.creator, "slug": collection.slug},
+            ),
+            {"name": "ファミコン名作"},
+        )
+        assert response.status_code == 302
+        collection.refresh_from_db()
+        assert (collection.name, collection.slug) == (
+            "ファミコン名作",
+            "test-collection",
+        )
+        assert client.get(response.url).status_code == 200
+        assert client.get(reverse("romcollections:collection_list")).status_code == 200
+
+    def test_form_limits_name_and_creator_length(self, client, db):
+        response = client.get(reverse("romcollections:collection_create"))
+        content = response.content.decode()
+        assert 'name="name" id="name" required maxlength="255"' in content
+        assert 'name="creator" id="creator" maxlength="255"' in content
+
+
 class TestCollectionEditView:
     def test_edit_get(self, client, collection):
         """Test GET for edit form."""
@@ -1532,7 +1658,7 @@ class TestUpdateEntryNotesView:
     def test_update_entry_notes_has_roms_false(self, client, collection, system):
         """Test that has_roms=False when game has no ROMs."""
         # Create a game without any ROMSets
-        game_no_roms = Game.objects.create(name="Super Mario World", system=system)
+        Game.objects.create(name="Super Mario World", system=system)
         # Create an entry that matches this game
         entry = CollectionEntry.objects.create(
             collection=collection,
@@ -1695,7 +1821,7 @@ class TestImportCollectionView:
         )
 
         # Create game
-        game = Game.objects.create(name="Test Game", system=system)
+        Game.objects.create(name="Test Game", system=system)
 
         # Set up images directory
         images_dir = tmp_path / "images_output"
@@ -1736,6 +1862,89 @@ class TestImportCollectionView:
         # Imported collections get creator="local" if not provided
         collection = Collection.objects.get(creator="local", slug="images-import")
         assert collection.name == "Images Import"
+
+
+def _import_payload(creator):
+    return {
+        "romhoard_collection": {"version": "1.0"},
+        "collection": {"slug": "picks", "name": "Picks", "creator": creator},
+        "entries": [{"game_name": "Test Game", "system_slug": "snes"}],
+    }
+
+
+def _zip_bytes(data):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zipf:
+        zipf.writestr("collection.json", json.dumps(data))
+    return buffer.getvalue()
+
+
+class TestImportRejectsUnroutableCreator:
+    """A creator the collection URLs cannot carry is refused on every import path.
+
+    The creator is part of the collection's identity across exports, so it is
+    rejected rather than rewritten.
+    """
+
+    @pytest.fixture(params=["John Doe", "ファミコン", "u", "import", "favorites"])
+    def creator(self, request):
+        return request.param
+
+    def _assert_rejected(self, client, response):
+        assert response.status_code == 200
+        assert "creator" in response.content.decode()
+        assert not Collection.objects.filter(slug="picks").exists()
+        assert client.get(reverse("romcollections:collection_list")).status_code == 200
+
+    def test_json_file(self, client, db, creator):
+        from io import BytesIO
+
+        file = BytesIO(json.dumps(_import_payload(creator)).encode())
+        file.name = "collection.json"
+        response = client.post(
+            reverse("romcollections:import_collection"), {"file": file}
+        )
+        self._assert_rejected(client, response)
+
+    def test_zip_file(self, client, db, creator):
+        from io import BytesIO
+
+        file = BytesIO(_zip_bytes(_import_payload(creator)))
+        file.name = "collection.zip"
+        response = client.post(
+            reverse("romcollections:import_collection"), {"file": file}
+        )
+        self._assert_rejected(client, response)
+
+    def test_json_url(self, client, db, creator):
+        from unittest.mock import patch
+
+        with patch(
+            "romhoard.url_fetch.fetch_json_from_url",
+            return_value=_import_payload(creator),
+        ):
+            response = client.post(
+                reverse("romcollections:import_collection"),
+                {"url": "https://example.com/picks.json"},
+            )
+        self._assert_rejected(client, response)
+
+    def test_zip_url(self, client, db, creator):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        def download(url, dest):
+            Path(dest).write_bytes(_zip_bytes(_import_payload(creator)))
+
+        with patch("romhoard.url_fetch.fetch_zip_from_url", side_effect=download):
+            response = client.post(
+                reverse("romcollections:import_collection"),
+                {"url": "https://example.com/picks.zip"},
+            )
+        self._assert_rejected(client, response)
 
 
 class TestDownloadCollectionView:
@@ -1868,9 +2077,7 @@ class TestDownloadMultiCollectionsView:
 
         response = client.post(
             reverse("romcollections:download_multi_collections"),
-            data=json.dumps(
-                {"collection_ids": [collection_with_entry.pk, other.pk]}
-            ),
+            data=json.dumps({"collection_ids": [collection_with_entry.pk, other.pk]}),
             content_type="application/json",
         )
         assert response.status_code == 200
@@ -1993,9 +2200,7 @@ class TestEstimateSelectionSizeView:
     """Tests for the collection/entry size estimate endpoint."""
 
     def _rom_for(self, game, size=1000):
-        romset = game.rom_sets.first() or ROMSet.objects.create(
-            game=game, region="USA"
-        )
+        romset = game.rom_sets.first() or ROMSet.objects.create(game=game, region="USA")
         game.default_rom_set = romset
         game.save(update_fields=["default_rom_set"])
         return ROM.objects.create(
@@ -2021,18 +2226,24 @@ class TestEstimateSelectionSizeView:
         )
         assert response.status_code == 400
 
-    def test_collection_sums_matched_default_romset(self, client, collection_with_entry, game):
+    def test_collection_sums_matched_default_romset(
+        self, client, collection_with_entry, game
+    ):
         """A collection's estimate sums the matched game's default ROMSet."""
         self._rom_for(game, size=2000)
         response = client.post(
             reverse("romcollections:selection_size"),
-            data=json.dumps({"ids": [collection_with_entry.pk], "item_type": "collection"}),
+            data=json.dumps(
+                {"ids": [collection_with_entry.pk], "item_type": "collection"}
+            ),
             content_type="application/json",
         )
         assert response.status_code == 200
         assert json.loads(response.content) == {"total_bytes": 2000}
 
-    def test_collection_dedup_shared_game(self, client, collection_with_entry, game, system):
+    def test_collection_dedup_shared_game(
+        self, client, collection_with_entry, game, system
+    ):
         """Shared games across collections are counted once."""
         self._rom_for(game, size=2000)
         other = Collection.objects.create(creator="local", slug="other", name="Other")
@@ -2082,4 +2293,3 @@ class TestEstimateSelectionSizeView:
         )
         assert response.status_code == 200
         assert json.loads(response.content) == {"total_bytes": 0}
-

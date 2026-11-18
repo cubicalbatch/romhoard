@@ -52,7 +52,7 @@
                     <label for="name" class="block text-base font-medium mb-1">
                         Name *
                     </label>
-                    <input type="text" name="name" id="name" required
+                    <input type="text" name="name" id="name" required maxlength="255"
                            value="{% if collection %}{{ collection.name }}{% endif %}"
                            class="retro-input w-full">
                 </div>
@@ -75,7 +75,7 @@
                     <label for="creator" class="block text-base font-medium mb-1">
                         Creator
                     </label>
-                    <input type="text" name="creator" id="creator"
+                    <input type="text" name="creator" id="creator" maxlength="255"
                            value="{% if collection %}{{ collection.creator }}{% endif %}"
                            class="retro-input w-full">
                 </div>
