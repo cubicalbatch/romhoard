@@ -240,6 +240,28 @@ class TestScanJobIntegration(TestCase):
         self.assertEqual(scan_job.added, 1)
         self.assertEqual(scan_job.errors, [])
 
+    def test_scan_of_unmounted_path_reports_error_and_keeps_roms(self):
+        """A scheduled scan of an empty (unmounted) path shows why nothing was removed."""
+        from library.models import ROM, Game, ROMSet
+
+        game = Game.objects.create(name="Kept", system=self.test_system)
+        rom_set = ROMSet.objects.create(game=game, region="")
+        ROM.objects.create(
+            rom_set=rom_set,
+            file_path=str(Path(self.temp_dir) / "kept.test"),
+            file_name="kept.test",
+            file_size=1,
+        )
+        scan_job = ScanJob.objects.create(path=self.temp_dir, task_id="test-task")
+
+        run_scan.func(create_mock_context(), scan_job.pk)
+
+        scan_job.refresh_from_db()
+        self.assertEqual(scan_job.deleted_roms, 0)
+        self.assertEqual(len(scan_job.errors), 1)
+        self.assertIn("No files found under", scan_job.errors[0])
+        self.assertTrue(ROM.objects.filter(rom_set__game=game).exists())
+
 
 class TestMetadataJobDeletion(TestCase):
     """Metadata workers tolerate library deletion while starting."""

@@ -5,6 +5,7 @@ Scans directories for ROM files and adds them to the database.
 
 import os
 import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -970,6 +971,33 @@ def process_archive(
     return results
 
 
+@dataclass
+class ScanResult:
+    """Outcome of one scan_directory call, returned to callers as a dict.
+
+    Attributes:
+        added: Number of new ROMs added
+        skipped: Number of existing ROMs skipped
+        reclassified: Number of ROMs re-imported under another system
+        deleted_roms: Number of ROMs deleted (gone or no longer ROMs)
+        images_added: Number of new images added
+        images_skipped: Number of existing images skipped
+        identification_queued: Number of Hasheous identification jobs
+        metadata_queued: Number of games whose metadata fetch was queued
+        errors: List of error messages
+    """
+
+    added: int = 0
+    skipped: int = 0
+    reclassified: int = 0
+    deleted_roms: int = 0
+    images_added: int = 0
+    images_skipped: int = 0
+    identification_queued: int = 0
+    metadata_queued: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
 def scan_directory(
     base_path: str,
     progress_callback: Optional[Callable[[dict], None]] = None,
@@ -983,7 +1011,9 @@ def scan_directory(
     another system is re-imported there (unless the user set its system by
     hand), and a stored ROM the scan no longer finds as a ROM, on disk or as
     a recognized archive member, is deleted along with any orphaned ROMSets
-    and Games. ROMs inside unreadable archives or directories are kept.
+    and Games. ROMs inside unreadable archives or directories are kept, and
+    nothing is deleted when the path holds no files at all (an unmounted
+    drive looks exactly like that); an error reports the skipped cleanup.
 
     Args:
         base_path: Path to scan recursively
@@ -993,32 +1023,14 @@ def scan_directory(
         fetch_metadata: If True, auto-queue ScreenScraper metadata for new games
 
     Returns:
-        dict with keys:
-            - added: Number of new ROMs added
-            - skipped: Number of existing ROMs skipped
-            - reclassified: Number of ROMs re-imported under another system
-            - deleted_roms: Number of ROMs deleted (gone or no longer ROMs)
-            - images_added: Number of new images added
-            - images_skipped: Number of existing images skipped
-            - identification_queued: Number of Hasheous identification jobs
-            - metadata_queued: Number of games whose metadata fetch was queued
-            - errors: List of error messages
+        The ScanResult fields as a dict, with every key always present.
     """
     base_path = os.path.abspath(base_path)
     logger.info("Starting scan of directory: %s", base_path)
 
     if not os.path.isdir(base_path):
         logger.error("Directory not found: %s", base_path)
-        return {
-            "added": 0,
-            "skipped": 0,
-            "marked_missing": 0,
-            "images_added": 0,
-            "images_skipped": 0,
-            "identification_queued": 0,
-            "metadata_queued": 0,
-            "errors": [f"Directory not found: {base_path}"],
-        }
+        return asdict(ScanResult(errors=[f"Directory not found: {base_path}"]))
 
     added = 0
     skipped = 0
@@ -1290,6 +1302,17 @@ def scan_directory(
         file_path__startswith=os.path.join(base_path, ""),
     ).select_related("rom_set", "rom_set__game")
 
+    # A path with no files at all is more likely an unmounted drive than a
+    # library the user emptied; keep its ROMs rather than wipe them.
+    if progress_state["files_processed"] == 0 and roms_under_path.exists():
+        message = (
+            f"No files found under {base_path}; kept its stored ROMs instead "
+            "of deleting them. Is the drive mounted?"
+        )
+        logger.warning(message)
+        errors.append(message)
+        roms_under_path = ROM.objects.none()
+
     for rom in roms_under_path:
         if rom.file_path in seen_paths:
             continue
@@ -1336,14 +1359,16 @@ def scan_directory(
         metadata_queued,
         len(errors),
     )
-    return {
-        "added": added,
-        "skipped": skipped,
-        "reclassified": reclassified,
-        "deleted_roms": deleted_roms,
-        "images_added": images_added,
-        "images_skipped": images_skipped,
-        "identification_queued": identification_queued,
-        "metadata_queued": metadata_queued,
-        "errors": errors,
-    }
+    return asdict(
+        ScanResult(
+            added=added,
+            skipped=skipped,
+            reclassified=reclassified,
+            deleted_roms=deleted_roms,
+            images_added=images_added,
+            images_skipped=images_skipped,
+            identification_queued=identification_queued,
+            metadata_queued=metadata_queued,
+            errors=errors,
+        )
+    )

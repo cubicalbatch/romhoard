@@ -1461,6 +1461,36 @@ class TestRescanReconciliation(TestCase):
         self.assertTrue(ROM.objects.exists())
         self.assertTrue(result["errors"])
 
+    def test_rescan_of_empty_directory_keeps_library(self):
+        """An empty scan path (e.g. an unmounted NAS) never wipes its ROMs."""
+        rom_file = self.rom_library / "GBA" / "Mario.gba"
+        self._store("gba", "Mario", str(rom_file))
+        # The scan path exists, but its drive is not mounted: no files at all.
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["deleted_roms"], 0)
+        self.assertEqual(ROM.objects.get().file_path, str(rom_file))
+        self.assertTrue(ROMSet.objects.exists())
+        self.assertTrue(Game.objects.exists())
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn(f"No files found under {self.rom_library}", result["errors"][0])
+        self.assertIn("mounted", result["errors"][0])
+
+    def test_rescan_still_deletes_removed_roms_when_files_remain(self):
+        """Removing some ROMs from a populated folder still deletes their records."""
+        gba = self.rom_library / "GBA"
+        gba.mkdir()
+        (gba / "Zelda.gba").write_bytes(b"fake gba")
+        self._store("gba", "Mario", str(gba / "Mario.gba"))
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["deleted_roms"], 1)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(ROM.objects.get().file_name, "Zelda.gba")
+        self.assertFalse(Game.objects.filter(name="Mario").exists())
+
     def test_scan_leaves_sibling_folder_with_shared_prefix_alone(self):
         """Scanning /roms/GB must not touch ROMs stored under /roms/GBA."""
         gb = self.rom_library / "GB"
@@ -1473,6 +1503,7 @@ class TestRescanReconciliation(TestCase):
         result = scan_directory(str(gb), fetch_metadata=False)
 
         self.assertEqual(result["deleted_roms"], 0)
+        self.assertEqual(result["errors"], [])
         self.assertTrue(ROM.objects.exists())
 
     def test_rescan_keeps_binary_md_rom_in_unrecognized_folder(self):
@@ -1508,6 +1539,43 @@ class TestRescanReconciliation(TestCase):
         self.assertEqual(result["deleted_roms"], 0)
         self.assertEqual(result["skipped"], 1)
         self.assertEqual(ROM.objects.get().pk, rom_pk)
+
+
+class TestMissingScanPath(TestCase):
+    """A scan path that does not exist reports the problem with a full result."""
+
+    def setUp(self):
+        import tempfile
+
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.missing = self.temp_dir / "not-mounted"
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_missing_path_result_has_same_keys_as_normal_scan(self):
+        """Both of scan_directory's returns expose identical keys."""
+        result = scan_directory(str(self.missing), fetch_metadata=False)
+        normal = scan_directory(str(self.temp_dir), fetch_metadata=False)
+
+        self.assertEqual(result.keys(), normal.keys())
+        self.assertEqual(result["deleted_roms"], 0)
+        self.assertEqual(result["errors"], [f"Directory not found: {self.missing}"])
+
+    def test_scan_command_reports_missing_path(self):
+        """`manage.py scan` on a missing path prints the error instead of crashing."""
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("scan", str(self.missing), stdout=out)
+
+        output = out.getvalue()
+        self.assertIn("Deleted: 0", output)
+        self.assertIn(f"Directory not found: {self.missing}", output)
 
 
 class TestArchiveAsRomContentGate(TestCase):

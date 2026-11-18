@@ -259,7 +259,7 @@ class TestTaskAbortChecking:
                 return {
                     "added": 0,
                     "skipped": 0,
-                    "marked_missing": 0,
+                    "deleted_roms": 0,
                     "images_added": 0,
                     "images_skipped": 0,
                 }
