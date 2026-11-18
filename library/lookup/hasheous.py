@@ -46,9 +46,8 @@ PLATFORM_TO_SLUG = {
     "Nintendo 64": "n64",
     "Nintendo DS": "nds",
     "Nintendo 3DS": "3ds",
-    "Nintendo GameCube": "gc",
+    "Nintendo GameCube": "gamecube",
     "Nintendo Wii": "wii",
-    "Nintendo Wii U": "wiiu",
     "Nintendo Switch": "switch",
     "Nintendo Virtual Boy": "vb",
     "Pokemon Mini": "pokemini",
@@ -67,7 +66,6 @@ PLATFORM_TO_SLUG = {
     "Sony PlayStation 2": "ps2",
     "Sony PlayStation 3": "ps3",
     "Sony PlayStation Portable": "psp",
-    "Sony PlayStation Vita": "psvita",
     # Atari
     "Atari 2600": "2600",
     "Atari 5200": "5200",
@@ -79,11 +77,10 @@ PLATFORM_TO_SLUG = {
     "NEC PC Engine": "pce",
     "TurboGrafx-16": "pce",
     "NEC PC Engine SuperGrafx": "sgfx",
-    "NEC PC-FX": "pcfx",
     # SNK
     "Neo Geo Pocket": "ngp",
-    "Neo Geo Pocket Color": "ngpc",
-    "Neo Geo CD": "neogeocd",
+    "Neo Geo Pocket Color": "ngp",
+    "Neo Geo CD": "neocd",
     "Neo Geo": "neogeo",
     # Other
     "Arcade": "arcade",
@@ -93,16 +90,21 @@ PLATFORM_TO_SLUG = {
     "Intellivision": "intv",
     "Vectrex": "vectrex",
     "WonderSwan": "ws",
-    "WonderSwan Color": "wsc",
+    "WonderSwan Color": "ws",
     "Bandai WonderSwan": "ws",
-    "Bandai WonderSwan Color": "wsc",
+    "Bandai WonderSwan Color": "ws",
     "Watara Supervision": "supervision",
     "Tiger Game.com": "gamecom",
     "Commodore 64": "c64",
     "Commodore Amiga": "amiga",
     "3DO": "3do",
-    "Philips CD-i": "cdi",
 }
+
+# Hasheous platforms with no RomHoard system: never a match, but known, so
+# they are not reported as missing from PLATFORM_TO_SLUG
+UNSUPPORTED_PLATFORMS = frozenset(
+    {"Nintendo Wii U", "Sony PlayStation Vita", "NEC PC-FX", "Philips CD-i"}
+)
 
 
 def _check_cache(hash_type: str, hash_value: str) -> tuple[bool, dict | None]:
@@ -482,6 +484,8 @@ class HasheousLookupService(LookupService):
         """Check if Hasheous platform matches our target system."""
         slug = PLATFORM_TO_SLUG.get(platform_name)
         if slug is None:
+            if platform_name in UNSUPPORTED_PLATFORMS:
+                return False
             logger.warning(
                 "Hasheous returned unknown platform '%s' - add to PLATFORM_TO_SLUG",
                 platform_name,

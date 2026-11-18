@@ -1,5 +1,6 @@
 """Tests for system configuration, models, and multi-system ScreenScraper mapping."""
 
+from collections import defaultdict
 from unittest.mock import MagicMock, patch
 import pytest
 
@@ -13,7 +14,9 @@ class TestSystemModelScreenscraperIds:
 
     def test_screenscraper_id_returns_primary(self):
         """screenscraper_id should return the first ID in the list."""
-        sys = System(name="Sega Master System", slug="sms", screenscraper_ids=[2, 21, 109])
+        sys = System(
+            name="Sega Master System", slug="sms", screenscraper_ids=[2, 21, 109]
+        )
         assert sys.screenscraper_id == 2
 
     def test_screenscraper_id_returns_none_when_empty(self):
@@ -46,11 +49,11 @@ class TestSystemsConfig:
         systems_by_slug = {s["slug"]: s for s in config}
 
         expected = {
-            "sms": [2, 21, 109],       # Master System, Game Gear, SG-1000
-            "nes": [3, 106],           # NES, Famicom Disk System
-            "pce": [31, 105],          # PC Engine / TG16, SuperGrafx
+            "sms": [2, 21, 109],  # Master System, Game Gear, SG-1000
+            "nes": [3, 106],  # NES, Famicom Disk System
+            "pce": [31, 105],  # PC Engine / TG16, SuperGrafx
             "msx": [113, 116, 117, 118],  # MSX, MSX2, MSX2+, Turbo R
-            "ws": [45, 46],            # WonderSwan, WonderSwan Color
+            "ws": [45, 46],  # WonderSwan, WonderSwan Color
         }
 
         for slug, expected_ids in expected.items():
@@ -59,6 +62,18 @@ class TestSystemsConfig:
             assert actual_ids == expected_ids, (
                 f"System {slug} has screenscraper_ids {actual_ids}, expected {expected_ids}"
             )
+
+    def test_no_folder_alias_names_two_systems(self):
+        """match_by_folder would silently pick the first system in config order."""
+        owners = defaultdict(set)
+        for system in get_systems_config():
+            for name in system["folder_names"]:
+                owners[name.lower()].add(system["slug"])
+
+        shared = {
+            alias: sorted(slugs) for alias, slugs in owners.items() if len(slugs) > 1
+        }
+        assert shared == {}
 
 
 @pytest.mark.django_db
@@ -188,7 +203,11 @@ class TestSyncSystems:
         def mock_search_by_crc(crc, sys_id):
             called_system_ids.append(sys_id)
             if sys_id == 106:
-                return {"id": 3333, "name": "Metroid (FDS Conversion)", "system_id": 106}
+                return {
+                    "id": 3333,
+                    "name": "Metroid (FDS Conversion)",
+                    "system_id": 106,
+                }
             return None
 
         mock_client.search_by_crc.side_effect = mock_search_by_crc
@@ -224,7 +243,11 @@ class TestSyncSystems:
         def mock_search_by_crc(crc, sys_id):
             called_system_ids.append(sys_id)
             if sys_id == 105:
-                return {"id": 4444, "name": "1941 Counter Attack (SGX)", "system_id": 105}
+                return {
+                    "id": 4444,
+                    "name": "1941 Counter Attack (SGX)",
+                    "system_id": 105,
+                }
             return None
 
         mock_client.search_by_crc.side_effect = mock_search_by_crc

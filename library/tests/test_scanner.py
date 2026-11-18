@@ -1,11 +1,13 @@
 """Integration tests for ROM scanner using fixture files."""
 
 from pathlib import Path
+from unittest.mock import patch
+
 from django.test import TestCase
 
 from library.models import ROM, Game, System, ROMSet, GameImage
 from library.scanner import scan_directory
-from library.system_loader import sync_systems
+from library.system_loader import get_systems_config, sync_systems
 from library.scanner import (
     build_extension_map,
     detect_system,
@@ -16,7 +18,8 @@ from library.scanner import (
     is_compound_rom_extension,
     should_expand_archive,
 )
-from library.extensions import load_non_rom_extensions
+from library.extensions import is_non_rom_extension, load_non_rom_extensions
+from library.upload import compute_destination_path
 
 
 FIXTURES_PATH = (
@@ -1000,6 +1003,40 @@ class TestIssue3FolderAliases(TestCase):
         )
         self.assertIsNone(system)
         self.assertEqual(reason, "non_rom_extension")
+
+
+class TestUploadFolderInvariant(TestCase):
+    """Uploads are stored under <library_root>/<slug>/, so the scanner must
+    classify every system's files in its own slug folder; a file it cannot
+    classify loses its ROM, ROMSet and Game on the next rescan."""
+
+    maxDiff = None
+
+    def test_every_system_classifies_its_files_in_its_slug_folder(self):
+        sync_systems()
+        systems = {system.slug: system for system in System.objects.all()}
+        all_systems = list(systems.values())
+        exclusive_map = build_extension_map(all_systems)
+
+        misclassified = []
+        with patch("library.upload.get_library_root", return_value="/roms"):
+            for config in get_systems_config():
+                system = systems[config["slug"]]
+                # .zip covers archive-as-ROM systems, which list no extensions
+                for ext in [*system.extensions, ".zip"]:
+                    # Non-ROM types pass only through their exclusive claimant
+                    # (Genesis .md); c64 lists VICE .cmd launch scripts.
+                    if (
+                        is_non_rom_extension(ext)
+                        and exclusive_map.get(ext) is not system
+                    ):
+                        continue
+                    path = compute_destination_path(f"Game{ext}", system.slug)
+                    detected = detect_system(path, all_systems, exclusive_map)
+                    if detected != system:
+                        misclassified.append(f"{path} -> {detected and detected.slug}")
+
+        self.assertEqual(misclassified, [])
 
 
 class TestIssue3FolderContextOverExclusive(TestCase):

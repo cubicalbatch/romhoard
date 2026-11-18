@@ -280,7 +280,7 @@
       "slug": "atarist",
       "extensions": [".st", ".stx", ".msa", ".dim", ".ipf", ".ctr", ".m3u", ".m3u8", ".zip", ".gz", ".acsi", ".ahd", ".vhd", ".scsi", ".shd", ".ide", ".gem"],
       "exclusive_extensions": [".st", ".stx", ".msa"],
-      "folder_names": ["Atari ST", "ST", "Atari ST-STE-TT-Falcon", "Atari - ST"],
+      "folder_names": ["Atari ST", "ST", "Atari ST-STE-TT-Falcon", "Atari - ST", "atarist"],
       "screenscraper_ids": [42]
     },
     {
@@ -411,7 +411,7 @@
       "slug": "neocd",
       "extensions": [".iso", ".bin", ".chd", ".cue"],
       "exclusive_extensions": [],
-      "folder_names": ["Neo Geo CD", "NeoGeoCD"],
+      "folder_names": ["Neo Geo CD", "NeoGeoCD", "neocd"],
       "screenscraper_ids": [70]
     },
     {
@@ -484,7 +484,7 @@
       "slug": "pcecd",
       "extensions": [".pce", ".cue", ".ccd", ".chd", ".toc", ".m3u"],
       "exclusive_extensions": [],
-      "folder_names": ["PCE-CD", "TurboGrafx-CD"],
+      "folder_names": ["PCE-CD", "TurboGrafx-CD", "pcecd"],
       "screenscraper_ids": [114]
     },
     {
@@ -590,7 +590,7 @@
       "slug": "cbm2",
       "extensions": [".d64", ".d71", ".d80", ".d81", ".d82", ".g64", ".g41", ".x64", ".t64", ".tap", ".prg", ".p00", ".crt", ".bin"],
       "exclusive_extensions": [".d71", ".d80", ".d81", ".d82"],
-      "folder_names": ["CBM-II", "Commodore CBM-II"],
+      "folder_names": ["CBM-II", "Commodore CBM-II", "cbm2"],
       "screenscraper_ids": []
     },
     {
@@ -606,7 +606,7 @@
       "slug": "megaduck",
       "extensions": [".bin"],
       "exclusive_extensions": [],
-      "folder_names": ["Mega Duck", "Cougar Boy"],
+      "folder_names": ["Mega Duck", "Cougar Boy", "megaduck"],
       "screenscraper_ids": [90]
     },
     {
@@ -638,7 +638,7 @@
       "slug": "channelf",
       "extensions": [".bin", ".chf"],
       "exclusive_extensions": [".chf"],
-      "folder_names": ["Fairchild Channel F", "FAIRCHILD", "Channel F"],
+      "folder_names": ["Fairchild Channel F", "FAIRCHILD", "Channel F", "channelf"],
       "screenscraper_ids": [80]
     },
     {

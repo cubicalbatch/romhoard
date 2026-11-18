@@ -13,7 +13,9 @@ from django.db import connection
 from library.lookup import hasheous
 from library.lookup.hasheous import HasheousLookupService, hasheous_available
 from library.models import Game, HasheousCache, MetadataJob, ROM, ROMSet, System
+from library.system_loader import get_systems_config, sync_systems
 from library.tasks import identify_game, queue_game_followup, run_hash_lookup
+from library.upload import identify_system_by_hash
 
 CONTEXT = SimpleNamespace(should_abort=lambda: False)
 
@@ -203,6 +205,55 @@ class TestOutageBreaker:
 
         assert identify_system_by_hash(crc32="aaaa0001", sha1="b" * 40) is None
         assert post.call_count == 1
+
+
+class TestPlatformMapping:
+    """Hasheous platform names resolve to systems RomHoard actually defines."""
+
+    def test_every_mapped_platform_names_a_configured_system(self):
+        slugs = {system["slug"] for system in get_systems_config()}
+        dangling = {
+            platform: slug
+            for platform, slug in hasheous.PLATFORM_TO_SLUG.items()
+            if slug not in slugs
+        }
+        assert dangling == {}
+
+    def test_unsupported_platforms_are_not_mapped(self):
+        assert hasheous.UNSUPPORTED_PLATFORMS
+        assert not hasheous.UNSUPPORTED_PLATFORMS & hasheous.PLATFORM_TO_SLUG.keys()
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize(
+        "platform,slug",
+        [
+            ("Nintendo GameCube", "gamecube"),
+            ("Neo Geo Pocket Color", "ngp"),
+            ("Neo Geo CD", "neocd"),
+            ("WonderSwan Color", "ws"),
+            ("Bandai WonderSwan Color", "ws"),
+        ],
+    )
+    def test_hit_identifies_upload_and_names_game(self, post, platform, slug):
+        sync_systems()
+        post.return_value = _response(200, _hasheous_body("Game", platform=platform))
+
+        assert identify_system_by_hash(crc32="aaaa0001").slug == slug
+        result = HasheousLookupService().lookup(
+            System.objects.get(slug=slug), crc32="aaaa0001"
+        )
+        assert result is not None and result.name == "Game"
+
+    def test_unsupported_platform_is_rejected_as_known(self):
+        system = System(slug="wii", name="Nintendo Wii")
+
+        with patch.object(hasheous.logger, "warning") as warning:
+            matched = HasheousLookupService()._platform_matches(
+                "Nintendo Wii U", system
+            )
+
+        assert not matched
+        warning.assert_not_called()
 
 
 class TestRateLimiter:

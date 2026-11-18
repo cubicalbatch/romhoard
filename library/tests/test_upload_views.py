@@ -5,7 +5,9 @@ from unittest.mock import patch
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 
-from library.models import UploadJob
+from library.models import ROM, UploadJob
+from library.scanner import scan_directory
+from library.system_loader import sync_systems
 
 
 pytestmark = pytest.mark.django_db
@@ -153,3 +155,48 @@ def test_explicit_skip_completes_resolution(client, tmp_path, settings):
     assert job.status == UploadJob.STATUS_COMPLETED
     assert job.games_skipped == 1
     assert not folder.exists()
+
+
+@pytest.mark.parametrize(
+    "slug,filename",
+    [
+        ("atarist", "Game (Europe).dim"),
+        ("neocd", "Game (Japan).iso"),
+        ("pcecd", "Game (Japan).chd"),
+        ("cbm2", "Game.d64"),  # .d64 is otherwise C64's exclusive extension
+        ("megaduck", "Game.bin"),
+        ("channelf", "Game.bin"),
+    ],
+)
+def test_resolved_upload_survives_library_rescan(
+    client, tmp_path, settings, slug, filename
+):
+    """Uploads stored under <library_root>/<slug>/ keep their system on rescan."""
+    sync_systems()
+    settings.UPLOAD_TEMP_DIR = str(tmp_path / "uploads")
+    library_root = tmp_path / "library"
+    job = UploadJob.objects.create(
+        status=UploadJob.STATUS_AWAITING_INPUT, fetch_metadata=False
+    )
+    upload = tmp_path / "uploads" / str(job.pk) / filename
+    upload.parent.mkdir(parents=True)
+    upload.write_bytes(b"\x00rom data")
+    job.unidentified_files = [{"temp_path": str(upload), "filename": filename}]
+    job.save()
+
+    with (
+        patch("library.upload.get_library_root", return_value=str(library_root)),
+        patch("library.tasks.queue_game_followup"),
+    ):
+        response = client.post(
+            f"/upload/{job.pk}/resolve/",
+            {"assignments": {str(upload): slug}},
+            content_type="application/json",
+        )
+    assert response.status_code == 200
+    assert ROM.objects.get().file_path == str(library_root / slug / filename)
+
+    result = scan_directory(str(library_root), fetch_metadata=False)
+
+    assert (result["deleted_roms"], result["reclassified"]) == (0, 0)
+    assert ROM.objects.get().rom_set.game.system.slug == slug
