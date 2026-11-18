@@ -30,6 +30,7 @@ from django.conf import settings
 from library.models import DownloadJob, Game, SendJob, System
 from library.queues import enqueue_job
 from library.tasks import create_download_bundle, run_send_upload
+from library.views.filters import rating_filter_q
 
 from .models import Collection, CollectionEntry, CoverJob, ExportJob
 from .search import (
@@ -607,27 +608,21 @@ def collection_entry_search(request, creator, slug):
         ]
 
     # Apply rating filter (requires matched game with rating)
-    if rating_op and rating_min:
-        try:
-            min_val = int(rating_min)
-            filtered = []
-            for e in entries_with_match:
-                if not e["matched_game"] or not e["matched_game"].rating:
-                    continue
-                rating = e["matched_game"].rating
-                if rating_op == "gte" and rating >= min_val:
-                    filtered.append(e)
-                elif rating_op == "lte" and rating <= min_val:
-                    filtered.append(e)
-                elif rating_op == "eq" and rating == min_val:
-                    filtered.append(e)
-                elif rating_op == "between" and rating_max:
-                    max_val = int(rating_max)
-                    if min_val <= rating <= max_val:
-                        filtered.append(e)
-            entries_with_match = filtered
-        except (ValueError, TypeError):
-            pass
+    rating_q = rating_filter_q(request.GET)
+    if rating_q:
+        matched_ids = [
+            e["matched_game"].pk for e in entries_with_match if e["matched_game"]
+        ]
+        rated_ids = set(
+            Game.objects.filter(rating_q, pk__in=matched_ids).values_list(
+                "pk", flat=True
+            )
+        )
+        entries_with_match = [
+            e
+            for e in entries_with_match
+            if e["matched_game"] and e["matched_game"].pk in rated_ids
+        ]
 
     # Apply status filter
     if status_filter == "in_library":

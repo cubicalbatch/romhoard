@@ -11,6 +11,7 @@ from romcollections.models import Collection, CollectionEntry
 from romcollections.search import search_collections
 
 from ..models import Game, Genre, ROMSet, System
+from .filters import rating_filter_q
 
 
 def home(request):
@@ -142,20 +143,7 @@ def global_search(request, full_page=False):
         games = games.filter(genres__slug__in=genre_slugs).distinct()
 
     # Apply rating filter
-    if rating_op and rating_min:
-        try:
-            min_val = int(rating_min)
-            if rating_op == "gte":
-                games = games.filter(rating__gte=min_val)
-            elif rating_op == "lte":
-                games = games.filter(rating__lte=min_val)
-            elif rating_op == "eq":
-                games = games.filter(rating=min_val)
-            elif rating_op == "between" and rating_max:
-                max_val = int(rating_max)
-                games = games.filter(rating__gte=min_val, rating__lte=max_val)
-        except (ValueError, TypeError):
-            pass  # Invalid rating values, ignore filter
+    games = games.filter(rating_filter_q(request.GET))
 
     # Sort by system name, then game name
     games = games.order_by("system__name", "name")
@@ -402,21 +390,7 @@ def game_search(request, slug):
     # Rating filter
     rating_op = request.GET.get("rating_op", "")
     rating_min = request.GET.get("rating_min")
-    rating_max = request.GET.get("rating_max")
-    if rating_op and rating_min:
-        try:
-            min_val = int(rating_min)
-            if rating_op == "gte":
-                games = games.filter(rating__gte=min_val)
-            elif rating_op == "lte":
-                games = games.filter(rating__lte=min_val)
-            elif rating_op == "eq":
-                games = games.filter(rating=min_val)
-            elif rating_op == "between" and rating_max:
-                max_val = int(rating_max)
-                games = games.filter(rating__gte=min_val, rating__lte=max_val)
-        except (ValueError, TypeError):
-            pass
+    games = games.filter(rating_filter_q(request.GET))
 
     # Apply sorting
     if sort_field == "rating":

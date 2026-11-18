@@ -1,9 +1,41 @@
-"""Filter option endpoints for advanced search."""
+"""Advanced search filters: shared rating condition and filter option endpoints."""
+
+from collections.abc import Mapping
 
 from django.db.models import Count, Q
 from django.shortcuts import render
 
 from ..models import Genre, System
+
+_RATING_LOOKUPS = {"gte": "rating__gte", "lte": "rating__lte", "eq": "rating"}
+
+
+def rating_filter_q(params: Mapping[str, str], prefix: str = "") -> Q:
+    """Build the advanced search rating condition from request params.
+
+    Args:
+        params: Query params holding ``rating_op`` (gte, lte, eq, between),
+            ``rating_min`` and, for between, ``rating_max``.
+        prefix: Lookup path from the queried model to Game: "" for Game
+            querysets, "games__" for System/Genre annotations.
+
+    Returns:
+        The rating condition (between is inclusive), or an empty Q() when the
+        filter is absent, the operator is unknown, between has no maximum, or
+        a value is not an integer.
+    """
+    op = params.get("rating_op", "").strip()
+    try:
+        min_val = int(params.get("rating_min", ""))
+        if op == "between":
+            max_val = int(params.get("rating_max", ""))
+            return Q(
+                **{f"{prefix}rating__gte": min_val, f"{prefix}rating__lte": max_val}
+            )
+    except ValueError:
+        return Q()
+    lookup = _RATING_LOOKUPS.get(op)
+    return Q(**{prefix + lookup: min_val}) if lookup else Q()
 
 
 def filter_systems(request):
@@ -26,11 +58,6 @@ def filter_systems(request):
     # Get active genre filter
     genre_slugs = [g for g in request.GET.get("genre", "").split(",") if g]
 
-    # Get active rating filter
-    rating_op = request.GET.get("rating_op", "")
-    rating_min = request.GET.get("rating_min", "")
-    rating_max = request.GET.get("rating_max", "")
-
     # Get main search query to filter game counts
     search_query = request.GET.get("search_query", "").strip()
 
@@ -48,23 +75,7 @@ def filter_systems(request):
         count_filter &= Q(games__genres__slug__in=genre_slugs)
 
     # Apply rating filter to counts
-    if rating_op and rating_min:
-        try:
-            rating_min_val = int(rating_min)
-            if rating_op == "gte":
-                count_filter &= Q(games__screenscraper_rating__gte=rating_min_val)
-            elif rating_op == "lte":
-                count_filter &= Q(games__screenscraper_rating__lte=rating_min_val)
-            elif rating_op == "eq":
-                count_filter &= Q(games__screenscraper_rating=rating_min_val)
-            elif rating_op == "between" and rating_max:
-                rating_max_val = int(rating_max)
-                count_filter &= Q(
-                    games__screenscraper_rating__gte=rating_min_val,
-                    games__screenscraper_rating__lte=rating_max_val,
-                )
-        except (ValueError, TypeError):
-            pass
+    count_filter &= rating_filter_q(request.GET, "games__")
 
     systems = (
         System.objects.annotate(
@@ -104,11 +115,6 @@ def filter_genres(request):
     # Get active system filter
     system_slugs = [s for s in request.GET.get("system", "").split(",") if s]
 
-    # Get active rating filter
-    rating_op = request.GET.get("rating_op", "")
-    rating_min = request.GET.get("rating_min", "")
-    rating_max = request.GET.get("rating_max", "")
-
     # Get main search query to filter game counts
     search_query = request.GET.get("search_query", "").strip()
 
@@ -126,23 +132,7 @@ def filter_genres(request):
         count_filter &= Q(games__system__slug__in=system_slugs)
 
     # Apply rating filter to counts
-    if rating_op and rating_min:
-        try:
-            rating_min_val = int(rating_min)
-            if rating_op == "gte":
-                count_filter &= Q(games__screenscraper_rating__gte=rating_min_val)
-            elif rating_op == "lte":
-                count_filter &= Q(games__screenscraper_rating__lte=rating_min_val)
-            elif rating_op == "eq":
-                count_filter &= Q(games__screenscraper_rating=rating_min_val)
-            elif rating_op == "between" and rating_max:
-                rating_max_val = int(rating_max)
-                count_filter &= Q(
-                    games__screenscraper_rating__gte=rating_min_val,
-                    games__screenscraper_rating__lte=rating_max_val,
-                )
-        except (ValueError, TypeError):
-            pass
+    count_filter &= rating_filter_q(request.GET, "games__")
 
     # Get genres that have at least one game matching the filter
     genres = (
