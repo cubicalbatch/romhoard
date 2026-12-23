@@ -5,8 +5,11 @@ Parses ROM filenames into structured components (name, region, revision, tags).
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
+
+from .extensions import COMPOUND_ROM_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +39,10 @@ def _load_region_aliases() -> dict[str, str]:
 # Loaded from regions.json config file
 REGION_ALIASES = _load_region_aliases()
 
-# Pattern to match revision strings
-REVISION_PATTERN = re.compile(r"^(rev\s*[a-z0-9]+|v\d+(\.\d+)*)$", re.IGNORECASE)
+# Pattern to match revision strings (e.g. Rev 1, Rev A, Rev 1.1, v1.0, v1.0a)
+REVISION_PATTERN = re.compile(
+    r"^(rev\s*[a-z0-9]+(?:\.[a-z0-9]+)*|v\d+(?:\.\d+)*[a-z]?)$", re.IGNORECASE
+)
 
 # Pattern to match ROM number prefix at start of filename: "123 - GameName" or "123. GameName"
 ROM_NUMBER_PATTERN = re.compile(r"^(\d+)\s*(?:[-.])\s+")
@@ -50,20 +55,32 @@ DISC_PATTERN = re.compile(r"^(?:disc|track)\s*(\d+)", re.IGNORECASE)
 # Matches: " - CD1", " - Disc 2", " - Track 1", etc.
 DASH_DISC_PATTERN = re.compile(r"\s*-\s*(?:cd|disc|track)\s*(\d+)\s*$", re.IGNORECASE)
 
-# Compound extensions that end with image suffix but are ROMs
-COMPOUND_EXTENSIONS = {".p8.png"}
+# Maximum accepted disc/track number (guards PositiveSmallIntegerField against dates/noise)
+MAX_DISC_NUMBER = 99
 
 # Date prefix pattern: "1984-11-30 Excitebike"
 DATE_PREFIX_PATTERN = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+")
 
-# Rank number prefix without dashes: "089 Ice Climber" (zero-padded, exempting "007 James Bond")
-RANK_PREFIX_PATTERN = re.compile(r"^(?!007\s+(?:James|Bond)\b)(0\d{1,2})\s+(?=[A-Za-z])")
+# Words that follow "007" in James Bond titles ("007 Racing", "007 Legends");
+# any other "007 <title>" is the seventh entry of a ranked list.
+BOND_TITLE_WORDS = (
+    r"James|Bond|Racing|Legends|Night\s*Fire|Everything|Agent|From\s+Russia"
+    r"|Quantum|Tomorrow|The\s+World|Blood\s*Stone|Golden\s*Eye|First\s+Light"
+    r"|Shitou"
+)
+
+# Rank number prefix without dashes: "089 Ice Climber" (zero-padded)
+RANK_PREFIX_PATTERN = re.compile(
+    rf"^(?!007\s+(?i:{BOND_TITLE_WORDS})\b)(0\d{{1,2}})\s+(?=[A-Za-z])"
+)
 
 # Hardware prefix pattern: "2C03 Pinball", "2C04-01 Gradius"
 HARDWARE_PREFIX_PATTERN = re.compile(r"^(2C0\d(?:-\d+)?)\s+", re.IGNORECASE)
 
-# VS arcade prefix pattern: "VS. Duck Hunt"
-VS_PREFIX_PATTERN = re.compile(r"^(VS\.)\s+", re.IGNORECASE)
+# VS arcade prefix pattern: "VS. Duck Hunt", "Vs Excitebike". Without the
+# dot it marks a VS System title only on arcade systems or next to a "(VS)"
+# tag; elsewhere it is part of the title ("VS Battler").
+VS_PREFIX_PATTERN = re.compile(r"^vs(\.)?\s+", re.IGNORECASE)
 
 # Inverted article pattern at end of base name: "Berenstain Bears' Camping Adventure, The"
 INVERTED_ARTICLE_PATTERN = re.compile(r"^(.*?),\s*(The|A|An)$", re.IGNORECASE)
@@ -77,7 +94,7 @@ def uninvert_article(name: str) -> str:
     A Link to the Past" is left as is.
     """
     match = INVERTED_ARTICLE_PATTERN.match(name)
-    if not match:
+    if not match or not match.group(1).strip():
         return name
     return f"{match.group(2).capitalize()} {match.group(1).strip()}"
 
@@ -107,13 +124,23 @@ PATCH_SUFFIX_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Version and author suffix pattern outside brackets: "v0.1 Revo", "b1 nextvolume", "1.02 Final"
+# Version and author suffix pattern outside brackets: "V0.2 by Undine",
+# "v0.1 Revo", "V1 00 By Colin", "b1 nextvolume", "1.02 Final",
+# "01.07.31 Alpha by Trilinear". Retail titles hold version-like words too,
+# so a "v" version needs a dot, a space-separated minor ("V1 0") or a "by"
+# author ("Grand Prix V8 Challenge" stays whole), "b" builds are lowercase
+# ("Bomberman B1 Grand Prix"), and a bare dotted number needs a release word
+# or a "by" author ("Kingdom Hearts HD 1.5 ReMIX").
+_SUFFIX_WORD = r"[A-Za-z0-9_.-]+"
 VERSION_AUTHOR_PATTERN = re.compile(
     r"(?:\s*[-–—]\s*|\s+)("
-    r"(?:v\d+(?:\.\d+)*[a-z]?|b\d+|\d+(?:\.\d+)+[a-z]?)\s+(?:Final|[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)*)"
-    r"|v\d+(?:\.\d+)+[a-z]"
-    r")\s*$",
-    re.IGNORECASE,
+    rf"[vV]\d+(?:\.\d+)+[a-z]?(?:\s+{_SUFFIX_WORD})+"
+    rf"|[vV]\d+(?:\s\d+)+(?:\s+{_SUFFIX_WORD})*"
+    rf"|(?:[vV]\d+|\d+(?:\.\d+)+)[a-z]?(?:\s+{_SUFFIX_WORD})*?\s+[Bb]y\s+\S.*"
+    rf"|b\d+\s+{_SUFFIX_WORD}"
+    r"|\d+(?:\.\d+)+[a-z]?\s+(?i:Final|Beta|Alpha|RC\d*|Demo|Proto|WIP)"
+    r"|[vV]\d+(?:\.\d+)+[a-z]"
+    r")\s*$"
 )
 
 # Trailing Hack suffix pattern outside brackets: "Aero Fighters Hack"
@@ -123,18 +150,38 @@ HACK_SUFFIX_PATTERN = re.compile(
 )
 
 
-def get_stem_and_extension(filename: str) -> tuple[str, str]:
-    """Get filename stem and extension, handling compound extensions."""
-    # Extract just the filename if a path was passed
-    basename = Path(filename).name
-    filename_lower = basename.lower()
-    for compound in COMPOUND_EXTENSIONS:
+def _is_vs_tag(tag: str) -> bool:
+    """Whether a filename tag marks a VS System arcade conversion: "(VS)"."""
+    return tag.strip().casefold().rstrip(".") == "vs"
+
+
+def get_stem_and_extension(
+    filename: str, strip_path: bool = True
+) -> tuple[str, str]:
+    """Get filename stem and extension, handling compound extensions.
+
+    Args:
+        filename: Filename, path, or raw game title (when strip_path=False)
+        strip_path: If True (default), strip directory components using
+            Path(filename).name. Set False when parsing game titles that may
+            legitimately contain '/' (e.g. "Pokemon Red/Blue", "Fate/stay night").
+    """
+    target = Path(filename).name if strip_path else filename
+    filename_lower = target.lower()
+    for compound in COMPOUND_ROM_EXTENSIONS:
         if filename_lower.endswith(compound):
-            return basename[: -len(compound)], compound.lower()
-    return Path(basename).stem, Path(basename).suffix.lower()
+            return target[: -len(compound)], compound.lower()
+    if strip_path:
+        return Path(target).stem, Path(target).suffix.lower()
+    stem, suffix = os.path.splitext(target)
+    if suffix == ".":
+        return target, ""
+    return stem, suffix.lower()
 
 
-def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
+def parse_rom_filename(
+    filename: str, arcade: bool = False, strip_path: bool = True
+) -> dict:
     """
     Parse a ROM filename into components.
 
@@ -143,6 +190,8 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
         arcade: True when the file belongs to an arcade (archive_as_rom)
             system; only then does a 2C0x hardware prefix synthesize a
             "Vs." title
+        strip_path: If True (default), strip leading path components before
+            parsing. Pass False when parsing titles that may contain '/'.
 
     Returns:
         dict with keys:
@@ -154,7 +203,10 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
             - rom_number: ROM number if present (str, may be empty)
     """
     # Get extension and stem, handling compound extensions
-    name_without_ext, extension = get_stem_and_extension(filename)
+    name_without_ext, extension = get_stem_and_extension(
+        filename, strip_path=strip_path
+    )
+    raw_stem = name_without_ext
 
     # Check for ROM number prefix at start of filename
     rom_number = ""
@@ -167,38 +219,38 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
     # Initialize disc variable
     disc = None
 
-    # First check for dash-separated disc pattern at the end
+    # Strip trailing dash-separated disc pattern first, then continue with
+    # parenthetical/bracketed tag extraction on the remaining name.
     dash_disc_match = DASH_DISC_PATTERN.search(name_without_ext)
     if dash_disc_match:
-        base_name = name_without_ext[: dash_disc_match.start()].strip()
-        disc = int(dash_disc_match.group(1))
-        # Remove the disc part from remainder processing
-        name_without_ext = base_name
-        remainder = ""
-    else:
-        # Extract base name
-        match = re.search(r"[\(\[]", name_without_ext)
-        if match:
-            # Check if we have a name before the first tag
-            prefix = name_without_ext[: match.start()].strip()
-            remainder = name_without_ext[match.start() :]
+        parsed_disc = int(dash_disc_match.group(1))
+        if 1 <= parsed_disc <= MAX_DISC_NUMBER:
+            disc = parsed_disc
+            name_without_ext = name_without_ext[: dash_disc_match.start()].strip()
 
-            if prefix:
-                base_name = prefix
-            else:
-                # Name starts with a tag (e.g. "[BIOS] Game Name")
-                # Remove all tags to find the name
-                # Matches (content) or [content]
-                base_name = re.sub(
-                    r"[\(\[][^\)\]]+[\)\]]", "", name_without_ext
-                ).strip()
+    # Extract base name and parenthetical/bracketed remainder
+    match = re.search(r"[\(\[]", name_without_ext)
+    if match:
+        # Check if we have a name before the first tag
+        prefix = name_without_ext[: match.start()].strip()
+        remainder = name_without_ext[match.start() :]
 
-                # If removing tags leaves nothing, fallback to original name
-                if not base_name:
-                    base_name = name_without_ext
+        if prefix:
+            base_name = prefix
         else:
-            base_name = name_without_ext.strip()
-            remainder = ""
+            # Name starts with a tag (e.g. "[BIOS] Game Name")
+            # Remove all tags to find the name
+            # Matches (content) or [content]
+            base_name = re.sub(
+                r"[\(\[][^\)\]]+[\)\]]", "", name_without_ext
+            ).strip()
+
+            # If removing tags leaves nothing, fallback to original name
+            if not base_name:
+                base_name = name_without_ext
+    else:
+        base_name = name_without_ext.strip()
+        remainder = ""
 
     # Find all parenthetical and bracketed content
     # Pattern matches (content) or [content]
@@ -210,6 +262,8 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
     extra_prefix_tags: list[str] = []
     extra_suffix_tags: list[str] = []
     extracted_revision = ""
+    has_hw_prefix = False
+    has_vs_prefix = False
 
     # a) Date prefixes: e.g. "1984-11-30 Excitebike"
     date_match = DATE_PREFIX_PATTERN.match(base_name)
@@ -233,15 +287,20 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
     if hw_match:
         candidate = base_name[hw_match.end() :].strip(" -")
         if candidate:
+            has_hw_prefix = True
             extra_prefix_tags.append(hw_match.group(1))
             base_name = candidate
 
-    # d) Leading VS. prefix: e.g. "VS. Duck Hunt"
+    # d) Leading VS./Vs prefix: e.g. "VS. Duck Hunt", "Vs Excitebike (VS)"
     vs_match = VS_PREFIX_PATTERN.match(base_name)
-    if vs_match:
+    if vs_match and (
+        vs_match.group(1)
+        or arcade
+        or any(_is_vs_tag(tag) for tag in tag_pattern.findall(remainder))
+    ):
         candidate = base_name[vs_match.end() :].strip(" -")
         if candidate:
-            extra_prefix_tags.append(vs_match.group(1))
+            has_vs_prefix = True
             base_name = candidate
 
     # Suffix stripping: patch/mod, version/author, and hack suffixes outside brackets
@@ -287,6 +346,10 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
     # e) Inverted articles at end of base name
     base_name = uninvert_article(base_name.rstrip(" -–—").strip())
 
+    # Guard against stripping everything down to an empty game name
+    if not base_name:
+        base_name = raw_stem.strip() or raw_stem
+
     # Extract all tags from parentheses and brackets
     raw_tags = tag_pattern.findall(remainder)
 
@@ -302,8 +365,10 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
         if disc is None:
             disc_match = DISC_PATTERN.match(tag_stripped)
             if disc_match:
-                disc = int(disc_match.group(1))
-                continue
+                parsed_disc = int(disc_match.group(1))
+                if 1 <= parsed_disc <= MAX_DISC_NUMBER:
+                    disc = parsed_disc
+                    continue
 
         # Check if it's a revision
         if REVISION_PATTERN.match(tag_stripped):
@@ -345,12 +410,12 @@ def parse_rom_filename(filename: str, arcade: bool = False) -> dict:
             combined_tags.append(tag_item)
 
     # VS arcade conversions are distinct games, not disposable filename noise.
-    # Hardware prefixes (2C0x) imply a VS cabinet only on arcade systems; an
-    # explicit "VS." prefix or "(VS)" tag always does (P0-D).
+    # Hardware prefixes (2C0x) and a dotless "Vs" prefix imply a VS cabinet
+    # only on arcade systems; a "VS." prefix or "(VS)" tag always does (P0-D).
     if (
-        (arcade and hw_match)
-        or vs_match
-        or any(tag.casefold().rstrip(".") == "vs" for tag in combined_tags)
+        (arcade and has_hw_prefix)
+        or has_vs_prefix
+        or any(_is_vs_tag(tag) for tag in combined_tags)
     ):
         base_name = f"Vs. {base_name}"
 

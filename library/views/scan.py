@@ -2,9 +2,10 @@
 
 import logging
 import os
-from pathlib import Path
 
 from django.conf import settings
+from django.contrib import messages
+from django.db import transaction
 from django.db.models import CharField, Exists, OuterRef, Q
 from django.db.models.functions import Cast
 from django.http import HttpResponse
@@ -16,14 +17,13 @@ from procrastinate.contrib.django import app as procrastinate_app
 from procrastinate.contrib.django.models import ProcrastinateJob
 
 from ..metadata.screenscraper import screenscraper_available
-from ..queues import enqueue_job
 from ..models import Game, GameImage, ROM, ROMSet, ScanJob, ScanPath
 from ..queues import PRIORITY_LOW
-from ..tasks import run_scan
+from ..romset_scoring import recalculate_default_romset
+from ..tasks import ACTIVE_SCAN_STATUSES, queue_path_scan
+from ._common import OWNED_IMAGE_SOURCES, delete_images
 
 logger = logging.getLogger(__name__)
-
-ACTIVE_SCAN_STATUSES = (ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING)
 
 
 def _get_path_counts(scan_path):
@@ -80,6 +80,12 @@ def _annotate_saved_paths_with_counts(saved_paths):
     return paths_with_counts
 
 
+def _render_saved_paths(request):
+    """Render the saved paths section, swapped in after each change to a path."""
+    context = {"saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all())}
+    return render(request, "library/_saved_paths.html", context)
+
+
 def _scan_jobs_context() -> dict:
     """Active and recent scans, for the scan page and its status poll.
 
@@ -104,81 +110,79 @@ def _scan_jobs_context() -> dict:
     }
 
 
+def _schedule_interval(request) -> str | None:
+    """The posted schedule interval, or None when it is not a valid choice."""
+    interval = request.POST.get("schedule_interval", ScanPath.SCHEDULE_DAILY)
+    valid = {choice for choice, _ in ScanPath.SCHEDULE_CHOICES}
+    return interval if interval in valid else None
+
+
 def scan_form(request):
     """Form to trigger a ROM scan."""
+    if request.method == "POST":
+        error = _start_scan(request)
+        if not error:
+            # Redirect to same page to show in-progress scan
+            return redirect("library:scan")
+    else:
+        error = None
+
     context = {
         "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all()),
         **_scan_jobs_context(),
         "default_path": getattr(settings, "ROM_LIBRARY_ROOT", ""),
         "screenscraper_configured": screenscraper_available(),
+        "error": error,
     }
-
-    if request.method == "POST":
-        path = request.POST.get("path", "").strip()
-        use_hasheous = request.POST.get("use_hasheous") == "on"
-        fetch_metadata = request.POST.get("fetch_metadata") == "on"
-        schedule_enabled = request.POST.get("schedule_enabled") == "on"
-        schedule_interval = request.POST.get(
-            "schedule_interval", ScanPath.SCHEDULE_DAILY
-        )
-        if path:
-            # Security: Normalize path to prevent traversal attacks
-            path = os.path.normpath(os.path.abspath(path))
-            # Validate path exists and is a directory
-            if not os.path.isdir(path):
-                context["error"] = f"Path does not exist or is not a directory: {path}"
-                return render(request, "library/scan.html", context)
-
-            # Save schedule settings to ScanPath (created/updated after scan completes,
-            # but we store schedule now so user sees it immediately)
-            if schedule_enabled:
-                scan_path, _ = ScanPath.objects.get_or_create(path=path)
-                scan_path.use_hasheous = use_hasheous
-                scan_path.fetch_metadata = fetch_metadata
-                scan_path.schedule_enabled = schedule_enabled
-                scan_path.schedule_interval = schedule_interval
-                scan_path.save()
-
-            # Create ScanJob and enqueue task
-            scan_job = ScanJob.objects.create(
-                path=path,
-                use_hasheous=use_hasheous,
-                fetch_metadata=fetch_metadata,
-                task_id=None,
-            )
-            enqueue_job(
-                scan_job,
-                run_scan.configure(priority=PRIORITY_LOW),
-                scan_job_id=scan_job.pk,
-            )
-
-            # Redirect to same page to show in-progress scan
-            return redirect("library:scan")
-
     return render(request, "library/scan.html", context)
 
 
+def _start_scan(request) -> str | None:
+    """Queue the scan the form asks for.
+
+    Returns:
+        An error message for the form, or None once the scan is queued.
+    """
+    path = request.POST.get("path", "").strip()
+    if not path:
+        return "Enter the path of a ROM directory."
+    path = os.path.normpath(os.path.abspath(path))
+    if not os.path.isdir(path):
+        return f"Path does not exist or is not a directory: {path}"
+
+    options = {
+        "use_hasheous": request.POST.get("use_hasheous") == "on",
+        "fetch_metadata": request.POST.get("fetch_metadata") == "on",
+    }
+    schedule_enabled = request.POST.get("schedule_enabled") == "on"
+    schedule_interval = _schedule_interval(request)
+    if schedule_enabled and schedule_interval is None:
+        return "Choose a valid schedule interval."
+
+    if schedule_enabled:
+        # The scan saves the path when it ends; save its schedule now, so the
+        # user sees it at once.
+        ScanPath.objects.update_or_create(
+            path=path,
+            defaults={
+                **options,
+                "schedule_enabled": True,
+                "schedule_interval": schedule_interval,
+            },
+        )
+
+    # A path not saved yet scans with the options posted
+    if queue_path_scan(ScanPath(path=path, **options), PRIORITY_LOW) is None:
+        return "A scan of this path is already running."
+    return None
+
+
+@require_POST
 def rescan_path(request, pk):
-    """Rescan a saved path."""
-    if request.method == "POST":
-        scan_path = get_object_or_404(ScanPath, pk=pk)
-
-        # Create ScanJob and enqueue task (use saved settings)
-        scan_job = ScanJob.objects.create(
-            path=scan_path.path,
-            use_hasheous=scan_path.use_hasheous,
-            fetch_metadata=scan_path.fetch_metadata,
-            task_id=None,
-        )
-        enqueue_job(
-            scan_job,
-            run_scan.configure(priority=PRIORITY_LOW),
-            scan_job_id=scan_job.pk,
-        )
-
-        # Redirect to same page to show in-progress scan
-        return redirect("library:scan")
-
+    """Rescan a saved path with its saved options."""
+    scan_path = get_object_or_404(ScanPath, pk=pk)
+    if queue_path_scan(scan_path, PRIORITY_LOW) is None:
+        messages.info(request, "A scan of this path is already running.")
     return redirect("library:scan")
 
 
@@ -251,10 +255,10 @@ def scan_path_delete_info(request, pk):
     # Count orphans
     orphan_romsets, orphan_games, orphan_game_pks = _count_orphans_for_deletion(roms)
 
-    # Count images for orphaned games
-    from ..models import GameImage
-
-    image_count = GameImage.objects.filter(game_id__in=orphan_game_pks).count()
+    # Only images RomHoard made are removed from disk with their game
+    image_count = GameImage.objects.filter(
+        game_id__in=orphan_game_pks, source__in=OWNED_IMAGE_SOURCES
+    ).count()
 
     context = {
         "scan_path": scan_path,
@@ -266,108 +270,80 @@ def scan_path_delete_info(request, pk):
     return render(request, "library/_scan_path_delete_confirm.html", context)
 
 
+@require_POST
 def delete_scan_path(request, pk):
-    """Delete a saved scan path and cascade delete associated ROMs."""
-    if request.method == "POST":
-        scan_path = get_object_or_404(ScanPath, pk=pk)
+    """Delete a saved scan path with its ROMs and the games left without any.
 
-        # Find ROMs under this path
+    Only database records and images RomHoard made go; the files in the
+    scanned folder stay.
+    """
+    scan_path = get_object_or_404(ScanPath, pk=pk)
+
+    with transaction.atomic():
         roms = _get_roms_under_path(scan_path.path)
+        game_pks = set(roms.values_list("rom_set__game_id", flat=True))
+        roms.delete()
+        ROMSet.objects.filter(game_id__in=game_pks, roms__isnull=True).delete()
 
-        # Delete ROMs and clean up orphans
-        deleted_roms = 0
-        deleted_romsets = 0
-        deleted_games = 0
+        orphan_games = Game.objects.filter(pk__in=game_pks, rom_sets__isnull=True)
+        delete_images(GameImage.objects.filter(game__in=orphan_games))
+        orphan_games.delete()
+        for game in Game.objects.filter(pk__in=game_pks).select_related("system"):
+            recalculate_default_romset(game)
 
-        for rom in roms.select_related("rom_set", "rom_set__game"):
-            rom_set = rom.rom_set
-            game = rom_set.game
-            rom.delete()
-            deleted_roms += 1
-
-            # Delete orphaned ROMSet (no ROMs left)
-            if not rom_set.roms.exists():
-                rom_set.delete()
-                deleted_romsets += 1
-
-                # Delete orphaned Game (no ROMSets left)
-                if not game.rom_sets.exists():
-                    # Delete image files from disk
-                    for image in game.images.all():
-                        Path(image.file_path).unlink(missing_ok=True)
-                    game.delete()
-                    deleted_games += 1
-
-        # Delete the scan path itself
         scan_path.delete()
 
-        context = {
-            "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all())
-        }
-        return render(request, "library/_saved_paths.html", context)
-
-    return redirect("library:scan")
+    return _render_saved_paths(request)
 
 
+@require_POST
 def toggle_hasheous_path(request, pk):
     """Toggle Hasheous setting for a saved scan path."""
-    if request.method == "POST":
-        scan_path = get_object_or_404(ScanPath, pk=pk)
-        scan_path.use_hasheous = not scan_path.use_hasheous
-        scan_path.save()
-
-        context = {
-            "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all())
-        }
-        return render(request, "library/_saved_paths.html", context)
-
-    return redirect("library:scan")
+    scan_path = get_object_or_404(ScanPath, pk=pk)
+    scan_path.use_hasheous = not scan_path.use_hasheous
+    scan_path.save(update_fields=["use_hasheous"])
+    return _render_saved_paths(request)
 
 
+@require_POST
 def toggle_fetch_metadata_path(request, pk):
     """Toggle fetch_metadata setting for a saved scan path."""
-    if request.method == "POST":
-        scan_path = get_object_or_404(ScanPath, pk=pk)
-        scan_path.fetch_metadata = not scan_path.fetch_metadata
-        scan_path.save()
-
-        context = {
-            "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all())
-        }
-        return render(request, "library/_saved_paths.html", context)
-
-    return redirect("library:scan")
+    scan_path = get_object_or_404(ScanPath, pk=pk)
+    scan_path.fetch_metadata = not scan_path.fetch_metadata
+    scan_path.save(update_fields=["fetch_metadata"])
+    return _render_saved_paths(request)
 
 
+@require_POST
 def update_scan_schedule(request, pk):
-    """Update schedule settings for a saved scan path."""
-    if request.method == "POST":
-        scan_path = get_object_or_404(ScanPath, pk=pk)
+    """Update schedule settings for a saved scan path.
+
+    An unknown interval leaves the schedule as it was.
+    """
+    scan_path = get_object_or_404(ScanPath, pk=pk)
+    schedule_interval = _schedule_interval(request)
+    if schedule_interval is not None:
         scan_path.schedule_enabled = request.POST.get("schedule_enabled") == "on"
-        scan_path.schedule_interval = request.POST.get(
-            "schedule_interval", ScanPath.SCHEDULE_DAILY
-        )
-        scan_path.save()
-
-        context = {
-            "saved_paths": _annotate_saved_paths_with_counts(ScanPath.objects.all())
-        }
-        return render(request, "library/_saved_paths.html", context)
-
-    return redirect("library:scan")
+        scan_path.schedule_interval = schedule_interval
+        scan_path.save(update_fields=["schedule_enabled", "schedule_interval"])
+    return _render_saved_paths(request)
 
 
+@require_POST
 def clear_library(request):
-    """Delete all games and ROMs from the database."""
-    if request.method == "POST":
+    """Delete all games and ROMs from the database.
+
+    Image files RomHoard downloaded or the user uploaded go with them;
+    scanned artwork stays in the ROM folders.
+    """
+    with transaction.atomic():
+        delete_images(GameImage.objects.all())
         ROM.objects.all().delete()
         Game.objects.all().delete()
 
-        response = HttpResponse()
-        response["HX-Redirect"] = reverse("library:system_list")
-        return response
-
-    return redirect("library:scan")
+    response = HttpResponse()
+    response["HX-Redirect"] = reverse("library:system_list")
+    return response
 
 
 def scan_status(request):
@@ -398,10 +374,11 @@ def cancel_scan_job(request, job_id):
         logger.warning("Could not cancel task of scan job %s: %s", job.pk, e)
         abort_requested = False
 
-    if job.status == ScanJob.STATUS_PENDING or not abort_requested:
-        # Conditional update: a scan that finished meanwhile keeps its result.
-        ScanJob.objects.filter(pk=job.pk, status__in=ACTIVE_SCAN_STATUSES).update(
-            status=ScanJob.STATUS_CANCELLED, completed_at=timezone.now()
-        )
+    # Conditional update: a scan that finished meanwhile keeps its result,
+    # and one that started meanwhile records CANCELLED once its worker stops.
+    statuses = (ScanJob.STATUS_PENDING,) if abort_requested else ACTIVE_SCAN_STATUSES
+    ScanJob.objects.filter(pk=job.pk, status__in=statuses).update(
+        status=ScanJob.STATUS_CANCELLED, completed_at=timezone.now()
+    )
 
     return redirect("library:scan")

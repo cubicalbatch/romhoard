@@ -13,7 +13,7 @@ from django.views.decorators.http import require_POST
 from library.models import Setting, System
 from library.slugs import reserved_words, unique_slug
 
-from .models import Device, DevicePreset
+from .models import Device, DevicePreset, validate_device_config
 
 logger = logging.getLogger(__name__)
 
@@ -28,29 +28,118 @@ def _posted_transfer_settings(post) -> dict:
     return {**post.dict(), "transfer_anonymous": "transfer_anonymous" in post}
 
 
+def _populate_and_validate_device_form(device: Device, post) -> tuple[str | None, str]:
+    """Populate an unsaved/in-memory Device from form POST and validate all fields.
+
+    Never calls ``device.save()``. Returns ``(error, raw_system_paths_json)``.
+    """
+    device.name = post.get("name", "").strip()
+    device.description = post.get("description", "").strip()
+    device.root_path = post.get("root_path", "Roms/").strip()
+    device.has_wifi = post.get("has_wifi") == "on"
+
+    system_paths_json = post.get("system_paths", "{}").strip()
+    json_error: str | None = None
+    try:
+        device.system_paths = (
+            json.loads(system_paths_json) if system_paths_json else {}
+        )
+    except json.JSONDecodeError:
+        json_error = "Invalid JSON in system paths"
+
+    transfer_error: str | None = None
+    if device.has_wifi:
+        try:
+            device.apply_transfer_settings(_posted_transfer_settings(post))
+        except ValueError as exc:
+            transfer_error = str(exc)
+    else:
+        device.clear_transfer_config()
+
+    device.include_images = post.get("include_images") == "on"
+    width_error: str | None = None
+    if device.include_images:
+        device.image_type = post.get("image_type", Device.IMAGE_TYPE_COVER).strip()
+        device.image_path_template = post.get("image_path_template", "").strip()
+        raw_width = post.get("image_max_width", "").strip()
+        if raw_width:
+            try:
+                device.image_max_width = int(raw_width)
+            except ValueError:
+                width_error = "Invalid max image width"
+        else:
+            device.image_max_width = None
+    else:
+        device.image_type = Device.IMAGE_TYPE_COVER
+        device.image_path_template = ""
+        device.image_max_width = None
+
+    if not device.name:
+        return "Name is required", system_paths_json
+    if json_error:
+        return json_error, system_paths_json
+    if transfer_error:
+        return transfer_error, system_paths_json
+    if width_error:
+        return width_error, system_paths_json
+
+    try:
+        validate_device_config(
+            {
+                "name": device.name,
+                "description": device.description,
+                "root_path": device.root_path,
+                "system_paths": device.system_paths,
+                "has_wifi": device.has_wifi,
+                "transfer_type": device.transfer_type,
+                "transfer_host": device.transfer_host,
+                "transfer_port": device.transfer_port,
+                "transfer_user": device.transfer_user,
+                "transfer_password": device.transfer_password,
+                "transfer_anonymous": device.transfer_anonymous,
+                "transfer_path_prefix": device.transfer_path_prefix,
+                "include_images": device.include_images,
+                "image_type": device.image_type,
+                "image_path_template": device.image_path_template,
+                "image_max_width": device.image_max_width,
+            }
+        )
+    except ValueError as exc:
+        return str(exc), system_paths_json
+
+    return None, system_paths_json
+
+
+def _render_form_error(
+    request,
+    device: Device,
+    stored_password: str,
+    error: str,
+    system_paths_json: str,
+    systems,
+) -> HttpResponse:
+    """Re-render the device form with the posted values and ``error``.
+
+    Passwords are never rendered back, so the form describes the password that
+    is actually stored (``stored_password``, encrypted) and asks again for one
+    typed into this rejected POST.
+    """
+    password_not_saved = device.has_wifi and bool(request.POST.get("transfer_password"))
+    device._transfer_password = stored_password
+    context = {
+        "device": device,
+        "systems": systems,
+        "error": error,
+        "system_paths_json": system_paths_json,
+        "password_not_saved": password_not_saved,
+    }
+    return render(request, "devices/device_form.html", context)
+
+
 def device_list(request):
     """List all devices."""
     devices = Device.objects.all()
-
-    # Get default device from settings
-    default_device_id = None
-    try:
-        setting = Setting.objects.get(key="default_device_id")
-        default_device_id = setting.value
-    except Setting.DoesNotExist:
-        pass
-
-    # Calculate stats for dashboard
-    device_count = devices.count()
-    transfer_ready_count = sum(1 for d in devices if d.has_transfer_config)
-
-    context = {
-        "devices": devices,
-        "default_device_id": default_device_id,
-        "device_count": device_count,
-        "transfer_ready_count": transfer_ready_count,
-    }
-    return render(request, "devices/device_list.html", context)
+    return render(request, "devices/device_list.html", {"devices": devices})
 
 
 def device_create(request):
@@ -58,74 +147,22 @@ def device_create(request):
     systems = System.objects.all().order_by("name")
 
     if request.method == "POST":
-        name = request.POST.get("name", "").strip()
-        description = request.POST.get("description", "").strip()
-
-        if not name:
-            context = {
-                "error": "Name is required",
-                "systems": systems,
-                "is_create": True,
-            }
-            return render(request, "devices/device_form.html", context)
-
-        slug = unique_slug(
-            Device, name, "device", reserved=reserved_words("devices.urls")
+        device = Device()
+        error, system_paths_json = _populate_and_validate_device_form(
+            device, request.POST
         )
+        if error:
+            return _render_form_error(
+                request, device, "", error, system_paths_json, systems
+            )
 
-        # Parse system_paths JSON
-        system_paths_json = request.POST.get("system_paths", "{}").strip()
-        try:
-            system_paths = json.loads(system_paths_json) if system_paths_json else {}
-        except json.JSONDecodeError:
-            context = {
-                "error": "Invalid JSON in system paths",
-                "systems": systems,
-                "is_create": True,
-            }
-            return render(request, "devices/device_form.html", context)
-
-        # Create device with all fields
-        has_wifi = request.POST.get("has_wifi") == "on"
-        device = Device.objects.create(
-            slug=slug,
-            name=name,
-            description=description,
-            root_path=request.POST.get("root_path", "Roms/").strip(),
-            system_paths=system_paths,
-            has_wifi=has_wifi,
+        device.slug = unique_slug(
+            Device, device.name, "device", reserved=reserved_words("devices.urls")
         )
-
-        # Save transfer config if has_wifi is True
-        if has_wifi:
-            device.apply_transfer_settings(_posted_transfer_settings(request.POST))
-
-        # Image configuration
-        device.include_images = request.POST.get("include_images") == "on"
-        if device.include_images:
-            device.image_type = request.POST.get("image_type", "cover").strip()
-            device.image_path_template = request.POST.get(
-                "image_path_template", ""
-            ).strip()
-            image_max_width = request.POST.get("image_max_width", "").strip()
-            device.image_max_width = int(image_max_width) if image_max_width else None
-        else:
-            # Clear image config when disabled
-            device.image_type = "cover"
-            device.image_path_template = ""
-            device.image_max_width = None
-
         device.save()
-
-        device.save()
-
         return redirect("devices:device_list")
 
-    context = {
-        "systems": systems,
-        "is_create": True,
-    }
-    return render(request, "devices/device_form.html", context)
+    return render(request, "devices/device_form.html", {"systems": systems})
 
 
 def device_edit(request, slug):
@@ -134,69 +171,16 @@ def device_edit(request, slug):
     systems = System.objects.all().order_by("name")
 
     if request.method == "POST":
-        name = request.POST.get("name", "").strip()
-        description = request.POST.get("description", "").strip()
-
-        if not name:
-            context = {
-                "device": device,
-                "systems": systems,
-                "error": "Name is required",
-            }
-            return render(request, "devices/device_form.html", context)
-
-        # Parse system_paths JSON
-        system_paths_json = request.POST.get("system_paths", "{}").strip()
-        try:
-            system_paths = json.loads(system_paths_json) if system_paths_json else {}
-        except json.JSONDecodeError:
-            context = {
-                "device": device,
-                "systems": systems,
-                "error": "Invalid JSON in system paths",
-                "system_paths_json": system_paths_json,
-            }
-            return render(request, "devices/device_form.html", context)
-
-        # Update device fields
-        device.name = name
-        device.description = description
-        device.root_path = request.POST.get("root_path", "Roms/").strip()
-        device.system_paths = system_paths
-        device.has_wifi = request.POST.get("has_wifi") == "on"
-
-        # Transfer configuration (only saved if has_wifi is True)
-        if device.has_wifi:
-            device.apply_transfer_settings(_posted_transfer_settings(request.POST))
-        else:
-            # Clear transfer config if WiFi is disabled
-            device.transfer_type = ""
-            device.transfer_host = ""
-            device.transfer_port = None
-            device.transfer_user = ""
-            device.transfer_password = ""
-            device.transfer_anonymous = False
-            device.transfer_path_prefix = ""
-
-        # Image configuration
-        device.include_images = request.POST.get("include_images") == "on"
-        if device.include_images:
-            device.image_type = request.POST.get("image_type", "cover").strip()
-            device.image_path_template = request.POST.get(
-                "image_path_template", ""
-            ).strip()
-            image_max_width = request.POST.get("image_max_width", "").strip()
-            device.image_max_width = int(image_max_width) if image_max_width else None
-        else:
-            # Clear image config when disabled
-            device.image_type = "cover"
-            device.image_path_template = ""
-            device.image_max_width = None
+        stored_password = device._transfer_password
+        error, system_paths_json = _populate_and_validate_device_form(
+            device, request.POST
+        )
+        if error:
+            return _render_form_error(
+                request, device, stored_password, error, system_paths_json, systems
+            )
 
         device.save()
-
-        device.save()
-
         return redirect("devices:device_list")
 
     context = {
@@ -211,7 +195,16 @@ def device_edit(request, slug):
 def device_delete(request, slug):
     """Delete a device."""
     device = get_object_or_404(Device, slug=slug)
+    device_pk = device.pk
     device.delete()
+
+    setting = Setting.objects.filter(key="default_device_id").first()
+    if setting is not None:
+        try:
+            if int(setting.value) == device_pk:
+                setting.delete()
+        except (ValueError, TypeError):
+            pass
 
     if request.headers.get("HX-Request"):
         return HttpResponse(
@@ -241,7 +234,11 @@ def import_device(request):
     For URL imports, redirects to a preview page before committing.
     For file uploads, imports directly (existing behavior).
     """
-    from romhoard.url_fetch import URLFetchError, fetch_json_from_url
+    from romhoard.url_fetch import (
+        MAX_JSON_SIZE_BYTES,
+        URLFetchError,
+        fetch_json_from_url,
+    )
 
     from .serializers import ImportError as SerializerImportError
     from .serializers import import_device as serialize_import
@@ -280,9 +277,18 @@ def import_device(request):
             return render(request, "devices/import.html", context)
 
         file = request.FILES["file"]
+        max_mb = MAX_JSON_SIZE_BYTES // 1024 // 1024
+        if file.size is not None and file.size > MAX_JSON_SIZE_BYTES:
+            context = {"error": f"File too large (max {max_mb}MB)"}
+            return render(request, "devices/import.html", context)
+
+        raw = file.read(MAX_JSON_SIZE_BYTES + 1)
+        if len(raw) > MAX_JSON_SIZE_BYTES:
+            context = {"error": f"File too large (max {max_mb}MB)"}
+            return render(request, "devices/import.html", context)
 
         try:
-            data = json.loads(file.read().decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
             serialize_import(data, overwrite=overwrite)
             return redirect("devices:device_list")
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -398,12 +404,15 @@ def device_picker(request):
         query = query.filter(has_wifi=True)
 
     devices = list(query)
+    device_ids = {d.pk for d in devices}
 
-    # Get default device from settings
+    # Get default device from settings (only if present in returned devices)
     default_device_id = None
     try:
         setting = Setting.objects.get(key="default_device_id")
-        default_device_id = int(setting.value)
+        candidate_id = int(setting.value)
+        if candidate_id in device_ids:
+            default_device_id = candidate_id
     except (Setting.DoesNotExist, ValueError, TypeError):
         pass
 
@@ -453,15 +462,39 @@ def test_transfer_connection(request):
     if not transfer_host:
         return JsonResponse({"success": False, "error": "Host is required"})
 
-    # Determine port
+    # Determine and validate port
     if transfer_port:
         try:
             port = int(transfer_port)
         except ValueError:
             return JsonResponse({"success": False, "error": "Invalid port number"})
+        if not 1 <= port <= 65535:
+            return JsonResponse(
+                {"success": False, "error": "Port must be between 1 and 65535"}
+            )
     else:
         # Default ports
         port = 22 if transfer_type == "sftp" else 21
+
+    # Optional saved device fallback for password and root_path
+    device = None
+    raw_device_id = request.POST.get("device_id", "").strip()
+    if raw_device_id:
+        try:
+            device = Device.objects.filter(pk=int(raw_device_id)).first()
+        except ValueError:
+            device = None
+
+    effective_password = transfer_password
+    if not effective_password and device is not None:
+        effective_password = device.transfer_password
+
+    if "root_path" in request.POST:
+        root_path = request.POST.get("root_path", "").strip()
+    elif device is not None:
+        root_path = device.root_path
+    else:
+        root_path = ""
 
     # Create appropriate client
     logger.info(f"Testing {transfer_type.upper()} connection to {transfer_host}:{port}")
@@ -471,12 +504,12 @@ def test_transfer_connection(request):
                 host=transfer_host,
                 port=port,
                 user=transfer_user,
-                password=transfer_password,
+                password=effective_password,
             )
         elif transfer_type in ("ftp", "ftps"):
             # Use empty credentials for anonymous FTP
             user = "" if transfer_anonymous else transfer_user
-            password = "" if transfer_anonymous else transfer_password
+            password = "" if transfer_anonymous else effective_password
             client = FTPClient(
                 host=transfer_host,
                 port=port,
@@ -490,35 +523,36 @@ def test_transfer_connection(request):
                 {"success": False, "error": f"Unknown transfer type: {transfer_type}"}
             )
 
-        # Test connection
-        success, error = client.connect()
-        if not success:
-            logger.warning(
-                f"Connection test failed for {transfer_type.upper()} "
-                f"{transfer_host}:{port}: {error}"
-            )
-            return JsonResponse(
-                {"success": False, "error": f"Connection failed: {error}"}
-            )
+        try:
+            # Test connection
+            success, error = client.connect()
+            if not success:
+                logger.warning(
+                    f"Connection test failed for {transfer_type.upper()} "
+                    f"{transfer_host}:{port}: {error}"
+                )
+                return JsonResponse(
+                    {"success": False, "error": f"Connection failed: {error}"}
+                )
 
-        # Test write permissions
-        test_path = ".romhoard_test"
-        if transfer_path_prefix:
-            # Clean prefix and combine
-            prefix = transfer_path_prefix.rstrip("/")
-            test_path = f"{prefix}/{test_path}"
-
-        success, error = client.test_write(test_path)
-        client.close()
-
-        if not success:
-            logger.warning(
-                f"Write test failed for {transfer_type.upper()} "
-                f"{transfer_host}:{port} at {test_path}: {error}"
+            # Test write permissions at the effective ROM transfer path
+            probe = Device(
+                transfer_path_prefix=transfer_path_prefix,
+                root_path=root_path,
             )
-            return JsonResponse(
-                {"success": False, "error": f"Write test failed: {error}"}
-            )
+            test_path = probe.get_effective_transfer_path(".romhoard_test")
+            success, error = client.test_write(test_path)
+
+            if not success:
+                logger.warning(
+                    f"Write test failed for {transfer_type.upper()} "
+                    f"{transfer_host}:{port} at {test_path}: {error}"
+                )
+                return JsonResponse(
+                    {"success": False, "error": f"Write test failed: {error}"}
+                )
+        finally:
+            client.close()
 
         logger.info(
             f"Connection test successful for {transfer_type.upper()} "

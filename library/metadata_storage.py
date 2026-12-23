@@ -6,6 +6,10 @@ from pathlib import Path
 
 from .models import GameImage, System
 
+# Top-level directories inside IMAGE_STORAGE_PATH owned by romcollections
+# (collection cover images and export ZIPs), not game/system metadata.
+EXCLUDED_TOP_LEVEL_DIRS = frozenset({"collections", "exports"})
+
 
 @dataclass
 class MetadataFile:
@@ -19,7 +23,9 @@ def metadata_inventory(base_path: str | Path) -> dict[Path, MetadataFile]:
 
     Source labels are deliberately ignored: cached downloads used to be marked
     as scanned. ROM-side artwork outside the root is never migrated. Do not
-    follow symlinks into other storage locations.
+    follow symlinks into other storage locations. Top-level ``collections/``
+    and ``exports/`` directories are excluded because they store collection
+    covers and export ZIPs tracked separately by ``romcollections``.
     """
     if not Path(base_path).is_absolute():
         raise ValueError("Metadata storage requires an absolute path.")
@@ -33,13 +39,20 @@ def metadata_inventory(base_path: str | Path) -> dict[Path, MetadataFile]:
         path = path.resolve()
         if not path.is_relative_to(base):
             return None
+        relative_parts = path.relative_to(base).parts
+        if len(relative_parts) > 1 and relative_parts[0] in EXCLUDED_TOP_LEVEL_DIRS:
+            return None
         return files.setdefault(path, MetadataFile(path))
 
     def on_error(error):
         raise error
 
     directories = os.walk(base, onerror=on_error) if base.exists() else []
-    for directory, _, names in directories:
+    for directory, dirnames, names in directories:
+        if Path(directory) == base:
+            dirnames[:] = [
+                name for name in dirnames if name not in EXCLUDED_TOP_LEVEL_DIRS
+            ]
         for name in names:
             path = Path(directory) / name
             if path.is_file():

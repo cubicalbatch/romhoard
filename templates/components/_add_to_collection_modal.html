@@ -1,4 +1,5 @@
 {% load retro_components %}
+{# Opened through $store.collectionPicker.openForGame(...) and openForSelection(). #}
 
 <!-- Add to Collection Modal (Single Game) -->
 {% retro_modal id="add-to-collection" title="Add to Collection" %}
@@ -7,10 +8,10 @@
         {% include "components/_loading_spinner.html" %}
     </div>
 
-    <!-- Notes field (shown for single game add) -->
     <div class="mt-4">
-        <label class="block text-base font-medium text-[var(--color-text)] mb-2">Notes (optional)</label>
+        <label for="collection-entry-notes" class="block text-base font-medium text-[var(--color-text)] mb-2">Notes (optional)</label>
         <textarea id="collection-entry-notes"
+                  x-model="$store.collectionPicker.notes"
                   class="retro-input w-full"
                   rows="3"
                   maxlength="1000"
@@ -21,7 +22,7 @@
     <button @click="$store.modals.close('add-to-collection')" class="retro-btn">
         Cancel
     </button>
-    <button @click="addToCollection()" class="retro-btn retro-btn-teal flex items-center gap-2">
+    <button @click="$store.collectionPicker.addSingle()" class="retro-btn retro-btn-teal flex items-center gap-2">
         <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
         </svg>
@@ -33,7 +34,7 @@
 <!-- Add to Collection Modal (Bulk/Multi-select) -->
 {% retro_modal id="bulk-add-to-collection" title="Add to Collection" %}
 <div class="retro-modal-body">
-    <p class="text-base text-[var(--color-text-muted)] mb-4" x-text="`Adding ${$store.selection.size} game${$store.selection.size === 1 ? '' : 's'} to collection`"></p>
+    <p class="text-base text-[var(--color-text-muted)] mb-4" x-text="`Adding ${$store.collectionPicker.games.length} game${$store.collectionPicker.games.length === 1 ? '' : 's'} to collection`"></p>
     <div id="bulk-add-collection-content">
         {% include "components/_loading_spinner.html" %}
     </div>
@@ -42,7 +43,7 @@
     <button @click="$store.modals.close('bulk-add-to-collection')" class="retro-btn">
         Cancel
     </button>
-    <button @click="bulkAddToCollection()" class="retro-btn retro-btn-teal flex items-center gap-2">
+    <button @click="$store.collectionPicker.addBulk()" class="retro-btn retro-btn-teal flex items-center gap-2">
         <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
         </svg>

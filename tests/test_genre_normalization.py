@@ -280,7 +280,6 @@ class TestGetOrCreateGenreWithParent:
     def test_creates_simple_genre(self):
         """Test: Creates a simple genre without parent"""
         from library.metadata.genres import get_or_create_genre_with_parent
-        from library.models import Genre
 
         genre = get_or_create_genre_with_parent("Action")
         assert genre.name == "Action"
@@ -289,7 +288,6 @@ class TestGetOrCreateGenreWithParent:
     def test_creates_hierarchical_genre_with_parent(self):
         """Test: Creates a hierarchical genre and its parent"""
         from library.metadata.genres import get_or_create_genre_with_parent
-        from library.models import Genre
 
         genre = get_or_create_genre_with_parent("Action / Labyrinth")
         assert genre.name == "Action / Labyrinth"
@@ -322,6 +320,36 @@ class TestGetOrCreateGenreWithParent:
         assert updated.pk == genre.pk
         assert updated.parent is not None
         assert updated.parent.name == "Puzzle"
+
+    def test_three_level_hierarchy_links_all_levels(self):
+        """3-level 'A / B / C' hierarchy must recursively link every level."""
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        leaf = get_or_create_genre_with_parent("Action / Platform / Run & Jump")
+        assert leaf.parent is not None
+        assert leaf.parent.name == "Action / Platform"
+        assert leaf.parent.parent is not None
+        assert leaf.parent.parent.name == "Action"
+        assert leaf.parent.parent.parent is None
+
+    def test_colliding_slug_deduplicates_safely(self):
+        """Genres with colliding slugs resolve cleanly without IntegrityError."""
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        first = get_or_create_genre_with_parent("Shoot'em Up")
+        second = get_or_create_genre_with_parent("Shoot-em Up")
+        assert first.pk == second.pk
+
+    def test_non_ascii_genres_get_unique_slugs(self):
+        """Non-ASCII genre names with empty slugify output get unique fallback slugs."""
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        g1 = get_or_create_genre_with_parent("アクション")
+        g2 = get_or_create_genre_with_parent("シューティング")
+        assert g1.pk != g2.pk
+        assert g1.slug
+        assert g2.slug
+        assert g1.slug != g2.slug
 
 
 @pytest.mark.django_db
@@ -390,3 +418,27 @@ class TestGameDisplayGenres:
         assert action in display
         assert puzzle_child in display
         assert puzzle not in display
+
+
+@pytest.mark.django_db
+class TestGenreEdgeCases:
+    def test_trailing_separator_does_not_parent_itself(self):
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        genre = get_or_create_genre_with_parent("Action / ")
+        assert genre.name == "Action"
+        assert genre.parent is None
+
+    def test_partly_non_ascii_names_with_same_slug_stay_distinct(self):
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        rpg = get_or_create_genre_with_parent("RPG")
+        jp_rpg = get_or_create_genre_with_parent("アクション RPG")
+        assert rpg.pk != jp_rpg.pk
+        assert rpg.slug != jp_rpg.slug
+
+    def test_overlong_name_is_truncated_to_the_column(self):
+        from library.metadata.genres import get_or_create_genre_with_parent
+
+        genre = get_or_create_genre_with_parent("G" * 150)
+        assert len(genre.name) == 100

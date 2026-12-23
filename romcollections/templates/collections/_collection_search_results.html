@@ -7,7 +7,7 @@
         Personal Collections
         <span class="text-[var(--color-text-muted)] text-base font-normal">({{ total_personal }})</span>
     </h3>
-    {% with collections=personal_collections page_obj=personal_page_obj page_param="personal_page" empty_message="No personal collections found." %}
+    {% with collections=personal_collections page_obj=personal_page_obj page_param="personal_page" empty_message="No personal collections found." selectable=True htmx_pagination=True %}
     {% include "collections/_collection_grid.html" %}
     {% endwith %}
 </div>
@@ -20,7 +20,7 @@
         Community Collections
         <span class="text-[var(--color-text-muted)] text-base font-normal">({{ total_community }})</span>
     </h3>
-    {% with collections=community_collections page_obj=community_page_obj page_param="community_page" empty_message="No community collections found." %}
+    {% with collections=community_collections page_obj=community_page_obj page_param="community_page" empty_message="No community collections found." selectable=True htmx_pagination=True %}
     {% include "collections/_collection_grid.html" %}
     {% endwith %}
 </div>

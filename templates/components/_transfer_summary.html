@@ -1,0 +1,21 @@
+{# Game count and expandable game list at the top of the send and download modals. #}
+{# Requires: modal_id, preview_id, verb ("sent", "included"). State lives in $store.downloadManager.target. #}
+<div x-data="{ showGames: false }"
+     @modal-opened.window="if ($event.detail.id === '{{ modal_id }}') showGames = false"
+     x-show="$store.downloadManager.target.matchedCount > 0"
+     class="mb-4 pb-3 border-b border-[var(--color-border)]">
+    <p class="text-[var(--color-text)]">
+        <span class="font-bold" x-text="$store.downloadManager.target.matchedCount"></span>
+        <span x-text="$store.downloadManager.target.matchedCount === 1 ? 'game' : 'games'"></span>
+        will be {{ verb }}.
+    </p>
+    <button type="button"
+            @click="showGames = !showGames; if (showGames) $store.downloadManager.loadGamePreview('{{ preview_id }}')"
+            class="text-base text-[var(--color-primary)] hover:underline mt-2 flex items-center gap-1">
+        <svg class="h-4 w-4 transition-transform" :class="showGames && 'rotate-90'" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
+        </svg>
+        <span x-text="showGames ? 'Hide games' : 'Show games'"></span>
+    </button>
+    <div x-show="showGames" class="mt-2" id="{{ preview_id }}"></div>
+</div>

@@ -21,8 +21,7 @@
                 </span>
                 <div class="flex items-center gap-2 mt-1">
                     {% if rom.disc %}
-                    <span class="text-base font-semibold px-1.5 py-0.5 bg-[var(--color-primary)]/10 text-[var(--color-primary)] rounded">
-                        Disc {{ rom.disc }}</span>
+                    <span class="retro-badge text-base bg-[var(--color-surface-alt)] text-[var(--color-text)]">Disc {{ rom.disc }}</span>
                     {% endif %}
                     <span class="text-base text-[var(--color-text-muted)]">
                         {% if rom.file_size < 1048576 %}{% widthratio rom.file_size 1024 1 %} KB
@@ -48,7 +47,7 @@
     <p class="text-base text-[var(--color-text-muted)] mr-auto">
         Need all files at once?
     </p>
-    <button @click="$store.romsetPicker.start('{{ csrf_token }}')" class="retro-btn retro-btn-success flex items-center gap-2">
+    <button @click="$store.romsetPicker.start()" class="retro-btn retro-btn-success flex items-center gap-2">
         <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                 d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" />

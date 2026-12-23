@@ -1,9 +1,11 @@
 """Management command to backfill Switch content types for existing ROMs."""
 
+import os
+
 from django.core.management.base import BaseCommand
 
-from library.models import ROM
-from library.parser import detect_switch_content_type, extract_switch_title_id
+from library.models import ROM, Game
+from library.parser import get_switch_content_info
 from library.romset_scoring import recalculate_default_romset
 
 
@@ -34,13 +36,14 @@ class Command(BaseCommand):
         games_to_recalc = set()
 
         for rom in switch_roms.iterator(chunk_size=500):
-            title_id = extract_switch_title_id(rom.file_name)
-
+            # A one-game archive shows its own name as file_name, but the
+            # Title ID belongs to the file inside it.
+            title_id, content_type = get_switch_content_info(
+                os.path.basename(rom.path_in_archive) or rom.file_name
+            )
             if not title_id:
                 skipped += 1
                 continue
-
-            content_type = detect_switch_content_type(title_id)
 
             if dry_run:
                 self.stdout.write(
@@ -56,11 +59,11 @@ class Command(BaseCommand):
 
         # Recalculate default ROMSets for affected games
         if not dry_run and games_to_recalc:
-            from library.models import Game
-
-            self.stdout.write(f"\nRecalculating defaults for {len(games_to_recalc)} games...")
-            for game in Game.objects.filter(pk__in=games_to_recalc).prefetch_related(
-                "rom_sets__roms"
+            self.stdout.write(
+                f"\nRecalculating defaults for {len(games_to_recalc)} games..."
+            )
+            for game in Game.objects.filter(pk__in=games_to_recalc).select_related(
+                "system"
             ):
                 recalculate_default_romset(game)
 

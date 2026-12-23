@@ -38,6 +38,24 @@ def rating_filter_q(params: Mapping[str, str], prefix: str = "") -> Q:
     return Q(**{prefix + lookup: min_val}) if lookup else Q()
 
 
+def text_search_q(query: str, prefix: str = "") -> Q:
+    """Match games by name or genre name, as every search box does.
+
+    Args:
+        query: Search text; blank matches everything.
+        prefix: Lookup path from the queried model to Game: "" for Game
+            querysets, "games__" for System/Genre annotations.
+
+    Returns:
+        The condition. It joins genres, so callers need distinct results.
+    """
+    if not query:
+        return Q()
+    return Q(**{f"{prefix}name__icontains": query}) | Q(
+        **{f"{prefix}genres__name__icontains": query}
+    )
+
+
 def filter_systems(request):
     """Return systems with game counts for filter dropdown.
 
@@ -65,10 +83,7 @@ def filter_systems(request):
     count_filter = Q(games__rom_sets__isnull=False)
 
     # Apply search query filter to counts
-    if search_query:
-        count_filter &= Q(games__name__icontains=search_query) | Q(
-            games__genres__name__icontains=search_query
-        )
+    count_filter &= text_search_q(search_query, "games__")
 
     # Apply genre filter to counts
     if genre_slugs:
@@ -122,10 +137,7 @@ def filter_genres(request):
     count_filter = Q(games__rom_sets__isnull=False)
 
     # Apply search query filter to counts
-    if search_query:
-        count_filter &= Q(games__name__icontains=search_query) | Q(
-            games__genres__name__icontains=search_query
-        )
+    count_filter &= text_search_q(search_query, "games__")
 
     # Apply system filter to counts
     if system_slugs:

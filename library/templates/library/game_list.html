@@ -5,99 +5,6 @@
 
 
 {% block content %}
-<div x-data="{
-    singleGameSend: null,
-
-    openSendModalForGame(gameId) {
-        this.singleGameSend = { gameId };
-        $store.modals.open('send');
-    },
-
-    closeSendModal() {
-        this.singleGameSend = null;
-        $store.modals.close('send');
-    },
-
-    startSend() {
-        const gameIds = this.singleGameSend ? [this.singleGameSend.gameId] : $store.selection.getIds();
-        $store.downloadManager.startSend('{% url "library:start_send" system.slug %}', { game_ids: gameIds });
-    },
-
-    startDownloadWithDevice() {
-        $store.downloadManager.startDownload('{% url "library:start_multi_download" system.slug %}', { game_ids: $store.selection.getIds() });
-    },
-
-    startRomsetDownload(romsetId) {
-        $store.romsetPicker.start('{{ csrf_token }}');
-    },
-
-    downloadSelected() {
-        if ($store.selection.size === 0) return;
-        if ($store.selection.size === 1) {
-            $store.gameDownload.handle($store.selection.getIds()[0]);
-            return;
-        }
-        // Set store values for modal display
-        $store.downloadManager.gameIds = $store.selection.getIds();
-        $store.downloadManager.matchedCount = $store.selection.size;
-        $store.downloadManager.collectionCreator = null; $store.downloadManager.collectionSlug = null;
-        $store.downloadManager.resetPreview();
-        $store.modals.open('device-picker');
-    },
-
-    sendSelected() {
-        if ($store.selection.size === 0) return;
-        // Set store values for modal display
-        $store.downloadManager.gameIds = $store.selection.getIds();
-        $store.downloadManager.matchedCount = $store.selection.size;
-        $store.downloadManager.collectionCreator = null; $store.downloadManager.collectionSlug = null;
-        $store.downloadManager.resetPreview();
-        $store.modals.open('send');
-    },
-
-    openAddToCollectionModal(detail) {
-        $store.collectionPicker.reset();
-        $store.collectionPicker.setGame(detail.gameId, detail.gameName, detail.systemSlug);
-        $store.modals.open('add-to-collection');
-        $store.collectionPicker.loadPicker('add-to-collection-content');
-    },
-
-    addToCollection() {
-        const notes = document.getElementById('collection-entry-notes')?.value || '';
-        $store.collectionPicker.addSingle(notes);
-    },
-
-    gatherSelectedGames() {
-        const games = [];
-        document.querySelectorAll('.game-checkbox:checked').forEach(cb => {
-            const row = cb.closest('tr') || cb.closest('.retro-card');
-            const nameEl = row?.querySelector('a.text-\\[var\\(--color-primary\\)\\]');
-            if (nameEl) {
-                games.push({
-                    game_name: nameEl.textContent.trim(),
-                    system_slug: cb.dataset.systemSlug || '{{ system.slug }}'
-                });
-            }
-        });
-        return games;
-    },
-
-    addSelectedToCollection() {
-        if ($store.selection.size === 0) return;
-        $store.collectionPicker.reset();
-        const games = this.gatherSelectedGames();
-        $store.modals.open('bulk-add-to-collection');
-        $store.collectionPicker.loadPicker('bulk-add-collection-content', games);
-    },
-
-    bulkAddToCollection() {
-        const games = this.gatherSelectedGames();
-        $store.collectionPicker.addBulk(games);
-    }
-}"
-@open-send-for-game.window="openSendModalForGame($event.detail.gameId)"
-@add-to-collection.window="openAddToCollectionModal($event.detail)">
-
 <!-- Breadcrumb -->
 <nav class="text-base text-[var(--color-text-muted)] mb-6">
     <a href="{% url 'library:system_list' %}" class="hover:text-[var(--color-primary)]">Library</a>
@@ -159,29 +66,16 @@
 <!-- Selection toolbar (fixed at bottom) -->
 {% include "components/_selection_toolbar.html" with extra_buttons_template="components/_collection_toolbar_button.html" %}
 
+{% include "library/_send_modal.html" %}
+
 {% include "components/_download_modals.html" %}
 
 {% include "components/_add_to_collection_modal.html" %}
 
-<!-- ROMSet Download Modal -->
-{% retro_modal id="romset-download" title="" close_btn=False size="2xl" %}
-<div id="romset-download-modal-content">
-    <div class="retro-modal-body">
-        <div class="p-12">
-            {% include "components/_loading_spinner.html" %}
-        </div>
-    </div>
-</div>
-{% endretro_modal %}
-
-{% include "library/_send_modal.html" %}
-</div>
-
 {% else %}
-<div x-data>
 <div class="retro-system-card retro-system-card-static">
     <div class="retro-system-card-header retro-header-orange flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
         </svg>
         <h3>No Games Found</h3>
@@ -192,7 +86,6 @@
             Scan ROMs
         </a>
     </div>
-</div>
 </div>
 {% endif %}
 {% endblock %}
@@ -215,8 +108,8 @@ document.addEventListener('alpine:init', () => {
 
     // Configure search filters for single-system mode
     Alpine.store('searchFilters').configure({
-        singleSystem: '{{ system.slug }}',
-        systemName: '{{ system.name }}',
+        singleSystem: '{{ system.slug|escapejs }}',
+        systemName: '{{ system.name|escapejs }}',
         target: '#game-table-container'
     });
 });

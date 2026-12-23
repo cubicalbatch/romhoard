@@ -367,3 +367,129 @@ class TestImageMigrationTask:
         # Game with only scanned image should NOT be affected
         game_with_scan.refresh_from_db()
         assert game_with_scan.metadata_updated_at is not None
+
+
+@pytest.mark.django_db
+class TestSetScreenScraperIdOwnership:
+    """A collection placeholder the user identifies locally becomes theirs."""
+
+    @pytest.fixture
+    def placeholder(self) -> Game:
+        system = System.objects.create(
+            name="Owner Test", slug="owner-test", extensions=[".rom"], folder_names=[]
+        )
+        return Game.objects.create(
+            name="Hub Game", system=system, name_source=Game.SOURCE_COLLECTION
+        )
+
+    @pytest.mark.parametrize("fetch", ["", "1"])
+    def test_setting_an_id_promotes_a_collection_placeholder(
+        self, client, placeholder, fetch
+    ):
+        """Hub cleanup deletes collection-sourced placeholders: keep this one."""
+        response = client.post(
+            reverse("library:set_screenscraper_id", args=[placeholder.pk]),
+            {"screenscraper_id": "42", "fetch_metadata": fetch},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert response.status_code == 200
+        placeholder.refresh_from_db()
+        assert placeholder.screenscraper_id == 42
+        assert placeholder.name_source == Game.SOURCE_MANUAL
+
+    def test_invalid_id_keeps_the_collection_source(self, client, placeholder):
+        client.post(
+            reverse("library:set_screenscraper_id", args=[placeholder.pk]),
+            {"screenscraper_id": "abc"},
+            HTTP_HX_REQUEST="true",
+        )
+
+        placeholder.refresh_from_db()
+        assert placeholder.name_source == Game.SOURCE_COLLECTION
+
+    def test_other_name_sources_stay(self, client, placeholder):
+        Game.objects.filter(pk=placeholder.pk).update(name_source=Game.SOURCE_FILENAME)
+
+        client.post(
+            reverse("library:set_screenscraper_id", args=[placeholder.pk]),
+            {"screenscraper_id": "42"},
+            HTTP_HX_REQUEST="true",
+        )
+
+        placeholder.refresh_from_db()
+        assert placeholder.name_source == Game.SOURCE_FILENAME
+
+
+@pytest.mark.django_db
+class TestCredentialsUnreachable:
+    """Saving credentials while ScreenScraper is down: short, credential-free."""
+
+    SECRETS = ("loginuser", "s3cretpass")
+
+    def test_connection_failure_shows_a_friendly_message_without_secrets(
+        self, client, all_logs
+    ):
+        import requests
+        from django.contrib.messages import get_messages
+
+        from library.metadata.screenscraper import (
+            ScreenScraperClient,
+            _get_app_identifier,
+        )
+
+        devid, devpassword = _get_app_identifier()
+        secrets = [*self.SECRETS, devid, devpassword]
+
+        def unreachable(client_self, url, **kwargs):
+            raise requests.exceptions.ConnectionError(
+                "HTTPConnectionPool(host='api.screenscraper.fr', port=443): Max "
+                f"retries exceeded with url: {url} (Caused by NewConnectionError("
+                "'Failed to establish a new connection: [Errno 111] Connection "
+                "refused'))"
+            )
+
+        with patch.object(ScreenScraperClient, "_get", unreachable):
+            response = client.post(
+                reverse("library:metadata"),
+                {
+                    "save_screenscraper_credentials": "1",
+                    "screenscraper_username": self.SECRETS[0],
+                    "screenscraper_password": self.SECRETS[1],
+                },
+            )
+
+        [message] = [str(m) for m in get_messages(response.wsgi_request)]
+        assert message == "ScreenScraper could not be reached; credentials not verified."
+        assert Setting.get("screenscraper_credentials_valid") is None
+        logged = all_logs.text
+        assert "ssuserInfos request failed" in logged
+        for secret in secrets:
+            assert secret and secret not in message
+            assert secret not in logged
+
+    def test_refused_connection_logs_no_secrets_at_debug_level(
+        self, client, all_logs, monkeypatch
+    ):
+        """A real (loopback, refused) request through requests and urllib3,
+        whose errors and DEBUG records quote the URL with the credentials."""
+        from django.contrib.messages import get_messages
+
+        from library.metadata.screenscraper import _get_app_identifier
+
+        monkeypatch.setenv("SCREENSCRAPER_API_BASE", "http://127.0.0.1:1/api2/")
+        response = client.post(
+            reverse("library:metadata"),
+            {
+                "save_screenscraper_credentials": "1",
+                "screenscraper_username": self.SECRETS[0],
+                "screenscraper_password": self.SECRETS[1],
+            },
+        )
+
+        [message] = [str(m) for m in get_messages(response.wsgi_request)]
+        assert message == "ScreenScraper could not be reached; credentials not verified."
+        assert "ssuserInfos.php?" in all_logs.text  # the failed URL was logged
+        for secret in [*self.SECRETS, *_get_app_identifier()]:
+            assert secret not in all_logs.text
+

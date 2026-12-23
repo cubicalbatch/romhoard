@@ -1,5 +1,4 @@
 from django.db import models
-from django.utils.text import slugify
 
 
 class Genre(models.Model):
@@ -30,7 +29,9 @@ class Genre(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.slug:
-            self.slug = slugify(self.name)
+            from .slugs import unique_slug
+
+            self.slug = unique_slug(Genre, self.name, "genre", exclude_pk=self.pk)
         super().save(*args, **kwargs)
 
 
@@ -233,11 +234,17 @@ class ROMSet(models.Model):
         return " ".join(parts)
 
     @property
-    def rom_count(self):
+    def rom_count(self) -> int:
+        prefetched = getattr(self, "_prefetched_objects_cache", {})
+        if "roms" in prefetched:
+            return len(prefetched["roms"])
         return self.roms.count()
 
     @property
-    def is_multi_disc(self):
+    def is_multi_disc(self) -> bool:
+        prefetched = getattr(self, "_prefetched_objects_cache", {})
+        if "roms" in prefetched:
+            return sum(1 for rom in prefetched["roms"] if rom.disc is not None) > 1
         return self.roms.filter(disc__isnull=False).count() > 1
 
 
@@ -286,6 +293,11 @@ class ROM(models.Model):
 
     class Meta:
         ordering = ["disc", "file_name"]
+        indexes = [
+            models.Index(fields=["file_path"]),
+            models.Index(fields=["archive_path"]),
+            models.Index(fields=["file_name", "file_size"]),
+        ]
 
     def __str__(self) -> str:
         return self.file_name
@@ -299,6 +311,11 @@ class ROM(models.Model):
     def is_archived(self) -> bool:
         """Check if ROM lives inside an archive."""
         return bool(self.archive_path)
+
+
+# GameImage sources whose files RomHoard keeps in its own image storage and
+# removes with their game. Scanned images belong to the ROM library.
+OWNED_IMAGE_SOURCES = frozenset({"downloaded", "uploaded"})
 
 
 class GameImage(models.Model):
@@ -549,6 +566,13 @@ class DownloadJob(models.Model):
     # What to download
     game_ids = models.JSONField()  # [1, 2, 3, ...]
     system_slug = models.CharField(max_length=50)
+    rom_set = models.ForeignKey(
+        "ROMSet",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="download_jobs",
+    )
 
     # Device configuration (optional)
     device_id = models.IntegerField(null=True, blank=True)
@@ -634,6 +658,9 @@ class SendJob(models.Model):
     files_uploaded = models.IntegerField(default=0)
     files_skipped = models.IntegerField(default=0)  # Skipped due to same size
     files_failed = models.IntegerField(default=0)
+    images_uploaded = models.IntegerField(default=0)
+    images_skipped = models.IntegerField(default=0)
+    images_failed = models.IntegerField(default=0)
     current_file = models.CharField(max_length=255, blank=True, default="")
     bytes_uploaded = models.BigIntegerField(default=0)
     bytes_total = models.BigIntegerField(default=0)
@@ -673,14 +700,21 @@ class SendJob(models.Model):
     @property
     def progress_percent(self) -> int:
         """Return progress as percentage."""
-        if self.files_total == 0:
+        if self.files_total <= 0:
             return 0
-        return int((self.files_processed / self.files_total) * 100)
+        return max(0, min(100, int((self.files_processed / self.files_total) * 100)))
 
     @property
     def files_processed(self) -> int:
-        """Total files processed (uploaded + skipped + failed)."""
-        return self.files_uploaded + self.files_skipped + self.files_failed
+        """Total files processed (ROMs and images: uploaded + skipped + failed)."""
+        return (
+            self.files_uploaded
+            + self.files_skipped
+            + self.files_failed
+            + self.images_uploaded
+            + self.images_skipped
+            + self.images_failed
+        )
 
     @property
     def running_duration(self):
@@ -754,19 +788,19 @@ class UploadJob(models.Model):
 
     @property
     def progress_percent(self) -> int:
-        """Return progress as percentage based on current phase."""
+        """Return progress as percentage (0..100) based on current phase."""
         if self.status == self.STATUS_UPLOADING:
-            if self.files_total == 0:
+            if self.files_total <= 0:
                 return 0
-            return int((self.files_uploaded / self.files_total) * 100)
-        elif self.status == self.STATUS_PROCESSING:
+            return max(0, min(100, int((self.files_uploaded / self.files_total) * 100)))
+        if self.status == self.STATUS_PROCESSING:
             # During processing, show based on files processed
             total_to_process = self.files_total - len(self.unidentified_files)
             processed = self.games_added + self.games_skipped + self.games_failed
-            if total_to_process == 0:
-                return 100
-            return int((processed / total_to_process) * 100)
-        elif self.status == self.STATUS_COMPLETED:
+            if total_to_process <= 0:
+                return 100 if processed > 0 else 0
+            return max(0, min(100, int((processed / total_to_process) * 100)))
+        if self.status == self.STATUS_COMPLETED:
             return 100
         return 0
 
@@ -783,6 +817,7 @@ class MetadataBatch(models.Model):
     STATUS_PENDING = "pending"
     STATUS_RUNNING = "running"
     STATUS_COMPLETED = "completed"
+    STATUS_FAILED = "failed"
     STATUS_CANCELLED = "cancelled"
 
     STATUS_CHOICES = [
@@ -790,13 +825,16 @@ class MetadataBatch(models.Model):
         (STATUS_PENDING, "Pending"),
         (STATUS_RUNNING, "Running"),
         (STATUS_COMPLETED, "Completed"),
+        (STATUS_FAILED, "Failed"),
         (STATUS_CANCELLED, "Cancelled"),
     ]
 
+    task_id = models.CharField(max_length=64, unique=True, null=True, blank=True)
     system_slug = models.CharField(max_length=50, blank=True)  # Empty = all systems
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING
     )
+    error = models.TextField(blank=True, default="")
 
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
@@ -846,6 +884,11 @@ class MetadataBatch(models.Model):
         return self.jobs.filter(
             status=MetadataJob.STATUS_COMPLETED, matched=True
         ).count()
+
+    @property
+    def unmatched_count(self) -> int:
+        """Number of jobs that did not match and did not fail."""
+        return max(0, self.total_count - self.matched_count - self.failed_count)
 
     @property
     def images_downloaded(self):
@@ -907,6 +950,7 @@ class MetadataJob(models.Model):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["batch", "status"]),
+            models.Index(fields=["game", "status"]),
         ]
 
     def __str__(self) -> str:
@@ -1089,9 +1133,6 @@ class HasheousCache(models.Model):
 
     class Meta:
         unique_together = [("hash_type", "hash_value")]
-        indexes = [
-            models.Index(fields=["hash_type", "hash_value"]),
-        ]
 
     def __str__(self) -> str:
         status = "matched" if self.matched else "no match"
@@ -1126,9 +1167,6 @@ class ScreenScraperLookupCache(models.Model):
 
     class Meta:
         unique_together = [["lookup_type", "lookup_value", "system_id"]]
-        indexes = [
-            models.Index(fields=["lookup_type", "lookup_value", "system_id"]),
-        ]
 
     def __str__(self) -> str:
         status = "matched" if self.matched else "no match"

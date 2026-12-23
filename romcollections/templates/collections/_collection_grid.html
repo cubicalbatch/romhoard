@@ -1,136 +1,125 @@
 {% load retro_components %}
+{# Collection cards. Requires: collections. Optional: page_obj + page_param (pagination), #}
+{# selectable (checkboxes for the selection toolbar), htmx_pagination (page links load #}
+{# into #collection-grids-container through collection_search), empty_message. #}
+{# The title link stretches over the card; buttons and links sit above it, never inside. #}
 
 {% if collections %}
 <div class="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
     {% for collection in collections %}
-    <div class="retro-system-card" x-data="{ showUnfavoriteModal: false }">
-        <!-- Clickable Card Link -->
-        <a href="{% url 'romcollections:collection_detail' collection.creator collection.slug %}" class="block">
-            <!-- Gradient Header -->
-            <div class="retro-system-card-header !text-left relative {{ collection.slug|header_color }}">
-                {% if collection.matched_count_annotated|default:0 > 0 %}
-                <input type="checkbox" class="collection-checkbox retro-checkbox absolute top-1/2 left-2 -translate-y-1/2 z-20"
-                       data-collection-id="{{ collection.pk }}" @click.stop>
-                {% endif %}
-                <h3 class="truncate pr-8 {% if collection.matched_count_annotated|default:0 > 0 %}pl-8{% endif %}">{{ collection.name }}</h3>
-                <!-- Favorite Star -->
-                {% if collection.is_community %}
-                <form method="post" action="{% url 'romcollections:adopt_collection' collection.creator collection.slug %}"
-                      class="absolute top-1/2 right-2 -translate-y-1/2"
-                      @click.stop>
-                    {% csrf_token %}
-                    <button type="submit" class="text-white/70 hover:text-yellow-300 transition-colors" title="Add to Favorites">
-                        <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/>
-                        </svg>
-                    </button>
-                </form>
-                {% else %}
-                <button @click.stop.prevent="showUnfavoriteModal = true"
-                        class="absolute top-1/2 right-2 -translate-y-1/2 text-yellow-300 hover:text-yellow-400 transition-colors"
-                        title="Remove from Favorites">
-                    <svg class="h-6 w-6" fill="currentColor" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1">
+    {% with matched=collection.matched_count_annotated|default:0 %}
+    <div class="retro-system-card relative" x-data="{ showUnfavoriteModal: false }">
+        <!-- Gradient Header -->
+        <div class="retro-system-card-header !text-left relative {{ collection.slug|header_color }}">
+            {% if selectable and matched > 0 %}
+            <input type="checkbox" class="collection-checkbox retro-checkbox absolute top-1/2 left-2 -translate-y-1/2 z-20"
+                   aria-label="Select {{ collection.name }}"
+                   data-collection-id="{{ collection.pk }}">
+            {% endif %}
+            <h3 class="truncate pr-8 {% if selectable and matched > 0 %}pl-8{% endif %}">
+                <a href="{% url 'romcollections:collection_detail' collection.creator collection.slug %}" class="retro-card-link">{{ collection.name }}</a>
+            </h3>
+            <!-- Favorite Star -->
+            {% if collection.is_favorites %}
+            <span class="absolute top-1/2 right-2 -translate-y-1/2 text-yellow-300 z-20" title="Favorites">
+                <svg class="h-6 w-6" fill="currentColor" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/>
+                </svg>
+            </span>
+            {% elif collection.is_community %}
+            <form method="post" action="{% url 'romcollections:adopt_collection' collection.creator collection.slug %}"
+                  class="absolute top-1/2 right-2 -translate-y-1/2 z-20">
+                {% csrf_token %}
+                <button type="submit" class="text-white/70 hover:text-yellow-300 transition-colors" title="Add to Favorites">
+                    <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/>
                     </svg>
                 </button>
-                {% endif %}
-            </div>
-
-            <!-- Cover Image (full-width banner with minimal padding for volume effect) -->
-            {% if collection.has_cover %}
-            <img src="{% url 'romcollections:serve_cover' collection.creator collection.slug %}"
-                 alt="{{ collection.name }} cover"
-                 class="w-full h-48 object-cover px-1"
-                 loading="lazy">
+            </form>
+            {% else %}
+            <button type="button" @click="showUnfavoriteModal = true"
+                    class="absolute top-1/2 right-2 -translate-y-1/2 z-20 text-yellow-300 hover:text-yellow-400 transition-colors"
+                    title="Remove from Favorites">
+                <svg class="h-6 w-6" fill="currentColor" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"/>
+                </svg>
+            </button>
             {% endif %}
-
-            <!-- Card Body -->
-            <div class="retro-system-card-body !items-start !text-left">
-
-                <!-- Badge Stats -->
-                <div class="flex gap-2 mb-3">
-                    <span class="retro-badge">GAMES: {{ collection.entry_count_annotated }}</span>
-                    <span class="retro-badge retro-badge-success">IN LIBRARY: {{ collection.matched_count_annotated|default:0 }}</span>
-                </div>
-
-                <!-- Description -->
-                <div class="flex-1">
-                    {% if collection.description %}
-                    <p class="text-[var(--color-text)] text-base line-clamp-6 mb-2">{{ collection.description }}</p>
-                    {% endif %}
-                    {% if collection.creator %}
-                    <p class="text-base text-[var(--color-text-muted)]">
-                        by <a href="{% url 'romcollections:creator_page' collection.creator %}" class="hover:text-[var(--color-primary)] hover:underline" @click.stop>{{ collection.creator }}</a> · {{ collection.created_at|date:"Y/m/d" }}
-                    </p>
-                    {% else %}
-                    <p class="text-base text-[var(--color-text-muted)]">{{ collection.created_at|date:"Y/m/d" }}</p>
-                    {% endif %}
-                </div>
-
-                <!-- Tags -->
-                {% if collection.tags %}
-                <div class="mt-2 flex flex-wrap gap-1">
-                    {% for tag in collection.tags %}
-                    <span class="retro-badge">{{ tag }}</span>
-                    {% endfor %}
-                </div>
-                {% endif %}
-            </div>
-        </a>
-
-        <!-- Action Buttons (outside link) -->
-        <div class="retro-system-card-body !pt-0">
-            <div class="retro-collection-actions">
-                {% if collection.is_community %}
-                <!-- Community collection: Download/Send if in library -->
-                {% if collection.matched_count_annotated > 0 %}
-                <button @click="$store.downloadManager.collectionCreator = '{{ collection.creator }}'; $store.downloadManager.collectionSlug = '{{ collection.slug }}'; $store.downloadManager.matchedCount = {{ collection.matched_count_annotated }}; $store.downloadManager.gameIds = []; $store.downloadManager.resetPreview(); $store.modals.open('device-picker')"
-                        class="retro-btn retro-btn-sm retro-btn-success flex items-center gap-1 flex-1 justify-center"
-                        title="Download {{ collection.matched_count_annotated }} matched game{{ collection.matched_count_annotated|pluralize }}">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                              d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/>
-                    </svg>
-                    <span class="hidden sm:inline">Download</span>
-                </button>
-                <button @click="$store.downloadManager.collectionCreator = '{{ collection.creator }}'; $store.downloadManager.collectionSlug = '{{ collection.slug }}'; $store.downloadManager.matchedCount = {{ collection.matched_count_annotated }}; $store.downloadManager.gameIds = []; $store.downloadManager.resetPreview(); $store.modals.open('send')"
-                        class="retro-btn retro-btn-sm retro-btn-purple flex items-center gap-1 flex-1 justify-center"
-                        title="Send {{ collection.matched_count_annotated }} matched game{{ collection.matched_count_annotated|pluralize }} to device">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                              d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-                    </svg>
-                    <span class="hidden sm:inline">Send</span>
-                </button>
-                {% endif %}
-                {% else %}
-                <!-- Personal collection: Download and Send buttons -->
-                <button @click="$store.downloadManager.collectionCreator = '{{ collection.creator }}'; $store.downloadManager.collectionSlug = '{{ collection.slug }}'; $store.downloadManager.matchedCount = {{ collection.matched_count_annotated|default:0 }}; $store.downloadManager.gameIds = []; $store.downloadManager.resetPreview(); $store.modals.open('device-picker')"
-                        class="retro-btn retro-btn-sm retro-btn-success flex items-center gap-1 flex-1 justify-center{% if collection.matched_count_annotated == 0 %} opacity-50 cursor-not-allowed{% endif %}"
-                        {% if collection.matched_count_annotated == 0 %}disabled{% endif %}
-                        title="Download {{ collection.matched_count_annotated }} matched game{{ collection.matched_count_annotated|pluralize }}">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                              d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/>
-                    </svg>
-                    <span class="hidden sm:inline">Download</span>
-                </button>
-                <button @click="$store.downloadManager.collectionCreator = '{{ collection.creator }}'; $store.downloadManager.collectionSlug = '{{ collection.slug }}'; $store.downloadManager.matchedCount = {{ collection.matched_count_annotated|default:0 }}; $store.downloadManager.gameIds = []; $store.downloadManager.resetPreview(); $store.modals.open('send')"
-                        class="retro-btn retro-btn-sm retro-btn-purple flex items-center gap-1 flex-1 justify-center{% if collection.matched_count_annotated == 0 %} opacity-50 cursor-not-allowed{% endif %}"
-                        {% if collection.matched_count_annotated == 0 %}disabled{% endif %}
-                        title="Send {{ collection.matched_count_annotated }} matched game{{ collection.matched_count_annotated|pluralize }} to device">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                              d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-                    </svg>
-                    <span class="hidden sm:inline">Send</span>
-                </button>
-                {% endif %}
-            </div>
         </div>
 
+        <!-- Cover Image (full-width banner with minimal padding for volume effect) -->
+        {% if collection.has_cover %}
+        <img src="{% url 'romcollections:serve_cover' collection.creator collection.slug %}?t={{ collection.updated_at|date:'U' }}"
+             alt="{{ collection.name }} cover"
+             class="w-full h-48 object-cover px-1"
+             loading="lazy">
+        {% endif %}
+
+        <!-- Card Body -->
+        <div class="retro-system-card-body !items-start !text-left">
+
+            <!-- Badge Stats -->
+            <div class="flex gap-2 mb-3">
+                <span class="retro-badge">GAMES: {{ collection.entry_count_annotated }}</span>
+                <span class="retro-badge retro-badge-success">IN LIBRARY: {{ matched }}</span>
+            </div>
+
+            <!-- Description -->
+            <div class="flex-1">
+                {% if collection.description %}
+                <p class="text-[var(--color-text)] text-base line-clamp-6 mb-2">{{ collection.description }}</p>
+                {% endif %}
+                {% if collection.creator %}
+                <p class="text-base text-[var(--color-text-muted)]">
+                    by <a href="{% url 'romcollections:creator_page' collection.creator %}" class="relative z-10 hover:text-[var(--color-primary)] hover:underline">{{ collection.creator }}</a> · {{ collection.created_at|date:"Y/m/d" }}
+                </p>
+                {% else %}
+                <p class="text-base text-[var(--color-text-muted)]">{{ collection.created_at|date:"Y/m/d" }}</p>
+                {% endif %}
+            </div>
+
+            <!-- Tags -->
+            {% if collection.tags %}
+            <div class="mt-2 flex flex-wrap gap-1">
+                {% for tag in collection.tags %}
+                <span class="retro-badge">{{ tag }}</span>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+
+        <!-- Action Buttons -->
+        {% if matched > 0 or not collection.is_community %}
+        <div class="retro-system-card-body !pt-0 relative z-10">
+            <div class="retro-collection-actions">
+                <button type="button"
+                        @click="$store.downloadManager.openDownload({ collectionCreator: '{{ collection.creator|escapejs }}', collectionSlug: '{{ collection.slug|escapejs }}', matchedCount: {{ matched }} })"
+                        class="retro-btn retro-btn-sm retro-btn-success flex items-center gap-1 flex-1 justify-center"
+                        {% if matched == 0 %}disabled{% endif %}
+                        title="Download {{ matched }} matched game{{ matched|pluralize }}">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                              d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/>
+                    </svg>
+                    <span class="hidden sm:inline">Download</span>
+                </button>
+                <button type="button"
+                        @click="$store.downloadManager.openSend({ collectionCreator: '{{ collection.creator|escapejs }}', collectionSlug: '{{ collection.slug|escapejs }}', matchedCount: {{ matched }} })"
+                        class="retro-btn retro-btn-sm retro-btn-purple flex items-center gap-1 flex-1 justify-center"
+                        {% if matched == 0 %}disabled{% endif %}
+                        title="Send {{ matched }} matched game{{ matched|pluralize }} to device">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                              d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                    </svg>
+                    <span class="hidden sm:inline">Send</span>
+                </button>
+            </div>
+        </div>
+        {% endif %}
+
         <!-- Unfavorite Confirmation Modal -->
-        {% if not collection.is_community %}
+        {% if not collection.is_community and not collection.is_favorites %}
         <div x-show="showUnfavoriteModal"
              x-cloak
              class="fixed inset-0 z-50 flex items-center justify-center"
@@ -144,7 +133,7 @@
                     <p>Are you sure you want to remove "{{ collection.name }}" from your favorites?</p>
                 </div>
                 <div class="retro-modal-footer">
-                    <button @click="showUnfavoriteModal = false" class="retro-btn">Cancel</button>
+                    <button type="button" @click="showUnfavoriteModal = false" class="retro-btn">Cancel</button>
                     <form method="post" action="{% url 'romcollections:unadopt_collection' collection.creator collection.slug %}" class="inline">
                         {% csrf_token %}
                         <button type="submit" class="retro-btn retro-btn-danger">Remove</button>
@@ -154,18 +143,21 @@
         </div>
         {% endif %}
     </div>
+    {% endwith %}
     {% endfor %}
 </div>
 
 <!-- Pagination -->
 {% if page_obj.has_other_pages %}
-<div class="flex justify-center items-center gap-2 mt-6">
+{% url 'romcollections:collection_search' as search_url %}
+<nav aria-label="Pagination" class="flex justify-center items-center gap-2 mt-6">
     {% if page_obj.has_previous %}
-    <a href="?{{ page_param }}={{ page_obj.previous_page_number }}{% if query %}&q={{ query }}{% endif %}{% if filter_type %}&type={{ filter_type }}{% endif %}"
-       class="retro-btn retro-btn-sm"
-       hx-get="{% url 'romcollections:collection_search' %}?{{ page_param }}={{ page_obj.previous_page_number }}{% if query %}&q={{ query }}{% endif %}{% if filter_type %}&type={{ filter_type }}{% endif %}"
+    {% if page_param == 'personal_page' %}{% querystring personal_page=page_obj.previous_page_number as previous_query %}{% elif page_param == 'community_page' %}{% querystring community_page=page_obj.previous_page_number as previous_query %}{% else %}{% querystring page=page_obj.previous_page_number as previous_query %}{% endif %}
+    <a {% if htmx_pagination %}href="{{ search_url }}{{ previous_query }}"
+       hx-get="{{ search_url }}{{ previous_query }}"
        hx-target="#collection-grids-container"
-       hx-push-url="true">
+       hx-push-url="true"{% else %}href="{{ previous_query }}"{% endif %}
+       class="retro-btn retro-btn-sm">
         &laquo; Prev
     </a>
     {% endif %}
@@ -175,15 +167,16 @@
     </span>
 
     {% if page_obj.has_next %}
-    <a href="?{{ page_param }}={{ page_obj.next_page_number }}{% if query %}&q={{ query }}{% endif %}{% if filter_type %}&type={{ filter_type }}{% endif %}"
-       class="retro-btn retro-btn-sm"
-       hx-get="{% url 'romcollections:collection_search' %}?{{ page_param }}={{ page_obj.next_page_number }}{% if query %}&q={{ query }}{% endif %}{% if filter_type %}&type={{ filter_type }}{% endif %}"
+    {% if page_param == 'personal_page' %}{% querystring personal_page=page_obj.next_page_number as next_query %}{% elif page_param == 'community_page' %}{% querystring community_page=page_obj.next_page_number as next_query %}{% else %}{% querystring page=page_obj.next_page_number as next_query %}{% endif %}
+    <a {% if htmx_pagination %}href="{{ search_url }}{{ next_query }}"
+       hx-get="{{ search_url }}{{ next_query }}"
        hx-target="#collection-grids-container"
-       hx-push-url="true">
+       hx-push-url="true"{% else %}href="{{ next_query }}"{% endif %}
+       class="retro-btn retro-btn-sm">
         Next &raquo;
     </a>
     {% endif %}
-</div>
+</nav>
 {% endif %}
 
 {% elif empty_message %}

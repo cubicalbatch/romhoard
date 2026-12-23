@@ -1,16 +1,22 @@
 """Unit tests for the rematch_library management command."""
 
+import threading
+from datetime import timedelta
 from io import StringIO
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.utils import timezone
 
 from library.lookup.base import LookupResult
 from library.management.commands.rematch_library import Command
-from library.metadata.screenscraper import ScreenScraperClient
+from library.metadata.screenscraper import (
+    ScreenScraperClient,
+    ScreenScraperRateLimited,
+    set_pause,
+)
 from library.models import Game, GameImage, ROM, ROMSet, System
 
 
@@ -80,6 +86,35 @@ def test_rematch_dry_run(test_setup):
     assert "[DRY RUN]" in output
     assert "DRY RUN EVALUATION REPORT" in output
     assert GameImage.objects.count() == 1
+
+
+def test_dry_run_changes_no_game_and_says_what_it_writes(test_setup, monkeypatch):
+    """Games stay as they are; the help names the lookup cache a dry run fills.
+
+    The lookups behind a dry run are ordinary lookups: they store
+    ScreenScraper's CRC/romnom answers in the lookup cache like every lookup.
+    """
+    from library.models import ScreenScraperLookupCache
+
+    monkeypatch.setenv("SCREENSCRAPER_USER", "user")
+    monkeypatch.setenv("SCREENSCRAPER_PASSWORD", "password")
+    client = MagicMock()
+    client.has_credentials.return_value = True
+    client.search_by_crc.return_value = None
+    client.search_by_romnom.return_value = None
+    client.search_game.return_value = []
+    with patch(
+        "library.lookup.screenscraper.ScreenScraperLookupService._get_client",
+        return_value=client,
+    ):
+        call_command("rematch_library", "--dry-run", stdout=StringIO())
+
+    game = Game.objects.get(pk=test_setup["game"].pk)
+    assert (game.screenscraper_id, game.metadata_match_failed) == (46519, False)
+    assert ScreenScraperLookupCache.objects.exists()
+    parser = Command().create_parser("manage.py", "rematch_library")
+    [dry_run] = [a for a in parser._actions if "--dry-run" in a.option_strings]
+    assert "lookup cache" in dry_run.help
 
 
 def test_rematch_unmatches_and_rematches(test_setup, tmp_path):
@@ -365,3 +400,178 @@ class TestRematchIdentityFromRomFilename:
         # The name search used the parsed ROM filename, never the poisoned name.
         assert "Wonder Project J" in queries
         assert "091 Some Junk Suffix" not in queries
+
+
+COMMAND = "library.management.commands.rematch_library"
+
+
+@pytest.fixture
+def credentials(monkeypatch):
+    """Configure ScreenScraper credentials; tests mock every lookup."""
+    monkeypatch.setenv("SCREENSCRAPER_USER", "user")
+    monkeypatch.setenv("SCREENSCRAPER_PASSWORD", "password")
+
+
+@pytest.mark.django_db(transaction=True)
+class TestRematchArguments:
+    """Arguments are honored before anything in the library changes."""
+
+    def test_unknown_system_is_rejected_upfront(self, test_setup, credentials):
+        """A typo must not print an empty report or fail halfway through."""
+        with pytest.raises(CommandError, match="Unknown system: chanelf"):
+            call_command("rematch_library", "--system=chanelf", stdout=StringIO())
+
+    def test_active_pause_stops_before_unmatching(self, test_setup, credentials):
+        """Unmatching first would wipe every match with no way to restore them."""
+        set_pause("daily_quota")
+
+        with pytest.raises(CommandError, match="paused until"):
+            call_command("rematch_library", stdout=StringIO())
+
+        game = test_setup["game"]
+        game.refresh_from_db()
+        assert game.screenscraper_id == 46519
+
+    def test_preserved_placeholders_are_not_rematched(self, test_setup, credentials):
+        """Curated IDs survive the rematch pass too, not only the unmatch step."""
+        curated = Game.objects.create(
+            name="Curated",
+            system=test_setup["system"],
+            name_source=Game.SOURCE_COLLECTION,
+            screenscraper_id=111,
+        )
+
+        with patch(f"{COMMAND}._identify_game", return_value=None) as identify:
+            call_command(
+                "rematch_library", "--preserve-romless-collections", stdout=StringIO()
+            )
+
+        curated.refresh_from_db()
+        assert curated.screenscraper_id == 111
+        assert curated.metadata_match_failed is False
+        assert [c.args[0].pk for c in identify.call_args_list] == [
+            test_setup["game"].pk
+        ]
+
+    @pytest.mark.parametrize("info", [None, {"id": "46519", "name": "Alien Invasion"}])
+    def test_match_clears_an_earlier_failure(self, test_setup, credentials, info):
+        """--skip-unmatch keeps old flags, so a match has to reset its own."""
+        game = test_setup["game"]
+        Game.objects.filter(pk=game.pk).update(
+            screenscraper_id=None, metadata_match_failed=True
+        )
+
+        with (
+            patch(
+                f"{COMMAND}._identify_game",
+                return_value=_mock_result("Alien Invasion", "46519", system_id=80),
+            ),
+            patch.object(ScreenScraperClient, "get_game_info", return_value=info),
+        ):
+            call_command("rematch_library", "--skip-unmatch", stdout=StringIO())
+
+        game.refresh_from_db()
+        assert game.screenscraper_id == 46519
+        assert game.metadata_match_failed is False
+
+
+@pytest.mark.django_db(transaction=True)
+class TestRematchStopsWhenPaused:
+    """A ScreenScraper pause ends the run without judging the remaining games."""
+
+    @pytest.fixture
+    def games(self, test_setup):
+        """More games than worker threads, each matched before the run."""
+        Game.objects.all().delete()
+        return [
+            Game.objects.create(
+                name=f"Game {number}",
+                system=test_setup["system"],
+                screenscraper_id=number,
+            )
+            for number in range(1, 41)
+        ]
+
+    def test_unprocessed_games_stay_pending(self, games, credentials, tmp_path):
+        retry_after = timezone.now() + timedelta(hours=3)
+        identified = []
+
+        def identify(game, client):
+            identified.append(game.pk)
+            if len(identified) > 3:
+                raise ScreenScraperRateLimited(retry_after)
+            return None
+
+        out = StringIO()
+        report = tmp_path / "report.md"
+        with (
+            patch(f"{COMMAND}._identify_game", side_effect=identify),
+            pytest.raises(CommandError, match="--pending-only") as error,
+        ):
+            call_command(
+                "rematch_library", "--workers=4", f"--report={report}", stdout=out
+            )
+
+        # Three verdicts, then at most one refused call per worker thread.
+        assert len(identified) <= 7
+        assert Game.objects.filter(metadata_match_failed=True).count() == 3
+        assert "37 games were not processed" in str(error.value)
+        assert "Newly Failed Games:  3" in out.getvalue()
+        assert "Left Pending:        37" in out.getvalue()
+        assert report.exists()
+
+    def test_pause_while_fetching_details_leaves_the_game_pending(
+        self, games, credentials
+    ):
+        """An identified game without metadata is retried, not half saved."""
+        with (
+            patch(
+                f"{COMMAND}._identify_game",
+                return_value=_mock_result("Game", "999", system_id=80),
+            ),
+            patch.object(
+                ScreenScraperClient,
+                "get_game_info",
+                side_effect=ScreenScraperRateLimited(timezone.now()),
+            ),
+            pytest.raises(CommandError),
+        ):
+            call_command("rematch_library", "--workers=2", stdout=StringIO())
+
+        assert not Game.objects.exclude(screenscraper_id=None).exists()
+        assert not Game.objects.filter(metadata_match_failed=True).exists()
+
+    def test_dry_run_reports_the_pause(self, games, credentials):
+        with (
+            patch(
+                f"{COMMAND}._identify_game",
+                side_effect=ScreenScraperRateLimited(timezone.now()),
+            ),
+            pytest.raises(CommandError, match="40 games were not processed"),
+        ):
+            call_command("rematch_library", "--dry-run", stdout=StringIO())
+
+    def test_interrupt_drops_queued_games_and_ends_the_threads(self, games):
+        """Ctrl+C waits for running lookups only, not for the whole queue."""
+        identified = []
+        threads_before = threading.active_count()
+
+        def identify(game, client):
+            identified.append(game.pk)
+            interrupted.wait(timeout=10)
+            return None
+
+        def interrupt(futures):
+            interrupted.set()
+            raise KeyboardInterrupt
+
+        interrupted = threading.Event()
+        with (
+            patch(f"{COMMAND}._identify_game", side_effect=identify),
+            patch(f"{COMMAND}.as_completed", side_effect=interrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            Command()._run_matching_pass(Game.objects.all(), workers=2)
+
+        assert len(identified) < len(games)
+        assert threading.active_count() == threads_before

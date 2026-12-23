@@ -1,17 +1,14 @@
-"""Management command to export all collections as ZIP files."""
+"""Management command to export all collections as ZIP or JSON files."""
 
 import json
-import os
-import zipfile
-from datetime import datetime
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
-from django.utils import timezone
 
+from romcollections.cover_utils import atomic_write_bytes
 from romcollections.models import Collection
 from romcollections.serializers import export_collection as serialize_export
-from romcollections.tasks import export_game_metadata, _sanitize_filename
+from romcollections.tasks import write_collection_export_zip
 
 
 class Command(BaseCommand):
@@ -45,11 +42,9 @@ class Command(BaseCommand):
         with_images = options["with_images"]
         json_only = options["json_only"]
 
-        # Create output directory
         output_dir.mkdir(parents=True, exist_ok=True)
         self.stdout.write(f"Exporting to: {output_dir.absolute()}")
 
-        # Get collections
         collections = Collection.objects.all()
         if creator_filter:
             collections = collections.filter(creator=creator_filter)
@@ -85,89 +80,28 @@ class Command(BaseCommand):
         if failed:
             self.stdout.write(self.style.ERROR(f"Failed: {failed} collection(s)"))
 
-    def _export_json(self, collection, output_dir):
-        """Export collection as JSON file."""
+    def _export_json(self, collection: Collection, output_dir: Path) -> None:
+        """Export collection as an atomically written JSON file."""
         data = serialize_export(collection)
         filename = f"{collection.creator}_{collection.slug}.json"
         filepath = output_dir / filename
 
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-
+        payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+        atomic_write_bytes(filepath, payload)
         self.stdout.write(f"  {filename}")
 
-    def _export_basic_zip(self, collection, output_dir):
-        """Export collection as ZIP with JSON only."""
-        data = serialize_export(collection)
+    def _export_basic_zip(self, collection: Collection, output_dir: Path) -> None:
+        """Export collection as ZIP with JSON and cover only."""
         filename = f"{collection.creator}_{collection.slug}.zip"
         filepath = output_dir / filename
 
-        with zipfile.ZipFile(filepath, "w", zipfile.ZIP_DEFLATED) as zipf:
-            zipf.writestr(
-                "collection.json",
-                json.dumps(data, indent=2, ensure_ascii=False),
-            )
-
-            # Add cover image if exists
-            if collection.has_cover and os.path.exists(collection.cover_image_path):
-                try:
-                    ext = Path(collection.cover_image_path).suffix.lower() or ".png"
-                    zipf.write(collection.cover_image_path, f"cover{ext}")
-                except (IOError, OSError):
-                    pass
-
+        write_collection_export_zip(collection, filepath, include_images=False)
         self.stdout.write(f"  {filename}")
 
-    def _export_with_images(self, collection, output_dir):
-        """Export collection as ZIP with JSON and all game images."""
-        data = serialize_export(collection)
+    def _export_with_images(self, collection: Collection, output_dir: Path) -> None:
+        """Export collection as ZIP with JSON, game metadata, and all game images."""
         filename = f"{collection.creator}_{collection.slug}_with_images.zip"
         filepath = output_dir / filename
 
-        with zipfile.ZipFile(filepath, "w", zipfile.ZIP_DEFLATED) as zipf:
-            # Add collection.json
-            zipf.writestr(
-                "collection.json",
-                json.dumps(data, indent=2, ensure_ascii=False),
-            )
-
-            # Add cover image if exists
-            if collection.has_cover and os.path.exists(collection.cover_image_path):
-                try:
-                    ext = Path(collection.cover_image_path).suffix.lower() or ".png"
-                    zipf.write(collection.cover_image_path, f"cover{ext}")
-                except (IOError, OSError):
-                    pass
-
-            # Process each matched game
-            for entry in collection.entries.all():
-                game = entry.get_matched_game()
-                if not game:
-                    continue
-
-                # Create safe folder name
-                safe_name = _sanitize_filename(f"{game.name}_{game.system.slug}")
-
-                # Add game metadata JSON
-                metadata = export_game_metadata(game)
-                zipf.writestr(
-                    f"games/{safe_name}.json",
-                    json.dumps(metadata, indent=2, ensure_ascii=False),
-                )
-
-                # Add images for this game
-                for image in game.images.all():
-                    if os.path.exists(image.file_path):
-                        try:
-                            ext = Path(image.file_path).suffix.lower() or ".png"
-                            image_filename = (
-                                f"{image.image_type}{ext}"
-                                if image.image_type
-                                else f"unknown{ext}"
-                            )
-                            image_path = f"images/{safe_name}/{image_filename}"
-                            zipf.write(image.file_path, image_path)
-                        except (IOError, OSError):
-                            pass
-
+        write_collection_export_zip(collection, filepath, include_images=True)
         self.stdout.write(f"  {filename}")

@@ -1,5 +1,5 @@
 {# Game edit form - loaded via HTMX into modal #}
-{# Variables: game, cover_image, screenshots, saved (optional), errors (optional) #}
+{# Variables: game, cover_image, screenshots, errors (optional). A saved edit reloads the game page. #}
 <div class="retro-modal-body"
      x-data="{
          coverPreview: null,
@@ -43,11 +43,10 @@
              this.mergeTargetName = '';
              this.mergeConfirming = false;
          }
-     }"
-     {% if saved %}x-init="$store.toast.show('Changes saved successfully!', 'success')"{% endif %}>
+     }">
 
     {% if errors %}
-    <div class="bg-[var(--color-danger)]/10 text-[var(--color-danger)] border border-[var(--color-danger)] px-4 py-3 mb-6 text-base rounded">
+    <div class="bg-[var(--color-danger-bg)] text-[var(--color-danger)] border border-[var(--color-danger)] px-4 py-3 mb-6 text-base rounded">
         {% for error in errors %}
         <p>{{ error }}</p>
         {% endfor %}
@@ -177,7 +176,7 @@
                                 </button>
                             </div>
                             <div x-show="isMarkedForDeletion({{ cover_image.pk }})"
-                                 class="w-[160px] h-[100px] bg-[var(--color-danger)]/10 border-2 border-dashed border-[var(--color-danger)] flex items-center justify-center rounded">
+                                 class="w-[160px] h-[100px] bg-[var(--color-danger-bg)] border-2 border-dashed border-[var(--color-danger)] flex items-center justify-center rounded">
                                 <button type="button"
                                         @click="unmarkForDeletion({{ cover_image.pk }})"
                                         class="text-[var(--color-danger)] text-base hover:underline">
@@ -243,7 +242,7 @@
                                     </button>
                                 </div>
                                 <div x-show="isMarkedForDeletion({{ screenshot.pk }})"
-                                     class="w-[70px] h-[50px] bg-[var(--color-danger)]/10 border border-dashed border-[var(--color-danger)] flex items-center justify-center rounded">
+                                     class="w-[70px] h-[50px] bg-[var(--color-danger-bg)] border border-dashed border-[var(--color-danger)] flex items-center justify-center rounded">
                                     <button type="button"
                                             @click="unmarkForDeletion({{ screenshot.pk }})"
                                             class="text-[var(--color-danger)] text-[8px] hover:underline">
@@ -301,7 +300,7 @@
                 Merge into Another Game
             </button>
 
-            <div x-show="mergeExpanded" x-collapse class="mt-4 space-y-4">
+            <div x-show="mergeExpanded" x-cloak class="mt-4 space-y-4">
                 <p class="text-base text-[var(--color-text-muted)]">
                     Merge this game's ROM variants into another game. The current game will be deleted.
                 </p>
@@ -389,7 +388,6 @@
     </button>
     <button type="submit"
             form="edit-game-form"
-            onclick="document.querySelector('#edit-game-form-container form').requestSubmit()"
             class="retro-btn retro-btn-primary flex items-center gap-2">
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>

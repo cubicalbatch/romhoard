@@ -17,8 +17,6 @@ def sync_systems():
     from .models import System
 
     systems = get_systems_config()
-    set(System.objects.values_list("slug", flat=True))
-    {s["slug"] for s in systems}
 
     for system_data in systems:
         System.objects.update_or_create(

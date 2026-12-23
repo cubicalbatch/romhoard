@@ -5,10 +5,10 @@ from django.test import TestCase
 from library.models import Game, ROM, ROMSet, Setting, System
 from library.romset_scoring import (
     ARCHIVE_PENALTY_PER_ROM,
+    DEFAULT_REGION_SCORE,
     LOOSE_FILE_BONUS,
     MAX_ARCHIVE_PENALTY,
     SINGLE_ROM_ARCHIVE_BONUS,
-    STANDALONE_ARCHIVE_BONUS,
     calculate_romset_score,
     get_all_known_regions,
     get_archive_score,
@@ -73,17 +73,88 @@ class TestRegionScoring(TestCase):
             Setting.objects.filter(key="region_priorities").delete()
 
     def test_list_format_priorities(self):
-        """List-format preferences should generate correct descending scores."""
+        """List-format preferences should generate descending scores spaced by 300 above default."""
         Setting.objects.create(
             key="region_priorities",
             value=["Europe", "USA", "Japan", "World"],
         )
         try:
             priorities = get_region_priorities()
-            self.assertEqual(priorities["Europe"], 1000)
-            self.assertEqual(priorities["USA"], 900)
-            self.assertEqual(priorities["Japan"], 800)
-            self.assertEqual(priorities["World"], 700)
+            self.assertEqual(priorities["Europe"], DEFAULT_REGION_SCORE + 4 * 300)
+            self.assertEqual(priorities["USA"], DEFAULT_REGION_SCORE + 3 * 300)
+            self.assertEqual(priorities["Japan"], DEFAULT_REGION_SCORE + 2 * 300)
+            self.assertEqual(priorities["World"], DEFAULT_REGION_SCORE + 1 * 300)
+        finally:
+            Setting.objects.filter(key="region_priorities").delete()
+
+    def test_list_format_ranked_regions_beyond_ninth_beat_unranked(self):
+        """Ranked regions #9+ must always score strictly above unranked/empty regions."""
+        regions = [f"Region{i}" for i in range(1, 13)]
+        Setting.objects.create(key="region_priorities", value=regions)
+        try:
+            unranked_score = get_region_score("Unlisted")
+            empty_score = get_region_score("")
+            for region in regions:
+                self.assertGreater(get_region_score(region), unranked_score)
+                self.assertGreater(get_region_score(region), empty_score)
+            # Strictly descending across the entire list
+            scores = [get_region_score(r) for r in regions]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+            self.assertEqual(len(set(scores)), len(regions))
+        finally:
+            Setting.objects.filter(key="region_priorities").delete()
+
+    def test_list_format_region_beats_worst_case_archive_difference(self):
+        """A higher-ranked region in a huge multi-archive must still beat a lower-ranked loose ROM."""
+        system = System.objects.create(
+            name="List Score System",
+            slug="list-score-sys",
+            extensions=[".rom"],
+            folder_names=["listscore"],
+        )
+        game = Game.objects.create(name="Region Beats Archive", system=system)
+        Setting.objects.create(
+            key="region_priorities",
+            value=["Europe", "USA"],
+        )
+        try:
+            rs_eu_multi = ROMSet.objects.create(
+                game=game, region="Europe", source_path="/multi"
+            )
+            archive = "/roms/giant.zip"
+            ROM.objects.create(
+                rom_set=rs_eu_multi,
+                file_path=f"{archive}!eu.rom",
+                file_name="eu.rom",
+                file_size=100,
+                archive_path=archive,
+            )
+            for i in range(50):
+                other = Game.objects.create(name=f"Filler {i}", system=system)
+                other_rs = ROMSet.objects.create(game=other, region="USA")
+                ROM.objects.create(
+                    rom_set=other_rs,
+                    file_path=f"{archive}!filler{i}.rom",
+                    file_name=f"filler{i}.rom",
+                    file_size=100,
+                    archive_path=archive,
+                )
+
+            rs_usa_loose = ROMSet.objects.create(
+                game=game, region="USA", source_path="/loose"
+            )
+            ROM.objects.create(
+                rom_set=rs_usa_loose,
+                file_path="/roms/usa.rom",
+                file_name="usa.rom",
+                file_size=100,
+            )
+
+            self.assertGreater(
+                calculate_romset_score(rs_eu_multi),
+                calculate_romset_score(rs_usa_loose),
+            )
+            self.assertEqual(get_best_romset(game), rs_eu_multi)
         finally:
             Setting.objects.filter(key="region_priorities").delete()
 
@@ -551,10 +622,72 @@ class TestBestRomsetSelection(TestCase):
         best = get_best_romset(self.game)
         self.assertEqual(best, rs_jp)
 
+    def test_switch_base_game_beats_update_for_any_region_list(self):
+        """No ranked region list, however long, makes an update the default."""
+        switch = System.objects.create(
+            name="Switch Test", slug="switch", extensions=[".nsp"], folder_names=[]
+        )
+        game = Game.objects.create(name="Switch Game", system=switch)
+        update = ROMSet.objects.create(game=game, region="USA", source_path="/u")
+        ROM.objects.create(
+            rom_set=update,
+            file_path="/u/Game [0100000000010800].nsp",
+            file_name="Game [0100000000010800].nsp",
+            file_size=1,
+            content_type="update",
+        )
+        base = ROMSet.objects.create(game=game, region="", source_path="/b")
+        ROM.objects.create(
+            rom_set=base,
+            file_path="/b/Game [0100000000010000].nsp",
+            file_name="Game [0100000000010000].nsp",
+            file_size=1,
+            content_type="base",
+        )
+        for length in (4, 17, 60):
+            Setting.set(
+                "region_priorities", ["USA"] + [f"Region {i}" for i in range(length - 1)]
+            )
+            self.assertEqual(get_best_romset(game), base, f"{length} regions")
+
     def test_returns_none_for_game_without_romsets(self):
         """Should return None for game with no ROMSets."""
         best = get_best_romset(self.game)
         self.assertIsNone(best)
+
+    def test_get_best_romset_avoids_n_plus_one_queries(self):
+        """get_best_romset loads priorities/system once and reuses prefetched ROMs."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        for i in range(10):
+            rs = ROMSet.objects.create(
+                game=self.game, region="Japan", source_path=f"/jp{i}"
+            )
+            ROM.objects.create(
+                rom_set=rs,
+                file_path=f"/roms/jp{i}.rom",
+                file_name=f"jp{i}.rom",
+                file_size=1000,
+            )
+        rs_usa = ROMSet.objects.create(
+            game=self.game, region="USA", source_path="/usa"
+        )
+        ROM.objects.create(
+            rom_set=rs_usa,
+            file_path="/roms/usa.rom",
+            file_name="usa.rom",
+            file_size=1000,
+        )
+
+        # Fresh game instance without select_related
+        fresh_game = Game.objects.get(pk=self.game.pk)
+        with CaptureQueriesContext(connection) as ctx:
+            best = get_best_romset(fresh_game)
+
+        self.assertEqual(best, rs_usa)
+        # Constant queries (rom_sets + prefetch roms + Setting + system) regardless of 11 ROMSets
+        self.assertLessEqual(len(ctx), 5)
 
 
 class TestRecalculateDefault(TestCase):
@@ -673,6 +806,23 @@ class TestRecalculateDefault(TestCase):
             self.assertEqual(self.game.default_rom_set, rs_eu)
         finally:
             Setting.objects.filter(key="region_priorities").delete()
+
+    def test_clears_default_when_no_romset_has_roms(self):
+        """recalculate_default_romset must clear default_rom_set to None when no ROMs remain."""
+        rs_empty = ROMSet.objects.create(
+            game=self.game, region="USA", source_path="/empty"
+        )
+        self.game.default_rom_set = rs_empty
+        self.game.save(update_fields=["default_rom_set"])
+
+        changed = recalculate_default_romset(self.game)
+
+        self.assertTrue(changed)
+        self.game.refresh_from_db()
+        self.assertIsNone(self.game.default_rom_set)
+
+        # Calling again when already None should be a no-op
+        self.assertFalse(recalculate_default_romset(self.game))
 
 
 class TestGetAllKnownRegions(TestCase):

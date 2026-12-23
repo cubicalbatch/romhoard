@@ -2,9 +2,12 @@
 
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from django.db import connection
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 
@@ -46,6 +49,18 @@ def scan_path_with_roms(db, gba_system):
             file_path=str(image_path),
             file_name="cover.png",
             image_type="cover",
+            source="downloaded",
+        )
+
+        # The user's own artwork next to the ROMs, found by a scan
+        artwork_path = Path(tmpdir) / "game1.png"
+        artwork_path.write_bytes(b"user artwork")
+        GameImage.objects.create(
+            game=game1,
+            file_path=str(artwork_path),
+            file_name="game1.png",
+            image_type="screenshot",
+            source="scanned",
         )
 
         yield {
@@ -53,6 +68,7 @@ def scan_path_with_roms(db, gba_system):
             "games": [game1, game2],
             "romsets": [romset1, romset2],
             "image_path": image_path,
+            "artwork_path": artwork_path,
         }
 
 
@@ -120,8 +136,6 @@ class TestScanPathDeleteInfo:
 
     def test_shows_correct_counts(self, scan_path_with_roms):
         """Delete info shows correct ROM, ROMSet, Game, and image counts."""
-        from library.models import ROM
-
         data = scan_path_with_roms
         client = Client()
         url = reverse(
@@ -138,7 +152,7 @@ class TestScanPathDeleteInfo:
         assert "2 ROMSets" in content
         # Should show 2 Games
         assert "2 Games" in content
-        # Should show 1 image
+        # Should show 1 image: the user's own artwork is not removed
         assert "1 downloaded image" in content
 
     def test_shows_zero_roms_for_empty_path(self, db):
@@ -192,20 +206,104 @@ class TestDeleteScanPath:
         assert Game.objects.count() == initial_game_count - 2
         assert not ScanPath.objects.filter(pk=data["scan_path"].pk).exists()
 
-    def test_deletes_image_files_from_disk(self, scan_path_with_roms):
-        """Deleting a scan path removes downloaded image files from disk."""
+    def test_deletes_downloaded_images_only(
+        self, scan_path_with_roms, django_capture_on_commit_callbacks
+    ):
+        """Downloaded images go with their game; the user's artwork stays."""
         data = scan_path_with_roms
-        image_path = data["image_path"]
 
-        # Verify image exists before deletion
-        assert image_path.exists()
-
-        client = Client()
         url = reverse("library:delete_scan_path", kwargs={"pk": data["scan_path"].pk})
-        client.post(url)
+        with django_capture_on_commit_callbacks(execute=True):
+            Client().post(url)
 
-        # Image should be deleted from disk
-        assert not image_path.exists()
+        assert not data["image_path"].exists()
+        assert data["artwork_path"].exists()
+
+    def test_undeletable_image_does_not_stop_deletion(
+        self, scan_path_with_roms, django_capture_on_commit_callbacks
+    ):
+        """A read-only folder must not leave the path half deleted."""
+        from library.models import Game, ScanPath
+
+        url = reverse(
+            "library:delete_scan_path",
+            kwargs={"pk": scan_path_with_roms["scan_path"].pk},
+        )
+        with (
+            patch.object(Path, "unlink", side_effect=PermissionError("read-only")),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            response = Client().post(url)
+
+        assert response.status_code == 200
+        assert not Game.objects.exists()
+        assert not ScanPath.objects.exists()
+
+    def test_failed_deletion_changes_nothing(
+        self, scan_path_with_roms, django_capture_on_commit_callbacks
+    ):
+        """Deletion is all or nothing, in the database and on disk."""
+        from library.models import Game, ROM, ScanPath
+
+        data = scan_path_with_roms
+        url = reverse("library:delete_scan_path", kwargs={"pk": data["scan_path"].pk})
+        with (
+            patch.object(ScanPath, "delete", side_effect=RuntimeError("db error")),
+            django_capture_on_commit_callbacks(execute=True),
+            pytest.raises(RuntimeError),
+        ):
+            Client().post(url)
+
+        assert Game.objects.count() == 2
+        assert ROM.objects.count() == 2
+        assert data["image_path"].exists()
+
+    def test_surviving_game_gets_a_new_default_romset(self, db, gba_system):
+        """A game losing its default ROMSet falls back to one it still has."""
+        from library.models import Game, ROM, ROMSet, ScanPath
+
+        scan_path = ScanPath.objects.create(path="/roms/one")
+        game = Game.objects.create(name="Two Sources", system=gba_system)
+        romsets = {}
+        for folder, region in (("one", "USA"), ("two", "Japan")):
+            romsets[folder] = ROMSet.objects.create(game=game, region=region)
+            ROM.objects.create(
+                rom_set=romsets[folder],
+                file_path=f"/roms/{folder}/game.gba",
+                file_name="game.gba",
+                file_size=1024,
+            )
+        game.default_rom_set = romsets["one"]
+        game.save()
+
+        Client().post(
+            reverse("library:delete_scan_path", kwargs={"pk": scan_path.pk})
+        )
+
+        game.refresh_from_db()
+        assert game.default_rom_set == romsets["two"]
+
+    def test_query_count_does_not_grow_with_games(self, db, gba_system):
+        """Games are deleted in bulk, not one by one."""
+        from library.models import Game, ROM, ROMSet, ScanPath
+
+        def queries_to_delete(game_count: int) -> int:
+            scan_path = ScanPath.objects.create(path="/roms/bulk")
+            for i in range(game_count):
+                game = Game.objects.create(name=f"Bulk {i}", system=gba_system)
+                ROM.objects.create(
+                    rom_set=ROMSet.objects.create(game=game),
+                    file_path=f"/roms/bulk/{i}.gba",
+                    file_name=f"{i}.gba",
+                    file_size=1,
+                )
+            url = reverse("library:delete_scan_path", kwargs={"pk": scan_path.pk})
+            with CaptureQueriesContext(connection) as queries:
+                Client().post(url)
+            assert not Game.objects.exists()
+            return len(queries)
+
+        assert queries_to_delete(1) == queries_to_delete(8)
 
     def test_preserves_roms_outside_path(self, scan_path_with_mixed_games):
         """Deleting a scan path preserves ROMs that are outside the path."""
@@ -261,12 +359,10 @@ class TestOrphanCounting:
 
     def test_counts_orphaned_romsets(self, db, gba_system):
         """_count_orphans_for_deletion correctly counts orphaned ROMSets."""
-        from library.models import Game, ROM, ROMSet, ScanPath
+        from library.models import Game, ROM, ROMSet
         from library.views.scan import _count_orphans_for_deletion, _get_roms_under_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            scan_path = ScanPath.objects.create(path=tmpdir)
-
             # Create a game with two ROMSets, one will be orphaned
             game = Game.objects.create(name="Test Game", system=gba_system)
             romset1 = ROMSet.objects.create(game=game, region="USA")
@@ -298,12 +394,10 @@ class TestOrphanCounting:
 
     def test_counts_orphaned_games(self, db, gba_system):
         """_count_orphans_for_deletion correctly counts orphaned Games."""
-        from library.models import Game, ROM, ROMSet, ScanPath
+        from library.models import Game, ROM, ROMSet
         from library.views.scan import _count_orphans_for_deletion, _get_roms_under_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            scan_path = ScanPath.objects.create(path=tmpdir)
-
             # Create a game where all ROMs are under the scan path
             game = Game.objects.create(name="Orphan Game", system=gba_system)
             romset = ROMSet.objects.create(game=game, region="USA")

@@ -1,15 +1,50 @@
 // Alpine.js stores and configurations for RomHoard
-// HTMX settles (snapshots at swap, restores after) the attributes listed in
-// attributesToSettle. "style" is included by default, which clobbers inline
-// styles Alpine's x-show sets on elements between insertion and settle — e.g.
-// a swap would strip display:none from modal overlays, flashing them open.
-// The app uses no HTMX style-based swap transitions, so drop "style" so
-// Alpine-managed inline styles survive swaps.
 if (window.htmx) {
+    // HTMX settles (snapshots at swap, restores after) the attributes listed in
+    // attributesToSettle. "style" is included by default, which clobbers inline
+    // styles Alpine's x-show sets on elements between insertion and settle — e.g.
+    // a swap would strip display:none from modal overlays, flashing them open.
+    // The app uses no HTMX style-based swap transitions, so drop "style" so
+    // Alpine-managed inline styles survive swaps.
     htmx.config.attributesToSettle = ['class', 'width', 'height'];
+    // Back to a URL that hx-push-url added reloads that page from the server.
+    // A restored DOM snapshot would hold what Alpine had already rendered into
+    // it (x-for/x-if copies), which Alpine would then render a second time.
+    htmx.config.historyCacheSize = 0;
+    htmx.config.refreshOnHistoryMiss = true;
 }
+
+/** URL path of a collection's page (`/collections/<creator>/<slug>/`). */
+function collectionUrl(creator, slug) {
+    return `/collections/${encodeURIComponent(creator)}/${encodeURIComponent(slug)}/`;
+}
+
+/** Everything a send or download acts on. Exactly one kind of ID list is used. */
+function emptyTransferTarget() {
+    return {
+        systemSlug: null,       // games/ROMs of one system
+        gameIds: [],            // also lists the games for the preview
+        romIds: [],
+        collectionCreator: null, // one collection, all entries or `entryIds`
+        collectionSlug: null,
+        entryIds: null,         // null: every entry of the collection
+        collectionIds: [],      // several collections at once
+        matchedCount: 0,        // games shown in the modal's summary
+    };
+}
+
+/** Toast text for a bulk add, completed by a link to the collection. */
+function bulkAddMessage(added, skipped) {
+    const games = (count) => `${count} game${count === 1 ? '' : 's'}`;
+    if (added === 0) return `Nothing new to add, ${games(skipped)} already in `;
+    const already = skipped > 0 ? ` (${skipped} already there)` : '';
+    return `Added ${games(added)}${already} to `;
+}
+
 document.addEventListener('alpine:init', () => {
-    // Modal store
+    // Modal store. Every open and close announces itself with a bubbling
+    // `modal-opened` / `modal-closed` event on document ({ detail: { id } }),
+    // so templates can listen with `@modal-opened.window`.
     Alpine.store('modals', {
         active: [],
         locked: new Set(),
@@ -38,20 +73,23 @@ document.addEventListener('alpine:init', () => {
             if (!this.active.includes(id)) {
                 this.active.push(id);
             }
-            document.dispatchEvent(new CustomEvent('modal-opened', { detail: { id } }));
+            this._announce('modal-opened', id);
         },
 
+        // Also releases a modal that HTMX already removed from the page, so a
+        // swapped-away dialog never leaves the page scroll-locked.
         close(id) {
             const modal = document.getElementById(`modal-${id}`);
-            if (!modal) return;
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
             this.active = this.active.filter(m => m !== id);
-            this.locked.delete(id);  // Auto-unlock on close
+            this.locked.delete(id);
             if (this.active.length === 0) {
                 document.body.style.overflow = 'auto';
             }
-            document.dispatchEvent(new CustomEvent('modal-closed', { detail: { id } }));
+            this._announce('modal-closed', id);
         },
 
         closeAll() {
@@ -60,13 +98,18 @@ document.addEventListener('alpine:init', () => {
 
         isOpen(id) {
             return this.active.includes(id);
+        },
+
+        _announce(name, id) {
+            document.dispatchEvent(new CustomEvent(name, { bubbles: true, detail: { id } }));
         }
     });
 
-    // Selection store
+    // Selection store: the checked items of a list, kept across pages and
+    // HTMX swaps. Desktop and mobile layouts each render a checkbox per item,
+    // so one ID can have several checkboxes; they always agree.
     Alpine.store('selection', {
-        items: new Set(),
-        metadata: new Map(),
+        items: new Map(),   // id -> { gameId, gameName, systemSlug, isMatched }
         config: null,
         totalBytes: 0,
         estimateStatus: 'idle', // 'idle' | 'loading' | 'done'
@@ -75,32 +118,51 @@ document.addEventListener('alpine:init', () => {
 
         configure(config) {
             this.config = config;
-            this.items = new Set();
-            this.metadata = new Map();
+            this.items = new Map();
             this.totalBytes = 0;
             this.estimateStatus = 'idle';
             clearTimeout(this._estimateTimer);
             this._estimateReqId++;
         },
 
-        add(id, meta = null) {
-            this.items.add(id);
-            if (meta) this.metadata.set(id, meta);
-            this.updateUI();
+        checkboxes() {
+            const cls = this.config?.checkboxClass;
+            return cls ? Array.from(document.querySelectorAll(`.${cls}`)) : [];
         },
 
-        remove(id) {
-            this.items.delete(id);
-            this.metadata.delete(id);
-            this.updateUI();
+        idOf(checkbox) {
+            return parseInt(checkbox.dataset[`${this.config.itemType}Id`], 10);
         },
 
-        toggle(id, meta = null) {
-            if (this.has(id)) {
-                this.remove(id);
-            } else {
-                this.add(id, meta);
+        // What the item's checkbox tells about it; read once, when it is
+        // selected, so other pages' items need no DOM.
+        metaOf(checkbox) {
+            const { gameId, gameName, systemSlug, isMatched } = checkbox.dataset;
+            return {
+                gameId: parseInt(gameId, 10) || null,
+                gameName: gameName || null,
+                systemSlug: systemSlug || null,
+                isMatched: isMatched !== 'false',
+            };
+        },
+
+        /** Select or deselect the items behind `checkboxes`. */
+        set(checkboxes, selected) {
+            for (const checkbox of checkboxes) {
+                const id = this.idOf(checkbox);
+                if (Number.isNaN(id)) continue;
+                if (selected) {
+                    this.items.set(id, this.metaOf(checkbox));
+                } else {
+                    this.items.delete(id);
+                }
             }
+            this.updateUI();
+        },
+
+        remove(ids) {
+            ids.forEach(id => this.items.delete(id));
+            this.updateUI();
         },
 
         has(id) {
@@ -108,87 +170,80 @@ document.addEventListener('alpine:init', () => {
         },
 
         clear() {
-            this.items = new Set();
-            this.metadata = new Map();
-            this.totalBytes = 0;
-            this.estimateStatus = 'idle';
-            if (this.config?.checkboxClass) {
-                document.querySelectorAll(`.${this.config.checkboxClass}`)
-                    .forEach(cb => cb.checked = false);
-            }
-            if (this.config?.selectAllId) {
-                const selectAll = document.getElementById(this.config.selectAllId);
-                if (selectAll) selectAll.checked = false;
-            }
+            this.items = new Map();
             this.updateUI();
         },
 
         getIds() {
-            return Array.from(this.items);
+            return Array.from(this.items.keys());
         },
 
         get size() {
             return this.items.size;
         },
 
-        getMeta(id) {
-            return this.metadata.get(id);
+        // Selected items that have ROMs in the library (only collection
+        // entries can lack them).
+        get matchedCount() {
+            return Array.from(this.items.values()).filter(meta => meta.isMatched).length;
         },
 
+        getMeta(id) {
+            return this.items.get(id);
+        },
+
+        /** Reflect the selection in the page, then refresh the size estimate. */
         updateUI() {
-            if (this.config?.countId) {
-                const countEl = document.getElementById(this.config.countId);
-                if (countEl) {
-                    const count = this.size;
-                    const itemType = this.config.itemType || 'item';
-                    let label;
-                    if (itemType === 'entry') {
-                        label = count === 1 ? 'entry' : 'entries';
-                    } else {
-                        label = count === 1 ? itemType : `${itemType}s`;
-                    }
-                    countEl.textContent = `${count} ${label} selected`;
-                }
+            this.restoreCheckboxes();
+            if (!this.config?.estimateUrl) return;
+            if (this.items.size === 0) {
+                clearTimeout(this._estimateTimer);
+                this._estimateReqId++;
+                this.totalBytes = 0;
+                this.estimateStatus = 'idle';
+                this._renderSize();
+            } else {
+                this._scheduleEstimate();
+            }
+        },
+
+        /** Check the boxes of selected items, e.g. after HTMX swapped a page in. */
+        restoreCheckboxes() {
+            if (!this.config) return;
+            const pageIds = new Set();
+            for (const checkbox of this.checkboxes()) {
+                const id = this.idOf(checkbox);
+                pageIds.add(id);
+                checkbox.checked = this.has(id);
             }
 
-            if (this.config?.toolbarId) {
-                const toolbar = document.getElementById(this.config.toolbarId);
-                if (toolbar) {
-                    toolbar.classList.toggle('visible', this.size > 0);
-                }
+            const { countId, toolbarId, selectAllId, onUpdate } = this.config;
+            const countEl = countId && document.getElementById(countId);
+            if (countEl) {
+                const count = this.size;
+                const itemType = this.config.itemType || 'item';
+                const label = itemType === 'entry'
+                    ? (count === 1 ? 'entry' : 'entries')
+                    : (count === 1 ? itemType : `${itemType}s`);
+                countEl.textContent = `${count} ${label} selected`;
             }
 
-            if (this.config?.selectAllId && this.config?.checkboxClass) {
-                const selectAll = document.getElementById(this.config.selectAllId);
-                const allCheckboxes = document.querySelectorAll(`.${this.config.checkboxClass}`);
-                const checkedCount = Array.from(allCheckboxes).filter(cb => cb.checked).length;
+            const toolbar = toolbarId && document.getElementById(toolbarId);
+            if (toolbar) toolbar.classList.toggle('visible', this.size > 0);
 
-                if (selectAll && allCheckboxes.length > 0) {
-                    selectAll.checked = checkedCount === allCheckboxes.length;
-                    selectAll.indeterminate = checkedCount > 0 && checkedCount < allCheckboxes.length;
-                }
+            const selectAll = selectAllId && document.getElementById(selectAllId);
+            if (selectAll) {
+                const selectedOnPage = [...pageIds].filter(id => this.has(id)).length;
+                selectAll.checked = pageIds.size > 0 && selectedOnPage === pageIds.size;
+                selectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < pageIds.size;
             }
 
-            if (this.config?.onUpdate) {
-                this.config.onUpdate(this);
-            }
-
-            // Size estimate
+            if (onUpdate) onUpdate(this);
             this._renderSize();
-            if (this.config?.estimateUrl) {
-                if (this.items.size === 0) {
-                    this.totalBytes = 0;
-                    this.estimateStatus = 'idle';
-                    this._renderSize();
-                } else {
-                    this._scheduleEstimate();
-                }
-            }
         },
 
         _renderSize() {
-            const sizeId = this.config?.sizeId || 'selection-size';
-            const el = document.getElementById(sizeId);
+            const el = document.getElementById(this.config?.sizeId || 'selection-size');
             if (!el) return;
             if (this.items.size === 0) {
                 el.textContent = '';
@@ -212,35 +267,18 @@ document.addEventListener('alpine:init', () => {
             if (!this.config?.estimateUrl || this.items.size === 0) return;
             const reqId = ++this._estimateReqId;
             try {
-                const response = await fetch(this.config.estimateUrl, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
-                    },
-                    body: JSON.stringify({
-                        ids: this.getIds(),
-                        item_type: this.config.itemType
-                    })
+                const data = await postJson(this.config.estimateUrl, {
+                    ids: this.getIds(),
+                    item_type: this.config.itemType
                 });
-                const data = await response.json();
                 if (reqId !== this._estimateReqId) return; // stale response
                 this.totalBytes = data.total_bytes || 0;
-                this.estimateStatus = 'done';
             } catch (error) {
-                this.estimateStatus = 'done'; // keep last value on error
+                // keep the last estimate
             }
+            if (reqId !== this._estimateReqId) return;
+            this.estimateStatus = 'done';
             this._renderSize();
-        },
-
-        restoreCheckboxes() {
-            if (!this.config?.checkboxClass) return;
-            document.querySelectorAll(`.${this.config.checkboxClass}`).forEach(cb => {
-                const idKey = this.config.itemType ? `${this.config.itemType}Id` : 'itemId';
-                const id = parseInt(cb.dataset[idKey] || cb.dataset.itemId);
-                cb.checked = this.has(id);
-            });
-            this.updateUI();
         }
     });
 
@@ -298,31 +336,22 @@ document.addEventListener('alpine:init', () => {
             formData.append('transfer_password', this.password);
             formData.append('transfer_anonymous', this.anonymous);
             formData.append('transfer_path_prefix', this.pathPrefix);
+            // The device form may hold an unsaved ROM folder; the send modal
+            // has none, so the server uses the saved one.
+            const rootPath = document.querySelector('[name=root_path]');
+            if (rootPath) formData.append('root_path', rootPath.value);
 
             try {
-                const response = await fetch('/devices/test-connection/', {
+                const data = await readJson(await fetch('/devices/test-connection/', {
                     method: 'POST',
                     body: formData
-                });
-
-                const contentType = response.headers.get('content-type');
-                let data;
-                if (contentType?.includes('application/json')) {
-                    data = await response.json();
-                } else {
-                    data = { success: false, error: await response.text() };
-                }
-
-                if (data.success) {
-                    this.testStatus = 'success';
-                    this.testMessage = data.message || 'Connection successful!';
-                } else {
-                    this.testStatus = 'error';
-                    this.testMessage = data.error || data.message || 'Connection failed';
-                }
+                }));
+                if (!data.success) throw new Error(data.error || data.message || 'Connection failed');
+                this.testStatus = 'success';
+                this.testMessage = data.message || 'Connection successful!';
             } catch (error) {
                 this.testStatus = 'error';
-                this.testMessage = `Error: ${error.message}`;
+                this.testMessage = error.message;
             }
         },
 
@@ -342,61 +371,159 @@ document.addEventListener('alpine:init', () => {
         }
     });
 
-    // Download manager store
+    // Download manager store: the one place that knows what the send modal
+    // (`send`) and the download modal (`device-picker`) act on. Every page
+    // opens them through openSend()/openDownload(), or sendSelected()/
+    // downloadSelected() for the checked rows; closing either modal forgets
+    // the target.
     Alpine.store('downloadManager', {
-        deviceId: null,
+        // The device chosen in each modal's picker ('' for none, null before
+        // the picker loaded). Each modal keeps its own, so choosing a device
+        // to send to never changes the one to download for, nor the reverse.
+        deviceIds: { send: null, download: null },
         saveAsDefault: false,
-        progressContent: '',
-        collectionCreator: null,
-        collectionSlug: null,
-        collectionName: null,
-        matchedCount: 0,
-        gameIds: [],
+        target: emptyTransferTarget(),
 
-        // Fetch and display game preview in modal
-        async loadGamePreview(targetId) {
-            const target = document.getElementById(targetId);
-            if (!target || target.dataset.loaded) return;
-
-            const body = this.collectionSlug
-                ? { collection_creator: this.collectionCreator, collection_slug: this.collectionSlug }
-                : { game_ids: this.gameIds };
-
-            try {
-                const response = await fetch('/preview-games/', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
-                    },
-                    body: JSON.stringify(body)
-                });
-                target.innerHTML = await response.text();
-                target.dataset.loaded = 'true';
-            } catch (error) {
-                target.innerHTML = '<p class="text-[var(--color-text-muted)] text-sm">Failed to load games</p>';
-            }
+        /**
+         * Start the `action` picker ('send' or 'download') on a device it
+         * offers: its earlier choice, else `defaultId` ('' for none). Only
+         * the download picker offers "No device", so it keeps that choice.
+         * Returns the device ID.
+         */
+        syncDevice(action, offeredIds, defaultId) {
+            const current = this.deviceIds[action];
+            const offered = current !== null && (
+                offeredIds.map(String).includes(String(current))
+                || (action === 'download' && current === '')
+            );
+            if (!offered) this.deviceIds[action] = defaultId ? String(defaultId) : '';
+            return this.deviceIds[action];
         },
 
-        // Reset preview state when modal opens
-        resetPreview() {
-            const previews = document.querySelectorAll('[id$="-games-preview"]');
-            previews.forEach(el => {
+        setTarget(target = {}) {
+            this.target = {
+                ...emptyTransferTarget(),
+                matchedCount: target.gameIds?.length || 0,
+                ...target,
+            };
+            document.querySelectorAll('[id$="-games-preview"]').forEach(el => {
                 el.innerHTML = '';
                 delete el.dataset.loaded;
             });
         },
 
-        async saveDefaultIfChecked() {
-            if (!this.saveAsDefault || !this.deviceId) return;
+        reset() {
+            this.setTarget();
+            this.saveAsDefault = false;
+        },
+
+        openSend(target) {
+            this.setTarget(target);
+            Alpine.store('modals').open('send');
+        },
+
+        openDownload(target) {
+            this.setTarget(target);
+            Alpine.store('modals').open('device-picker');
+        },
+
+        // Target for the selection store's checked items, or null (after
+        // telling the user why) when they cannot travel as one request.
+        selectionTarget() {
+            const selection = Alpine.store('selection');
+            const ids = selection.getIds();
+            if (ids.length === 0) return null;
+            const itemType = selection.config?.itemType;
+
+            if (itemType === 'collection') return { collectionIds: ids };
+
+            if (itemType === 'entry') {
+                const { creator, slug } = selection.config.collection;
+                const gameIds = [...new Set(ids
+                    .map(id => selection.getMeta(id))
+                    .filter(meta => meta.isMatched && meta.gameId)
+                    .map(meta => meta.gameId))];
+                if (gameIds.length === 0) return null;
+                return { collectionCreator: creator, collectionSlug: slug, entryIds: ids, gameIds };
+            }
+
+            const systems = new Set(ids.map(id => selection.getMeta(id).systemSlug));
+            if (systems.size > 1) {
+                Alpine.store('toast').show(
+                    'Selected games are from different systems. Please select games from only one system at a time.',
+                    'error', 5000
+                );
+                return null;
+            }
+            return { systemSlug: [...systems][0], gameIds: ids };
+        },
+
+        sendSelected() {
+            const target = this.selectionTarget();
+            if (target) this.openSend(target);
+        },
+
+        downloadSelected() {
+            const selection = Alpine.store('selection');
+            if (selection.config?.itemType === 'game' && selection.size === 1) {
+                Alpine.store('gameDownload').handle(selection.getIds()[0]);
+                return;
+            }
+            const target = this.selectionTarget();
+            if (target) this.openDownload(target);
+        },
+
+        /** Endpoint and JSON body that send or download the current target. */
+        requestFor(action) {
+            const t = this.target;
+            if (t.collectionSlug) {
+                return {
+                    url: `${collectionUrl(t.collectionCreator, t.collectionSlug)}${action}/`,
+                    body: t.entryIds ? { entry_ids: t.entryIds } : {},
+                };
+            }
+            if (t.collectionIds.length) {
+                return { url: `/collections/multi-${action}/`, body: { collection_ids: t.collectionIds } };
+            }
+            return {
+                url: `/library/${encodeURIComponent(t.systemSlug)}/${action === 'send' ? 'send' : 'multi-download'}/`,
+                body: t.romIds.length ? { rom_ids: t.romIds } : { game_ids: t.gameIds },
+            };
+        },
+
+        // Fetch and display the games a transfer includes
+        async loadGamePreview(targetId) {
+            const element = document.getElementById(targetId);
+            if (!element || element.dataset.loaded) return;
+            const target = this.target;
+            const body = target.gameIds.length
+                ? { game_ids: target.gameIds }
+                : { collection_creator: target.collectionCreator, collection_slug: target.collectionSlug };
+
+            let html;
+            try {
+                const response = await fetch('/preview-games/', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() },
+                    body: JSON.stringify(body)
+                });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                html = await response.text();
+            } catch (error) {
+                html = '<p class="text-[var(--color-text-muted)] text-sm">Failed to load games</p>';
+            }
+            if (this.target !== target) return; // the modal moved on to another target
+            element.innerHTML = html;
+            element.dataset.loaded = 'true';
+        },
+
+        async saveDefault(deviceId) {
             try {
                 const formData = new FormData();
-                formData.append('device_id', this.deviceId);
+                formData.append('device_id', deviceId);
                 await fetch('/devices/set-default/', {
                     method: 'POST',
-                    headers: {
-                        'X-CSRFToken': getCsrfToken()
-                    },
+                    headers: { 'X-CSRFToken': getCsrfToken() },
                     body: formData
                 });
             } catch (error) {
@@ -404,80 +531,66 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        async startDownload(endpoint, body) {
-            await this.saveDefaultIfChecked();
-            Alpine.store('modals').close('device-picker');
-            Alpine.store('modals').open('download-progress');
-            Alpine.store('modals').lock('download-progress');
-            this.progressContent = spinnerHtml('Preparing download...');
-
-            const contentEl = document.getElementById('download-modal-content');
-            if (contentEl) contentEl.innerHTML = this.progressContent;
-
-            try {
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
-                    },
-                    body: JSON.stringify({ device_id: this.deviceId, ...body })
-                });
-
-                const data = await response.json();
-
-                if (data.redirect_url) {
-                    window.location.href = data.redirect_url;
-                    Alpine.store('modals').close('download-progress');
-                } else if (data.job_id) {
-                    htmx.ajax('GET', `/download/status/${data.job_id}/`, { target: '#download-modal-content' });
-                } else {
-                    throw new Error('Invalid response from server');
-                }
-            } catch (error) {
-                showModalError(contentEl, error.message, 'download-progress');
-            }
+        // Leave the picker modal for the progress modal. Returns the request
+        // for the target, taken before closing the picker clears it.
+        _confirm(action, pickerId) {
+            const { url, body } = this.requestFor(action);
+            const deviceId = this.deviceIds[action] || null;
+            if (this.saveAsDefault && deviceId) this.saveDefault(deviceId);
+            Alpine.store('modals').close(pickerId);
+            return { url, body: { device_id: deviceId, ...body } };
         },
 
-        async startSend(endpoint, body) {
-            if (!this.deviceId) {
-                alert('Please select a device');
+        async startDownload() {
+            const request = this._confirm('download', 'device-picker');
+            await this.runJob({
+                modal: 'download-progress',
+                contentId: 'download-modal-content',
+                message: 'Preparing download...',
+                statusUrl: jobId => `/download/status/${jobId}/`,
+                ...request,
+            });
+        },
+
+        async startSend() {
+            if (!this.deviceIds.send) {
+                Alpine.store('toast').show('Please select a device', 'error');
                 return;
             }
+            const transferConfig = Alpine.store('transferConfig').getPayload(this.deviceIds.send);
+            const { url, body } = this._confirm('send', 'send');
+            await this.runJob({
+                modal: 'send-progress',
+                contentId: 'send-progress-content',
+                message: 'Preparing to send...',
+                statusUrl: jobId => `/send/status/${jobId}/`,
+                url,
+                body: { ...transferConfig, ...body },
+            });
+        },
 
-            await this.saveDefaultIfChecked();
-            Alpine.store('modals').close('send');
-            Alpine.store('modals').open('send-progress');
-            Alpine.store('modals').lock('send-progress');
-            this.progressContent = spinnerHtml('Preparing to send...');
-
-            const contentEl = document.getElementById('send-progress-content');
-            if (contentEl) contentEl.innerHTML = this.progressContent;
+        // Show a locked progress modal, POST the job, then hand over to the
+        // job's status partial (which polls and unlocks when it ends).
+        async runJob({ modal, contentId, message, statusUrl, url, body }) {
+            const modals = Alpine.store('modals');
+            const content = document.getElementById(contentId);
+            modals.open(modal);
+            modals.lock(modal);
+            if (content) content.innerHTML = spinnerHtml(message);
 
             try {
-                const transferConfig = Alpine.store('transferConfig').getPayload(this.deviceId);
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
-                    },
-                    body: JSON.stringify({ device_id: this.deviceId, ...transferConfig, ...body })
-                });
-
-                const data = await response.json();
-
-                if (!response.ok) {
-                    throw new Error(data.error || 'Server error');
-                }
-
-                if (data.job_id) {
-                    htmx.ajax('GET', `/send/status/${data.job_id}/`, { target: '#send-progress-content' });
+                const data = await postJson(url, body);
+                if (data.redirect_url) {
+                    window.location.href = data.redirect_url;
+                    modals.close(modal);
+                } else if (data.job_id) {
+                    htmx.ajax('GET', statusUrl(data.job_id), { target: `#${contentId}` });
                 } else {
                     throw new Error('Invalid response from server');
                 }
             } catch (error) {
-                showModalError(contentEl, error.message, 'send-progress');
+                showModalError(content, error.message, modal);
+                modals.unlock(modal);
             }
         }
     });
@@ -486,8 +599,10 @@ document.addEventListener('alpine:init', () => {
     Alpine.store('romsetPicker', {
         romsetId: null,
 
-        async open(romsetId) {
+        open(romsetId) {
             this.romsetId = romsetId;
+            const content = document.getElementById('romset-download-modal-content');
+            if (content) content.innerHTML = `<div class="retro-modal-body p-12">${spinnerHtml()}</div>`;
             Alpine.store('modals').open('romset-download');
             htmx.ajax('GET', `/download/romset/${romsetId}/picker/`, { target: '#romset-download-modal-content' });
         },
@@ -496,58 +611,41 @@ document.addEventListener('alpine:init', () => {
             Alpine.store('modals').close('romset-download');
         },
 
-        async start(csrfToken) {
+        async start() {
             this.close();
-            Alpine.store('modals').open('download-progress');
-            Alpine.store('modals').lock('download-progress');
-
-            const contentEl = document.getElementById('download-modal-content');
-            if (contentEl) contentEl.innerHTML = spinnerHtml('Preparing files...');
-
-            try {
-                const response = await fetch(`/download/romset/${this.romsetId}/start/`, {
-                    method: 'POST',
-                    headers: { 'X-CSRFToken': csrfToken }
-                });
-
-                const data = await response.json();
-
-                if (data.redirect_url) {
-                    window.location.href = data.redirect_url;
-                    Alpine.store('modals').close('download-progress');
-                } else if (data.job_id) {
-                    htmx.ajax('GET', `/download/status/${data.job_id}/`, { target: '#download-modal-content' });
-                } else {
-                    throw new Error('Invalid response from server');
-                }
-            } catch (error) {
-                showModalError(contentEl, error.message, 'download-progress');
-            }
+            await Alpine.store('downloadManager').runJob({
+                modal: 'download-progress',
+                contentId: 'download-modal-content',
+                message: 'Preparing files...',
+                statusUrl: jobId => `/download/status/${jobId}/`,
+                url: `/download/romset/${this.romsetId}/start/`,
+                body: {},
+            });
         }
     });
 
     // Game download store
     Alpine.store('gameDownload', {
+        // Multi-file ROM sets open the file picker; anything else downloads.
         async handle(gameId) {
+            const url = `/download/game/${gameId}/`;
             try {
-                const response = await fetch(`/download/game/${gameId}/?picker=1`);
-                const contentType = response.headers.get('content-type');
-
-                if (contentType?.includes('application/json')) {
+                const response = await fetch(`${url}?picker=1`);
+                if (!response.ok) throw new Error(await errorMessage(response));
+                if (response.headers.get('content-type')?.includes('application/json')) {
                     const data = await response.json();
-                    if (data.picker_url) {
-                        const romsetId = data.picker_url.match(/\/romset\/(\d+)\//)?.[1];
-                        if (romsetId) {
-                            Alpine.store('romsetPicker').open(romsetId);
-                            return;
-                        }
+                    const romsetId = data.picker_url?.match(/\/romset\/(\d+)\//)?.[1];
+                    if (romsetId) {
+                        Alpine.store('romsetPicker').open(romsetId);
+                        return;
                     }
                 }
-
-                window.location.href = `/download/game/${gameId}/`;
+                // The reply is the file itself: stop reading it and let the
+                // browser download it properly.
+                response.body?.cancel();
+                window.location.href = url;
             } catch (error) {
-                console.error('Download error:', error);
-                window.location.href = `/download/game/${gameId}/`;
+                Alpine.store('toast').show(error.message, 'error', 5000);
             }
         }
     });
@@ -561,6 +659,7 @@ document.addEventListener('alpine:init', () => {
         link: null,
         linkText: null,
 
+        // `link`/`linkText` render as a link right after `message`.
         show(message, type = 'success', duration = 3000, link = null, linkText = null) {
             if (this.timeout) clearTimeout(this.timeout);
 
@@ -581,7 +680,10 @@ document.addEventListener('alpine:init', () => {
         }
     });
 
-    // Search filters store for advanced library search
+    // Search filters store for the filtered lists: the library (global mode),
+    // one system's games and one collection's entries. The browser URL is the
+    // source of truth: every change pushes a URL, and the list is loaded from
+    // that URL's query string, which Back/Forward restore the same way.
     Alpine.store('searchFilters', {
         query: '',
         // Multi-select: arrays of {slug, name} objects
@@ -590,7 +692,6 @@ document.addEventListener('alpine:init', () => {
         ratingOp: '',
         ratingMin: null,
         ratingMax: null,
-        filtersExpanded: false,
 
         // Single-system mode (for game list page)
         singleSystemMode: false,
@@ -608,48 +709,92 @@ document.addEventListener('alpine:init', () => {
         order: 'asc',
 
         configure(opts = {}) {
-            // Reset all mode flags first
             this.singleSystemMode = false;
             this.fixedSystem = null;
             this.collectionMode = false;
             this.collectionCreator = null;
             this.collectionSlug = null;
-            this.matchStatus = 'all';
             this.targetContainer = '#system-grid-container';
 
             if (opts.collection) {
-                // Collection mode
                 this.collectionMode = true;
                 this.collectionCreator = opts.creator;
                 this.collectionSlug = opts.collection;
                 this.targetContainer = opts.target || '#collection-entries-container';
             } else if (opts.singleSystem) {
-                // Single system mode
                 this.singleSystemMode = true;
                 this.fixedSystem = { slug: opts.singleSystem, name: opts.systemName || opts.singleSystem };
                 this.targetContainer = opts.target || '#game-table-container';
             }
 
-            // Reset filter state when reconfiguring
+            this._resetFilters();
+            this.sort = 'position';
+            this.order = 'asc';
+        },
+
+        _resetFilters() {
             this.query = '';
             this.systems = [];
             this.genres = [];
             this.ratingOp = '';
             this.ratingMin = null;
             this.ratingMax = null;
-            this.sort = 'position';
-            this.order = 'asc';
+            this.matchStatus = 'all';
         },
 
-        setSort(sort, defaultOrder = 'asc') {
-            if (this.sort === sort) {
-                // Toggle order if clicking same sort
-                this.order = this.order === 'asc' ? 'desc' : 'asc';
-            } else {
-                this.sort = sort;
-                this.order = defaultOrder;
-            }
-            this.search();
+        // ---- Where the list lives ------------------------------------------
+
+        /** Browser URL of the filtered page, without query. */
+        get pageUrl() {
+            if (this.collectionMode) return collectionUrl(this.collectionCreator, this.collectionSlug);
+            if (this.singleSystemMode) return `/library/${encodeURIComponent(this.fixedSystem.slug)}/`;
+            return '/search/';
+        },
+
+        /** URL that renders just the list for a query string. */
+        get listUrl() {
+            return this.collectionMode || this.singleSystemMode ? `${this.pageUrl}search/` : '/search/';
+        },
+
+        /** True on the library page, where the nav search box searches in place. */
+        get onLibraryPage() {
+            return !this.collectionMode && !this.singleSystemMode
+                && Boolean(document.querySelector(this.targetContainer));
+        },
+
+        // ---- Filter state ----------------------------------------------------
+
+        // A rating filter counts once it is complete: an operator and a
+        // minimum, plus a maximum for a range.
+        get hasRating() {
+            const filled = (value) => value !== null && value !== undefined && value !== '';
+            return Boolean(this.ratingOp) && filled(this.ratingMin)
+                && (this.ratingOp !== 'between' || filled(this.ratingMax));
+        },
+
+        get ratingLabel() {
+            if (!this.hasRating) return '';
+            if (this.ratingOp === 'between') return `Rating ${this.ratingMin}-${this.ratingMax}`;
+            const symbol = { gte: '\u2265', lte: '\u2264', eq: '=' }[this.ratingOp] || this.ratingOp;
+            return `Rating ${symbol} ${this.ratingMin}`;
+        },
+
+        get activeFilterCount() {
+            // In single-system mode the system is fixed, so it does not count
+            const systemCount = this.singleSystemMode ? 0 : this.systems.length;
+            const statusCount = (this.collectionMode && this.matchStatus !== 'all') ? 1 : 0;
+            return systemCount + this.genres.length + (this.hasRating ? 1 : 0) + statusCount;
+        },
+
+        hasActiveFilters() {
+            return Boolean(this.query.trim()) || this.activeFilterCount > 0;
+        },
+
+        // Drag-and-drop saves positions, which only means something while the
+        // whole collection shows in its own order.
+        get canReorder() {
+            return this.collectionMode && this.sort === 'position' && this.order === 'asc'
+                && !this.hasActiveFilters();
         },
 
         // Get system param for genre dropdown (single system or multi-select)
@@ -660,12 +805,14 @@ document.addEventListener('alpine:init', () => {
             return this.systems.map(s => s.slug).join(',');
         },
 
-        get activeFilterCount() {
-            // In single-system mode, don't count systems
-            // In collection mode, count systems
-            const systemCount = this.singleSystemMode ? 0 : this.systems.length;
-            const statusCount = (this.collectionMode && this.matchStatus !== 'all') ? 1 : 0;
-            return systemCount + this.genres.length + (this.ratingOp && this.ratingMin ? 1 : 0) + statusCount;
+        setSort(sort, defaultOrder = 'asc') {
+            if (this.sort === sort) {
+                this.order = this.order === 'asc' ? 'desc' : 'asc';
+            } else {
+                this.sort = sort;
+                this.order = defaultOrder;
+            }
+            this.search();
         },
 
         setMatchStatus(status) {
@@ -724,31 +871,43 @@ document.addEventListener('alpine:init', () => {
             this.search();
         },
 
-        toParams() {
+        clearAll() {
+            this._resetFilters();
+            this.search();
+        },
+
+        // ---- URLs --------------------------------------------------------------
+
+        // System, genre and rating params (also used to count filter options)
+        _filterParams() {
             const params = new URLSearchParams();
-            if (this.query) params.set('q', this.query);
-            // In single-system mode, don't include system in params (it's in the URL path)
-            // In collection mode, include system for filtering within collection
             if (!this.singleSystemMode && this.systems.length) {
                 params.set('system', this.systems.map(s => s.slug).join(','));
             }
             if (this.genres.length) params.set('genre', this.genres.map(g => g.slug).join(','));
-            if (this.ratingOp && this.ratingMin) {
+            if (this.hasRating) {
                 params.set('rating_op', this.ratingOp);
                 params.set('rating_min', this.ratingMin);
-                if (this.ratingOp === 'between' && this.ratingMax) {
-                    params.set('rating_max', this.ratingMax);
-                }
+                if (this.ratingOp === 'between') params.set('rating_max', this.ratingMax);
             }
-            // In collection mode, include status filter and sort
+            return params;
+        },
+
+        // Query string for the current filters. Page size (and, outside
+        // collections, the sort the server keeps) carry over from the URL;
+        // only the page restarts.
+        toParams() {
+            const current = new URLSearchParams(window.location.search);
+            const params = new URLSearchParams();
+            const kept = this.collectionMode ? ['page_size'] : ['page_size', 'sort', 'order'];
+            for (const key of kept) {
+                if (current.has(key)) params.set(key, current.get(key));
+            }
+            if (this.query.trim()) params.set('q', this.query.trim());
+            for (const [key, value] of this._filterParams()) params.set(key, value);
             if (this.collectionMode) {
-                if (this.matchStatus !== 'all') {
-                    params.set('status', this.matchStatus);
-                }
-                if (this.sort && this.sort !== 'position') {
-                    params.set('sort', this.sort);
-                    params.set('order', this.order);
-                } else if (this.sort === 'position' && this.order !== 'asc') {
+                if (this.matchStatus !== 'all') params.set('status', this.matchStatus);
+                if (this.sort !== 'position' || this.order !== 'asc') {
                     params.set('sort', this.sort);
                     params.set('order', this.order);
                 }
@@ -756,137 +915,113 @@ document.addEventListener('alpine:init', () => {
             return params;
         },
 
-        fromUrl() {
-            const params = new URLSearchParams(window.location.search);
-            this.query = params.get('q') || '';
+        /** Filter-option dropdown URL ('systems' or 'genres'). */
+        optionsUrl(kind) {
+            return this.collectionMode ? `${this.pageUrl}filter-options/${kind}/` : `/filter-options/${kind}/`;
+        },
 
-            // Parse systems - only in global mode and collection mode
-            // (single-system mode ignores URL system param)
-            let systemSlugs = [];
-            if (!this.singleSystemMode) {
-                systemSlugs = (params.get('system') || '').split(',').filter(s => s);
-                this.systems = systemSlugs.map(slug => ({ slug, name: slug }));
+        /** Load a dropdown's options, counted under the other active filters. */
+        loadOptions(kind, search, target) {
+            const params = new URLSearchParams({ q: search || '' });
+            if (this.query.trim()) params.set('search_query', this.query.trim());
+            for (const [key, value] of this._filterParams()) {
+                if (key !== (kind === 'systems' ? 'system' : 'genre')) params.set(key, value);
             }
+            if (kind === 'genres' && this.singleSystemMode) params.set('system', this.fixedSystem.slug);
+            htmx.ajax('GET', `${this.optionsUrl(kind)}?${params}`, { target, swap: 'innerHTML' });
+        },
 
-            // Parse genres - use slugs initially, then fetch names
-            const genreSlugs = (params.get('genre') || '').split(',').filter(g => g);
-            this.genres = genreSlugs.map(slug => ({ slug, name: slug }));
+        // ---- Loading -----------------------------------------------------------
 
-            // Parse rating
+        /** Read the filters from the browser URL (without loading anything). */
+        readUrl() {
+            const params = new URLSearchParams(window.location.search);
+            const slugs = (name) => (params.get(name) || '').split(',').filter(Boolean);
+            this.query = params.get('q') || '';
+            this.systems = this.singleSystemMode ? [] : slugs('system').map(slug => ({ slug, name: slug }));
+            this.genres = slugs('genre').map(slug => ({ slug, name: slug }));
             this.ratingOp = params.get('rating_op') || '';
             this.ratingMin = params.get('rating_min') || null;
             this.ratingMax = params.get('rating_max') || null;
-
-            // Parse status and sort (collection mode only)
             if (this.collectionMode) {
                 this.matchStatus = params.get('status') || 'all';
                 this.sort = params.get('sort') || 'position';
                 this.order = params.get('order') || 'asc';
             }
+            this._loadNames('systems');
+            this._loadNames('genres');
+        },
 
-            // Track if we have filters to trigger search
-            const hasFilters = this.query || systemSlugs.length || genreSlugs.length ||
-                (this.ratingOp && this.ratingMin) || (this.collectionMode && this.matchStatus !== 'all');
+        /** Page load: read the URL, and filter the list if the server did not. */
+        fromUrl() {
+            this.readUrl();
+            if (this.hasActiveFilters()) this.load();
+        },
 
-            // Fetch display names for systems and genres
-            if (systemSlugs.length > 0) {
-                const baseUrl = this.collectionMode
-                    ? `/collections/${this.collectionCreator}/${this.collectionSlug}/filter-options/systems/`
-                    : '/filter-options/systems/';
-                fetch(baseUrl + '?selected=' + systemSlugs.join(','))
-                    .then(r => r.text())
-                    .then(html => {
-                        const parser = new DOMParser();
-                        const doc = parser.parseFromString(html, 'text/html');
-                        this.systems = this.systems.map(sys => {
-                            const label = doc.querySelector(`[data-slug="${sys.slug}"]`);
-                            return { slug: sys.slug, name: label?.dataset.name || sys.slug };
-                        });
-                    });
-            }
-            if (genreSlugs.length > 0) {
-                const baseUrl = this.collectionMode
-                    ? `/collections/${this.collectionCreator}/${this.collectionSlug}/filter-options/genres/`
-                    : '/filter-options/genres/';
-                fetch(baseUrl + '?selected=' + genreSlugs.join(','))
-                    .then(r => r.text())
-                    .then(html => {
-                        const parser = new DOMParser();
-                        const doc = parser.parseFromString(html, 'text/html');
-                        this.genres = this.genres.map(g => {
-                            const label = doc.querySelector(`[data-slug="${g.slug}"]`);
-                            return { slug: g.slug, name: label?.dataset.name || g.slug };
-                        });
-                    });
-            }
+        /** Back/Forward: show the filters and list of the URL we arrived at. */
+        restoreFromUrl() {
+            if (!document.querySelector(this.targetContainer)) return;
+            this.readUrl();
+            this.load();
+        },
 
-            // Trigger search if URL has any filters (without updating URL again)
-            if (hasFilters) {
-                this.searchFromUrl();
+        // URLs carry only slugs; fetch the names to label the chips.
+        async _loadNames(kind) {
+            const items = this[kind];
+            if (items.length === 0) return;
+            try {
+                const response = await fetch(`${this.optionsUrl(kind)}?selected=${encodeURIComponent(items.map(i => i.slug).join(','))}`);
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const names = new Map(Array.from(doc.querySelectorAll('[data-slug]'), el => [el.dataset.slug, el.dataset.name]));
+                this[kind] = this[kind].map(item => ({ slug: item.slug, name: names.get(item.slug) || item.name }));
+            } catch (error) {
+                // keep showing slugs
             }
         },
 
-        // Search triggered by URL params - does not update URL
-        searchFromUrl() {
-            const params = this.toParams();
-            let url;
-
-            if (this.collectionMode && this.collectionSlug) {
-                url = `/collections/${this.collectionCreator}/${this.collectionSlug}/search/?${params.toString()}`;
-            } else if (this.singleSystemMode && this.fixedSystem) {
-                url = `/library/${this.fixedSystem.slug}/search/?${params.toString()}`;
-            } else {
-                url = '/search/?' + params.toString();
-            }
-
-            htmx.ajax('GET', url, {
+        /** Load the list for the browser URL's query string. */
+        load({ scroll = false } = {}) {
+            return htmx.ajax('GET', this.listUrl + window.location.search, {
                 target: this.targetContainer,
-                swap: 'innerHTML'
+                swap: scroll ? 'innerHTML show:top' : 'innerHTML'
             });
         },
 
-        clearAll() {
-            this.query = '';
-            this.systems = [];
-            this.genres = [];
-            this.ratingOp = '';
-            this.ratingMin = null;
-            this.ratingMax = null;
-            if (this.collectionMode) {
-                this.matchStatus = 'all';
+        /** Go to a URL of this list without reloading the page. */
+        visit(url, options) {
+            if (url !== window.location.pathname + window.location.search) {
+                window.history.pushState({}, '', url);
             }
-            this.search();
+            return this.load(options);
         },
 
         search() {
-            const params = this.toParams();
-            let url, newBrowserUrl;
-
-            if (this.collectionMode && this.collectionSlug) {
-                url = `/collections/${this.collectionCreator}/${this.collectionSlug}/search/?${params.toString()}`;
-                newBrowserUrl = `/collections/${this.collectionCreator}/${this.collectionSlug}/${params.toString() ? '?' + params.toString() : ''}`;
-            } else if (this.singleSystemMode && this.fixedSystem) {
-                url = `/library/${this.fixedSystem.slug}/search/?${params.toString()}`;
-                newBrowserUrl = `/library/${this.fixedSystem.slug}/${params.toString() ? '?' + params.toString() : ''}`;
-            } else {
-                url = '/search/?' + params.toString();
-                newBrowserUrl = '/' + (params.toString() ? '?' + params.toString() : '');
-            }
-
-            // Update URL and trigger HTMX
-            htmx.ajax('GET', url, {
-                target: this.targetContainer,
-                swap: 'innerHTML'
-            });
-
-            // Update browser URL without reload
-            window.history.pushState({}, '', newBrowserUrl);
+            const query = this.toParams().toString();
+            const home = this.collectionMode || this.singleSystemMode ? this.pageUrl : '/';
+            return this.visit(query ? `${this.pageUrl}?${query}` : home);
         },
 
-        // Check if any filters are active (for collection drag-drop disable)
-        hasActiveFilters() {
-            return this.query || this.systems.length || this.genres.length ||
-                (this.ratingOp && this.ratingMin) || (this.collectionMode && this.matchStatus !== 'all');
+        /** The nav search box on the library page: search in place, keeping the filters. */
+        searchFor(query) {
+            if (query.trim() === this.query.trim()) return;
+            this.query = query;
+            this.search();
+        },
+
+        // Sort and page links load in place, keeping the selection. Clicks
+        // that open a new tab or window stay normal.
+        followLink(event) {
+            const link = event.target.closest('a[href]');
+            if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            this.visit(link.getAttribute('href'), { scroll: true });
+        },
+
+        setPageSize(size) {
+            const params = new URLSearchParams(window.location.search);
+            params.set('page_size', size);
+            params.delete('page');
+            this.visit(`${window.location.pathname}?${params}`, { scroll: true });
         }
     });
 
@@ -933,123 +1068,111 @@ document.addEventListener('alpine:init', () => {
     // Initialize hub votes on page load
     Alpine.store('hubVotes').init();
 
-    // Collection picker store
+    // Collection picker store: the "Add to Collection" modals for one game
+    // (`add-to-collection`) and for the selected games (`bulk-add-to-collection`).
     Alpine.store('collectionPicker', {
         selectedCreator: null,
         selectedSlug: null,
         selectedName: null,
-        pendingGame: null,
+        notes: '',
+        games: [],          // [{ game_name, system_slug }]
+        onAdded: null,
 
         reset() {
             this.selectedCreator = null;
             this.selectedSlug = null;
             this.selectedName = null;
-            this.pendingGame = null;
+            this.notes = '';
+            this.games = [];
+            this.onAdded = null;
         },
 
-        setGame(gameId, gameName, systemSlug) {
-            this.pendingGame = { gameId, gameName, systemSlug };
+        /** Open the single-game modal; `onAdded(data)` runs after a successful add. */
+        openForGame({ gameName, systemSlug }, onAdded = null) {
+            this.reset();
+            this.games = [{ game_name: gameName, system_slug: systemSlug }];
+            this.onAdded = onAdded;
+            Alpine.store('modals').open('add-to-collection');
+            this._loadPicker('add-to-collection-content', { game_name: gameName, system_slug: systemSlug });
         },
 
-        loadPicker(targetId, games = null) {
-            let url = '/collections/picker/';
-            const params = new URLSearchParams();
-
-            if (games && games.length > 0) {
-                // Bulk mode - pass games as JSON
-                params.set('games', JSON.stringify(games));
-            } else if (this.pendingGame) {
-                // Single game mode
-                params.set('game_name', this.pendingGame.gameName);
-                params.set('system_slug', this.pendingGame.systemSlug);
-            }
-
-            const queryString = params.toString();
-            if (queryString) {
-                url += '?' + queryString;
-            }
-
-            htmx.ajax('GET', url, { target: '#' + targetId, swap: 'innerHTML' });
+        /** Open the bulk modal for the selected games, on every page. */
+        openForSelection() {
+            const selection = Alpine.store('selection');
+            if (selection.size === 0) return;
+            this.reset();
+            this.games = selection.getIds()
+                .map(id => selection.getMeta(id))
+                .filter(meta => meta.gameName && meta.systemSlug)
+                .map(meta => ({ game_name: meta.gameName, system_slug: meta.systemSlug }));
+            Alpine.store('modals').open('bulk-add-to-collection');
+            // The games only mark collections that already hold all of them;
+            // a long list would exceed the server's request line limit.
+            const games = JSON.stringify(this.games);
+            this._loadPicker('bulk-add-collection-content', games.length <= 2000 ? { games } : {});
         },
 
-        async addSingle(notes = '', onSuccess = null) {
-            if (!this.selectedCreator || !this.selectedSlug || !this.pendingGame) {
+        _loadPicker(targetId, params) {
+            const query = new URLSearchParams(params).toString();
+            htmx.ajax('GET', `/collections/picker/${query ? `?${query}` : ''}`, { target: `#${targetId}`, swap: 'innerHTML' });
+        },
+
+        _chosenCollectionUrl() {
+            if (!this.selectedCreator || !this.selectedSlug) {
                 Alpine.store('toast').show('Please select a collection', 'error');
-                return;
+                return null;
             }
+            return collectionUrl(this.selectedCreator, this.selectedSlug);
+        },
+
+        async addSingle() {
+            const url = this._chosenCollectionUrl();
+            const [game] = this.games;
+            if (!url || !game) return;
 
             const formData = new FormData();
-            formData.append('game_name', this.pendingGame.gameName);
-            formData.append('system_slug', this.pendingGame.systemSlug);
-            formData.append('notes', notes);
+            formData.append('game_name', game.game_name);
+            formData.append('system_slug', game.system_slug);
+            formData.append('notes', this.notes);
 
             try {
-                const response = await fetch(`/collections/${this.selectedCreator}/${this.selectedSlug}/entries/add/`, {
+                const data = await readJson(await fetch(`${url}entries/add/`, {
                     method: 'POST',
                     headers: { 'X-CSRFToken': getCsrfToken() },
                     body: formData
-                });
-
-                if (response.ok) {
-                    const data = await response.json();
-                    Alpine.store('modals').close('add-to-collection');
-                    Alpine.store('toast').show(
-                        'Added to ',
-                        'success',
-                        5000,
-                        `/collections/${this.selectedCreator}/${this.selectedSlug}/`,
-                        data.collection_name
-                    );
-                    this.reset();
-                    if (onSuccess) onSuccess(data);
-                } else {
-                    const text = await response.text();
-                    Alpine.store('toast').show(text || 'Failed to add', 'error');
-                }
+                }));
+                const onAdded = this.onAdded;
+                Alpine.store('modals').close('add-to-collection');
+                Alpine.store('toast').show('Added to ', 'success', 5000, url, data.collection_name);
+                this.reset();
+                if (onAdded) onAdded(data);
             } catch (error) {
-                Alpine.store('toast').show(`Error: ${error.message}`, 'error');
+                Alpine.store('toast').show(error.message, 'error', 5000);
             }
         },
 
-        async addBulk(games) {
-            if (!this.selectedCreator || !this.selectedSlug) {
-                Alpine.store('toast').show('Please select a collection', 'error');
-                return;
-            }
+        async addBulk() {
+            const url = this._chosenCollectionUrl();
+            if (!url) return;
 
             try {
-                const response = await fetch(`/collections/${this.selectedCreator}/${this.selectedSlug}/entries/bulk-add/`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
-                    },
-                    body: JSON.stringify({ games })
-                });
-
-                const data = await response.json();
-
-                if (data.success) {
-                    Alpine.store('modals').close('bulk-add-to-collection');
-                    let msg = `Added ${data.added} game${data.added === 1 ? '' : 's'} to `;
-                    if (data.skipped > 0) {
-                        msg += ` (${data.skipped} already in collection)`;
-                    }
-                    Alpine.store('toast').show(
-                        msg,
-                        'success',
-                        5000,
-                        `/collections/${this.selectedCreator}/${this.selectedSlug}/`,
-                        data.collection_name
-                    );
-                    Alpine.store('selection').clear();
-                    this.reset();
-                } else {
-                    Alpine.store('toast').show(data.error || 'Failed to add', 'error');
-                }
+                const data = await postJson(`${url}entries/bulk-add/`, { games: this.games });
+                Alpine.store('modals').close('bulk-add-to-collection');
+                Alpine.store('toast').show(
+                    bulkAddMessage(data.added, data.skipped), 'success', 5000, url, data.collection_name
+                );
+                Alpine.store('selection').clear();
+                this.reset();
             } catch (error) {
-                Alpine.store('toast').show(`Error: ${error.message}`, 'error');
+                Alpine.store('toast').show(error.message, 'error', 5000);
             }
+        }
+    });
+
+    // Progress modals and pickers start over whenever they close.
+    document.addEventListener('modal-closed', (e) => {
+        if (e.detail.id === 'send' || e.detail.id === 'device-picker') {
+            Alpine.store('downloadManager').reset();
         }
     });
 });
@@ -1064,13 +1187,14 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-// HTMX afterSwap integration for selection restoration
+// Re-check selected items after HTMX swaps part of their list.
 // Use document instead of document.body since this script may load before body exists
 document.addEventListener('htmx:afterSwap', (e) => {
     if (!window.Alpine) return;
     const selection = Alpine.store('selection');
-    if (selection?.config?.containerIdForSwap &&
-        e.detail.target.id === selection.config.containerIdForSwap) {
+    const container = selection?.config?.containerIdForSwap
+        && document.getElementById(selection.config.containerIdForSwap);
+    if (container && (e.detail.target === container || container.contains(e.target))) {
         selection.restoreCheckboxes();
     }
 });
@@ -1079,42 +1203,11 @@ document.addEventListener('htmx:afterSwap', (e) => {
 document.addEventListener('change', (e) => {
     if (!window.Alpine) return;
     const selection = Alpine.store('selection');
-    if (!selection?.config) return;
-
-    // Handle individual item checkboxes
-    if (selection.config.checkboxClass && e.target.matches(`.${selection.config.checkboxClass}`)) {
-        const idKey = selection.config.itemType ? `${selection.config.itemType}Id` : 'itemId';
-        const id = parseInt(e.target.dataset[idKey] || e.target.dataset.itemId);
-
-        if (e.target.checked) {
-            const meta = {};
-            if (e.target.dataset.gameId) meta.gameId = parseInt(e.target.dataset.gameId);
-            if (e.target.dataset.systemSlug) meta.systemSlug = e.target.dataset.systemSlug;
-            if (e.target.dataset.isMatched) meta.isMatched = e.target.dataset.isMatched === 'true';
-            selection.add(id, Object.keys(meta).length > 0 ? meta : null);
-        } else {
-            selection.remove(id);
-        }
-    }
-
-    // Handle select-all checkbox
-    if (selection.config.selectAllId && e.target.id === selection.config.selectAllId) {
-        const isChecked = e.target.checked;
-        document.querySelectorAll(`.${selection.config.checkboxClass}`).forEach(cb => {
-            cb.checked = isChecked;
-            const idKey = selection.config.itemType ? `${selection.config.itemType}Id` : 'itemId';
-            const id = parseInt(cb.dataset[idKey] || cb.dataset.itemId);
-
-            if (isChecked) {
-                const meta = {};
-                if (cb.dataset.gameId) meta.gameId = parseInt(cb.dataset.gameId);
-                if (cb.dataset.systemSlug) meta.systemSlug = cb.dataset.systemSlug;
-                if (cb.dataset.isMatched) meta.isMatched = cb.dataset.isMatched === 'true';
-                selection.add(id, Object.keys(meta).length > 0 ? meta : null);
-            } else {
-                selection.remove(id);
-            }
-        });
+    const { checkboxClass, selectAllId } = selection?.config || {};
+    if (checkboxClass && e.target.matches(`.${checkboxClass}`)) {
+        selection.set([e.target], e.target.checked);
+    } else if (selectAllId && e.target.id === selectAllId) {
+        selection.set(selection.checkboxes(), e.target.checked);
     }
 });
 
@@ -1124,27 +1217,16 @@ document.addEventListener('click', (e) => {
     const selection = Alpine.store('selection');
     if (!selection?.config?.clearBtnId) return;
 
-    if (e.target.id === selection.config.clearBtnId || e.target.closest(`#${selection.config.clearBtnId}`)) {
+    if (e.target.closest(`#${selection.config.clearBtnId}`)) {
         selection.clear();
     }
 });
 
-// data-modal-open click handler
+// data-modal-open / data-modal-close click handlers
 document.addEventListener('click', (e) => {
     if (!window.Alpine) return;
-    const trigger = e.target.closest('[data-modal-open]');
-    if (trigger) {
-        const modalId = trigger.dataset.modalOpen;
-        Alpine.store('modals').open(modalId);
-    }
-});
-
-// data-modal-close click handler
-document.addEventListener('click', (e) => {
-    if (!window.Alpine) return;
-    const trigger = e.target.closest('[data-modal-close]');
-    if (trigger) {
-        const modalId = trigger.dataset.modalClose;
-        Alpine.store('modals').close(modalId);
-    }
+    const opener = e.target.closest('[data-modal-open]');
+    if (opener) Alpine.store('modals').open(opener.dataset.modalOpen);
+    const closer = e.target.closest('[data-modal-close]');
+    if (closer) Alpine.store('modals').close(closer.dataset.modalClose);
 });

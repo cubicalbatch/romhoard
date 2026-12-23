@@ -9,7 +9,6 @@ from .browse import (
     game_list,
     game_search,
     global_search,
-    home,
     system_list,
 )
 
@@ -38,11 +37,9 @@ from .filters import (
 # Game views
 from .game import (
     delete_game,
-    delete_game_image,
     edit_game,
     game_search_for_merge,
     merge_game,
-    rename_game,
 )
 
 # Metadata views
@@ -86,6 +83,7 @@ from .send import (
 
 # Upload views
 from .upload import (
+    cancel_upload,
     check_duplicates,
     finalize_upload,
     resolve_unidentified,
@@ -97,7 +95,6 @@ from .upload import (
 
 __all__ = [
     # Browse
-    "home",
     "system_list",
     "global_search",
     "game_list",
@@ -148,9 +145,7 @@ __all__ = [
     "save_region_preferences",
     # Game
     "delete_game",
-    "rename_game",
     "edit_game",
-    "delete_game_image",
     "game_search_for_merge",
     "merge_game",
     # Upload
@@ -159,6 +154,7 @@ __all__ = [
     "check_duplicates",
     "upload_file",
     "finalize_upload",
+    "cancel_upload",
     "upload_status",
     "resolve_unidentified",
     # Filters

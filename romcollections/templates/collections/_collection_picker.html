@@ -43,7 +43,7 @@
     }
 }"
 x-init="if ($store.collectionPicker.selectedSlug === null) {
-    {% if favorites_collection %}
+    {% if favorites_collection and not favorites_collection.pk|in_set:existing_collection_ids %}
     $store.collectionPicker.selectedCreator = '{{ favorites_collection.creator|escapejs }}';
     $store.collectionPicker.selectedSlug = '{{ favorites_collection.slug|escapejs }}';
     $store.collectionPicker.selectedName = '{{ favorites_collection.name|escapejs }}';
@@ -75,7 +75,7 @@ x-init="if ($store.collectionPicker.selectedSlug === null) {
 
                 <!-- Show selected collection (personal) -->
                 {% for collection in personal_collections %}
-                <template x-if="$store.collectionPicker.selectedCreator === '{{ collection.creator }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug }}'">
+                <template x-if="$store.collectionPicker.selectedCreator === '{{ collection.creator|escapejs }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug|escapejs }}'">
                     <div class="flex-1 min-w-0">
                         <div class="flex items-center gap-2">
                             <svg class="w-4 h-4 text-[var(--color-teal)] flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -90,7 +90,7 @@ x-init="if ($store.collectionPicker.selectedSlug === null) {
 
                 <!-- Show selected collection (community) -->
                 {% for collection in community_collections %}
-                <template x-if="$store.collectionPicker.selectedCreator === '{{ collection.creator }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug }}'">
+                <template x-if="$store.collectionPicker.selectedCreator === '{{ collection.creator|escapejs }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug|escapejs }}'">
                     <div class="flex-1 min-w-0">
                         <div class="flex items-center gap-2">
                             <svg class="w-4 h-4 text-[var(--color-teal)] flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -126,8 +126,9 @@ x-init="if ($store.collectionPicker.selectedSlug === null) {
                        x-ref="searchInput"
                        x-model="searchQuery"
                        placeholder="Search collections..."
+                       aria-label="Search collections"
                        class="retro-input w-full py-1.5 text-base"
-                       @keydown.stop>
+                       @keydown.escape.stop.prevent="closeDropdown(); $refs.trigger?.focus()">
             </div>
 
             <!-- Collection Options -->
@@ -141,10 +142,10 @@ x-init="if ($store.collectionPicker.selectedSlug === null) {
 
                 <!-- Personal Collections -->
                 {% for collection in personal_collections %}
-                {% with is_existing=collection.slug|in_set:existing_collection_slugs %}
+                {% with is_existing=collection.pk|in_set:existing_collection_ids %}
                 <div x-show="matchesSearch('{{ collection.name|escapejs }}')"
-                     {% if not is_existing %}@click="$store.collectionPicker.selectedCreator = '{{ collection.creator }}'; $store.collectionPicker.selectedSlug = '{{ collection.slug }}'; $store.collectionPicker.selectedName = '{{ collection.name|escapejs }}'; closeDropdown()"{% endif %}
-                     :class="{ 'selected': $store.collectionPicker.selectedCreator === '{{ collection.creator }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug }}' }"
+                     {% if not is_existing %}@click="$store.collectionPicker.selectedCreator = '{{ collection.creator|escapejs }}'; $store.collectionPicker.selectedSlug = '{{ collection.slug|escapejs }}'; $store.collectionPicker.selectedName = '{{ collection.name|escapejs }}'; closeDropdown()"{% endif %}
+                     :class="{ 'selected': $store.collectionPicker.selectedCreator === '{{ collection.creator|escapejs }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug|escapejs }}' }"
                      class="retro-select-option {% if is_existing %}disabled{% endif %}">
                     <div class="flex-1 min-w-0">
                         <div class="flex items-center gap-2">
@@ -172,10 +173,10 @@ x-init="if ($store.collectionPicker.selectedSlug === null) {
 
                 <!-- Community Collections -->
                 {% for collection in community_collections %}
-                {% with is_existing=collection.slug|in_set:existing_collection_slugs %}
+                {% with is_existing=collection.pk|in_set:existing_collection_ids %}
                 <div x-show="matchesSearch('{{ collection.name|escapejs }}')"
-                     {% if not is_existing %}@click="$store.collectionPicker.selectedCreator = '{{ collection.creator }}'; $store.collectionPicker.selectedSlug = '{{ collection.slug }}'; $store.collectionPicker.selectedName = '{{ collection.name|escapejs }}'; closeDropdown()"{% endif %}
-                     :class="{ 'selected': $store.collectionPicker.selectedCreator === '{{ collection.creator }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug }}' }"
+                     {% if not is_existing %}@click="$store.collectionPicker.selectedCreator = '{{ collection.creator|escapejs }}'; $store.collectionPicker.selectedSlug = '{{ collection.slug|escapejs }}'; $store.collectionPicker.selectedName = '{{ collection.name|escapejs }}'; closeDropdown()"{% endif %}
+                     :class="{ 'selected': $store.collectionPicker.selectedCreator === '{{ collection.creator|escapejs }}' && $store.collectionPicker.selectedSlug === '{{ collection.slug|escapejs }}' }"
                      class="retro-select-option {% if is_existing %}disabled{% endif %}">
                     <div class="flex-1 min-w-0">
                         <div class="flex items-center gap-2">

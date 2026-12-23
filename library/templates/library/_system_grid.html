@@ -32,7 +32,7 @@
                 <p class="text-[var(--color-text-muted)] text-base max-w-lg mx-auto mb-4">
                     While ScreenScraper credentials aren't required, adding them enriches your library with
                     game descriptions, cover art, screenshots, and more. Create a free account at
-                    <a href="https://www.screenscraper.fr/membreinscription.php" target="_blank"
+                    <a href="https://www.screenscraper.fr/membreinscription.php" target="_blank" rel="noopener"
                        class="text-[var(--color-primary)] hover:underline">screenscraper.fr</a>
                     (only takes a minute) and enter your credentials in metadata settings.
                 </p>
@@ -42,7 +42,7 @@
             </div>
             {% elif screenscraper_credentials_valid == False %}
             <div class="mt-6 pt-6 border-t border-[var(--color-border)]">
-                <p class="text-[var(--color-error)] font-medium mb-2">ScreenScraper credentials invalid</p>
+                <p class="text-[var(--color-danger)] font-medium mb-2">ScreenScraper credentials invalid</p>
                 <p class="text-[var(--color-text-muted)] text-base max-w-lg mx-auto mb-4">
                     Your ScreenScraper credentials could not be verified. Please check your username
                     and password in metadata settings.

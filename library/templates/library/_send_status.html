@@ -56,8 +56,8 @@
 </div>
 
 {% elif job.status == 'completed' %}
-<!-- Complete - show summary -->
-<div>
+<!-- Complete - show summary; Escape may close the modal again -->
+<div x-data x-init="$store.modals.unlock('send-progress')">
     <div class="text-center">
         <svg class="h-12 w-12 text-[var(--color-success)] mx-auto mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -91,21 +91,20 @@
         </p>
         {% endif %}
 
-        <!-- Detailed file list -->
-        {% with total_files=job.files_uploaded|add:job.files_skipped|add:job.files_failed %}
-        {% with total_images=job.uploaded_images|length|add:job.skipped_images|length|add:job.failed_images|length %}
-        {% with total_items=total_files|add:total_images %}
+        <!-- Detailed file list: the first three items, or all of them -->
+        {% with uploaded=job.uploaded_files|length uploaded_images=job.uploaded_images|length skipped=job.skipped_files|length skipped_images=job.skipped_images|length failed=job.failed_files|length failed_images=job.failed_images|length %}
+        {% with total_items=uploaded|add:uploaded_images|add:skipped|add:skipped_images|add:failed|add:failed_images %}
         {% if total_items > 0 %}
         <div class="text-left bg-[var(--color-bg)] rounded-lg p-3 mb-4" x-data="{ showAll: false }">
-            <div class="max-h-64 overflow-y-auto">
+            <div class="max-h-64 overflow-y-auto" :class="{ 'retro-list-first-three': !showAll }">
                 {% for file in job.uploaded_files %}
-                <div x-show="showAll || {{ forloop.counter0 }} < 3" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-success)] shrink-0">+</span>
                     <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ file.remote_path }}</span>
                 </div>
                 {% endfor %}
                 {% for img in job.uploaded_images %}
-                <div x-show="showAll || {{ job.files_uploaded|add:forloop.counter0 }} < 3" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-success)] shrink-0">
                         <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M4 3a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V5a2 2 0 00-2-2H4zm12 12H4l4-8 3 6 2-4 3 6z" clip-rule="evenodd"/></svg>
                     </span>
@@ -113,28 +112,28 @@
                 </div>
                 {% endfor %}
                 {% for file in job.skipped_files %}
-                <div x-show="showAll || {{ job.files_uploaded|add:job.uploaded_images|length|add:forloop.counter0 }} < 3" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-teal)] shrink-0">-</span>
-                    <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ file.remote_path }} - already exists</span>
+                    <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ file.remote_path }} - already on the device</span>
                 </div>
                 {% endfor %}
                 {% for img in job.skipped_images %}
-                <div x-show="showAll" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-teal)] shrink-0">
                         <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M4 3a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V5a2 2 0 00-2-2H4zm12 12H4l4-8 3 6 2-4 3 6z" clip-rule="evenodd"/></svg>
                     </span>
-                    <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ img.remote_path }} - already exists</span>
+                    <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ img.remote_path }} - already on the device</span>
                 </div>
                 {% endfor %}
                 {% for file in job.failed_files %}
-                <div x-show="showAll || {{ job.files_uploaded|add:job.files_skipped|add:forloop.counter0 }} < 3" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-danger)] shrink-0">x</span>
                     <span class="text-[var(--color-text-muted)] break-all font-mono text-base">{{ file.remote_path|default:file.filename }}</span>
                     <span class="text-[var(--color-danger)] opacity-70 text-base shrink-0">({{ file.error|truncatechars:30 }})</span>
                 </div>
                 {% endfor %}
                 {% for img in job.failed_images %}
-                <div x-show="showAll" class="flex items-start gap-2 py-1 text-base">
+                <div class="flex items-start gap-2 py-1 text-base">
                     <span class="text-[var(--color-danger)] shrink-0">
                         <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M4 3a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V5a2 2 0 00-2-2H4zm12 12H4l4-8 3 6 2-4 3 6z" clip-rule="evenodd"/></svg>
                     </span>
@@ -153,19 +152,16 @@
         {% endif %}
         {% endwith %}
         {% endwith %}
-        {% endwith %}
 
-        <button x-data @click="$store.modals.close('send-progress')" class="retro-btn retro-btn-primary">
+        <button @click="$store.modals.close('send-progress')" class="retro-btn retro-btn-primary">
             Done
         </button>
     </div>
 </div>
 
-<!-- toggleSendFileList now in romhoard-utils.js -->
-
 {% elif job.status == 'failed' %}
 <!-- Failed -->
-<div class="text-center">
+<div class="text-center" x-data x-init="$store.modals.unlock('send-progress')">
     <svg class="h-12 w-12 text-[var(--color-danger)] mx-auto mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
               d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
@@ -173,7 +169,7 @@
     <h3 class="text-lg font-semibold text-[var(--color-danger)] mb-2">Upload Failed</h3>
 
     {% if job.error %}
-    <div class="bg-[var(--color-danger)]/10 rounded-lg p-4 mb-4">
+    <div class="bg-[var(--color-danger-bg)] rounded-lg p-4 mb-4">
         <p class="text-base text-[var(--color-danger)] font-mono">{{ job.error }}</p>
     </div>
     {% endif %}

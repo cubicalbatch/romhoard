@@ -72,6 +72,7 @@
                     <div class="retro-bevel-in p-4 bg-[var(--color-bg)]">
                         <input type="file" name="file" id="file" accept=".json"
                                :required="mode === 'file'"
+                               :disabled="mode !== 'file'"
                                class="w-full text-base text-[var(--color-text)]
                                       file:mr-4 file:py-2 file:px-4
                                       file:border-2 file:border-[var(--color-border)]
@@ -93,6 +94,7 @@
                     <div class="retro-bevel-in p-4 bg-[var(--color-bg)]">
                         <input type="url" name="url" id="url"
                                :required="mode === 'url'"
+                               :disabled="mode !== 'url'"
                                placeholder="https://example.com/device.json"
                                class="retro-input w-full">
                         <p class="mt-2 text-base text-[var(--color-text-muted)]">
@@ -108,7 +110,7 @@
                         <div>
                             <span class="font-medium text-[var(--color-text)]">Overwrite existing device</span>
                             <p class="text-base text-[var(--color-text-muted)] mt-1">
-                                If a device with the same name exists, replace it with the imported configuration.
+                                If a device with the same slug exists, replace it with the imported configuration.
                                 Otherwise, the import will fail if a duplicate is found.
                             </p>
                         </div>

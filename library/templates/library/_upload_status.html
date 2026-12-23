@@ -59,50 +59,64 @@
         Please select a system for each:
     </p>
 
+    {# Every file is posted, unassigned ones as 'skip': the server rejects a partial answer. #}
+    {# Only systems whose library folder a rescan keeps the file in are offered. #}
     <div x-data="{
-        assignments: {},
+        assignments: { {% for item in files %}'{{ item.temp_path|escapejs }}': '{% if not item.systems %}skip{% endif %}',{% endfor %} },
         submitting: false,
-        totalFiles: {{ job.unidentified_files|length }},
+        errorMessage: '',
 
         get unassignedCount() {
-            const assigned = Object.values(this.assignments).filter(v => v && v !== '').length;
-            return this.totalFiles - assigned;
+            return Object.values(this.assignments).filter(system => !system).length;
         },
 
         async submitResolutions() {
             if (this.submitting) return;
             this.submitting = true;
-
+            this.errorMessage = '';
+            const assignments = Object.fromEntries(
+                Object.entries(this.assignments).map(([path, system]) => [path, system || 'skip'])
+            );
             try {
-                await fetch('{% url "library:resolve_unidentified" job.pk %}', {
+                const response = await fetch('{% url "library:resolve_unidentified" job.pk %}', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                         'X-CSRFToken': RomHoard.getCsrfToken()
                     },
-                    body: JSON.stringify({ assignments: this.assignments })
+                    body: JSON.stringify({ assignments })
                 });
+                if (!response.ok) {
+                    const data = await response.json().catch(() => ({}));
+                    throw new Error(data.error || `Server error (${response.status})`);
+                }
                 htmx.ajax('GET', '{% url "library:upload_status" job.pk %}', { target: '#upload-progress-content', swap: 'innerHTML' });
             } catch (error) {
-                console.error('Failed to submit resolutions:', error);
+                this.errorMessage = error.message;
                 this.submitting = false;
             }
         }
     }" id="unidentified-resolver">
         <div class="space-y-3 mb-4 max-h-64 overflow-y-auto">
-            {% for item in job.unidentified_files %}
+            {% for item in files %}
             <div class="flex items-center gap-3 py-2 px-3 bg-[var(--color-surface-alt)] rounded">
                 <span class="flex-1 text-[var(--color-text)] text-base truncate" title="{{ item.filename }}">{{ item.filename }}</span>
+                {% if item.systems %}
                 <select
                     x-model="assignments['{{ item.temp_path|escapejs }}']"
                     class="retro-select text-base"
                 >
                     <option value="">-- Select System --</option>
-                    {% for system in systems %}
+                    {% for system in item.systems %}
                     <option value="{{ system.slug }}">{{ system.name }}</option>
                     {% endfor %}
                     <option value="skip">Skip this file</option>
                 </select>
+                {% else %}
+                <span class="text-base text-[var(--color-warning)]">
+                    {% if item.extension %}No system accepts {{ item.extension }} files{% else %}No system accepts files without an extension{% endif %}, so this file will be skipped.
+                </span>
+                {% endif %}
             </div>
             {% endfor %}
         </div>
@@ -112,6 +126,8 @@
                 <span x-text="unassignedCount"></span> file(s) without system selection will be skipped
             </p>
         </template>
+
+        <p x-show="errorMessage" x-cloak class="retro-result-card retro-result-error text-base mb-3" x-text="errorMessage"></p>
 
         <div class="flex justify-end">
             <button
@@ -175,8 +191,8 @@
 
     {% if job.errors %}
     <details class="text-left mb-4">
-        <summary class="text-base text-[var(--color-danger)] cursor-pointer">
-            Show {{ job.errors|length }} error(s)
+        <summary class="text-base {% if job.games_failed %}text-[var(--color-danger)]{% else %}text-[var(--color-text-muted)]{% endif %} cursor-pointer">
+            Show {{ job.errors|length }} message(s)
         </summary>
         <ul class="mt-2 text-base text-[var(--color-text-muted)] space-y-1 max-h-32 overflow-y-auto">
             {% for error in job.errors %}

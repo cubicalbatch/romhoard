@@ -1,14 +1,19 @@
 """Management command to import collection(s) from JSON or ZIP files."""
 
+import glob
 import json
-import tempfile
 import zipfile
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
 from romcollections.serializers import ImportError as SerializerImportError
-from romcollections.serializers import import_collection, import_collection_with_images
+from romcollections.serializers import (
+    import_collection,
+    import_collection_with_images,
+    validate_collection_zip,
+    validate_import_data,
+)
 
 
 class Command(BaseCommand):
@@ -47,15 +52,16 @@ class Command(BaseCommand):
         for pattern in paths:
             path = Path(pattern)
             if path.is_dir():
-                # Recursively find all .json and .zip files in directory
                 all_files.extend(path.rglob("*.json"))
                 all_files.extend(path.rglob("*.zip"))
             elif path.is_file():
                 all_files.append(path)
-            elif "*" in pattern or "?" in pattern:
-                # Glob pattern
-                base = Path(".")
-                all_files.extend(base.glob(pattern))
+            elif glob.has_magic(pattern):
+                all_files.extend(
+                    Path(match)
+                    for match in glob.glob(pattern)
+                    if Path(match).is_file()
+                )
             else:
                 raise CommandError(f"Path not found: {pattern}")
 
@@ -143,8 +149,6 @@ class Command(BaseCommand):
             data = json.load(f)
 
         if dry_run:
-            from romcollections.serializers import validate_import_data
-
             validate_import_data(data)
             slug = data["collection"]["slug"]
             name = data["collection"]["name"]
@@ -157,37 +161,31 @@ class Command(BaseCommand):
         return import_collection(data, overwrite=overwrite)
 
     def _import_zip(self, file_path, *, overwrite, dry_run, with_images):
-        """Import a ZIP file containing collection.json."""
-        with zipfile.ZipFile(file_path, "r") as zipf:
-            # Check for collection.json
-            if "collection.json" not in zipf.namelist():
-                raise SerializerImportError("ZIP missing collection.json")
+        """Validate and import a collection ZIP file without unsafe extraction."""
+        validation = validate_collection_zip(str(file_path))
+        if not validation.is_valid:
+            raise SerializerImportError("; ".join(validation.errors))
 
-            # Read collection.json
+        if dry_run:
+            with zipfile.ZipFile(file_path, "r") as zipf:
+                with zipf.open("collection.json") as f:
+                    data = json.load(f)
+            slug = data["collection"]["slug"]
+            name = data["collection"]["name"]
+            entry_count = len(data.get("entries", []))
+            has_images = validation.image_count > 0
+            self.stdout.write(
+                f"  {file_path.name}: {name} ({slug}) - {entry_count} entries "
+                f"({'with images' if has_images else 'metadata only'})"
+            )
+            for warning in validation.warnings:
+                self.stdout.write(self.style.WARNING(f"    Warning: {warning}"))
+            return None
+
+        if with_images:
+            return import_collection_with_images(str(file_path), overwrite=overwrite)
+
+        with zipfile.ZipFile(file_path, "r") as zipf:
             with zipf.open("collection.json") as f:
                 data = json.load(f)
-
-            if dry_run:
-                from romcollections.serializers import validate_import_data
-
-                validate_import_data(data)
-                slug = data["collection"]["slug"]
-                name = data["collection"]["name"]
-                entry_count = len(data.get("entries", []))
-                has_images = any(name.startswith("images/") for name in zipf.namelist())
-                self.stdout.write(
-                    f"  {file_path.name}: {name} ({slug}) - {entry_count} entries "
-                    f"({'with images' if has_images else 'metadata only'})"
-                )
-                return None
-
-            if with_images:
-                # Extract to temp directory and import with images
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    zipf.extractall(tmpdir)
-                    return import_collection_with_images(
-                        data, tmpdir, overwrite=overwrite
-                    )
-            else:
-                # Import metadata only (collection.json)
-                return import_collection(data, overwrite=overwrite)
+        return import_collection(data, overwrite=overwrite)

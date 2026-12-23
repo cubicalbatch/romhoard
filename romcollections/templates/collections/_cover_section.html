@@ -56,23 +56,26 @@
             }
         },
         handleUploadResponse(event) {
-            if (event.detail.successful && event.detail.xhr.responseText) {
-                const resp = JSON.parse(event.detail.xhr.responseText);
-                if (resp.job_id) {
-                    this.jobId = resp.job_id;
-                    this.uploading = true;
-                    this.errorMessage = '';
-                    this.startPolling();
-                } else if (resp.error) {
-                    this.errorMessage = resp.error;
-                }
-            } else if (!event.detail.successful) {
-                this.errorMessage = 'Upload failed. Please try again.';
+            let resp = {};
+            try {
+                resp = JSON.parse(event.detail.xhr.responseText);
+            } catch (e) {
+                // An error page, not JSON
+            }
+            // Clear the file input so picking the same file again uploads it again
+            event.detail.elt.reset();
+            if (event.detail.successful && resp.job_id) {
+                this.jobId = resp.job_id;
+                this.uploading = true;
+                this.errorMessage = '';
+                this.startPolling();
+            } else {
+                this.errorMessage = resp.error || 'Upload failed. Please try again.';
             }
         }
      }">
     <div class="retro-system-card-header retro-header-purple flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
         </svg>
         <h3>Cover Image</h3>
@@ -106,7 +109,7 @@
         </div>
 
         <!-- Error Display -->
-        <div x-show="errorMessage" x-cloak class="mb-4 p-3 bg-red-900/30 border border-red-700 text-red-400 text-base">
+        <div x-show="errorMessage" x-cloak class="retro-result-card retro-result-error mb-4 text-base">
             <span x-text="errorMessage"></span>
         </div>
 
@@ -120,7 +123,8 @@
                   hx-post="{% url 'romcollections:upload_cover' collection.creator collection.slug %}"
                   hx-encoding="multipart/form-data"
                   hx-trigger="change from:#cover-file"
-                  @htmx:after-request="handleUploadResponse(event)">
+                  hx-swap="none"
+                  @htmx:after-request="handleUploadResponse($event)">
                 {% csrf_token %}
                 <label class="retro-btn retro-btn-primary cursor-pointer flex items-center gap-2" :class="{'opacity-50': uploading || generating}">
                     <input type="file" name="cover_image" id="cover-file" accept="image/*" class="hidden" :disabled="uploading || generating">

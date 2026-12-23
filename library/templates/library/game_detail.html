@@ -5,32 +5,16 @@
 
 {% block content %}
 <div x-data="{
-    sendRomId: null,
     isFavorite: {{ is_favorite|yesno:'true,false' }},
     showFavoriteConfirm: false,
-    openSendModal() {
-        this.sendRomId = null;
-        $store.modals.open('send');
-    },
-    openSendRomModal(romId) {
-        this.sendRomId = romId;
-        $store.modals.open('send');
-    },
-    startSend() {
-        const body = this.sendRomId
-            ? { rom_ids: [this.sendRomId] }
-            : { game_ids: [{{ game.pk }}] };
-        $store.downloadManager.startSend('{% url "library:start_send" game.system.slug %}', body);
+    sendTarget(extra = {}) {
+        return { systemSlug: '{{ game.system.slug|escapejs }}', ...extra };
     },
     openAddToCollectionModal() {
-        $store.collectionPicker.reset();
-        $store.collectionPicker.setGame({{ game.pk }}, '{{ game.name|escapejs }}', '{{ game.system.slug }}');
-        $store.modals.open('add-to-collection');
-        $store.collectionPicker.loadPicker('add-to-collection-content');
-    },
-    addToCollection() {
-        const notes = document.getElementById('collection-entry-notes')?.value || '';
-        $store.collectionPicker.addSingle(notes, () => window.location.reload());
+        $store.collectionPicker.openForGame(
+            { gameName: '{{ game.name|escapejs }}', systemSlug: '{{ game.system.slug|escapejs }}' },
+            () => window.location.reload()
+        );
     },
     toggleFavorite() {
         if (this.isFavorite) {
@@ -42,18 +26,14 @@
     async doToggleFavorite() {
         this.showFavoriteConfirm = false;
         try {
-            const response = await fetch('{% url "romcollections:toggle_favorite" game.pk %}', {
-                method: 'POST',
-                headers: { 'X-CSRFToken': getCsrfToken() }
-            });
-            const data = await response.json();
+            const data = await RomHoard.postJson('{% url "romcollections:toggle_favorite" game.pk %}');
             this.isFavorite = data.is_favorite;
             $store.toast.show(
                 data.is_favorite ? 'Added to Favorites' : 'Removed from Favorites',
                 'success'
             );
         } catch (error) {
-            $store.toast.show('Failed to update favorite', 'error');
+            $store.toast.show(`Failed to update favorite: ${error.message}`, 'error');
         }
     }
 }">
@@ -111,7 +91,7 @@
                     </a>
                     {% endif %}
                     {% endif %}
-                    <button @click="openSendModal()" class="retro-btn retro-btn-purple flex items-center gap-2 py-3 text-lg">
+                    <button @click="$store.downloadManager.openSend(sendTarget({ gameIds: [{{ game.pk }}] }))" class="retro-btn retro-btn-purple flex items-center gap-2 py-3 text-lg">
                         <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                   d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -157,7 +137,7 @@
                     </a>
                     {% endif %}
                     {% endif %}
-                    <button @click="openSendModal()" class="retro-btn retro-btn-purple flex items-center gap-2 py-3 text-lg">
+                    <button @click="$store.downloadManager.openSend(sendTarget({ gameIds: [{{ game.pk }}] }))" class="retro-btn retro-btn-purple flex items-center gap-2 py-3 text-lg">
                         <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                               d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -340,14 +320,14 @@
                 <tbody class="bg-[var(--color-surface)]">
                     {% for rom_set in rom_sets %}
                     {% for rom in rom_set.roms.all %}
-                    <tr class="{% if forloop.parentloop.counter|divisibleby:2 %}romset-group-even{% endif %}{% if forloop.first and not forloop.parentloop.first %} romset-group-start{% endif %}{% if rom_set.rom_count > 1 %} romset-multi-rom{% endif %}"{% if game.default_rom_set == rom_set %} style="background-color: rgba(0, 128, 128, 0.15);"{% endif %}>
+                    <tr class="{% if forloop.parentloop.counter|divisibleby:2 %}romset-group-even{% endif %}{% if forloop.first and not forloop.parentloop.first %} romset-group-start{% endif %}{% if rom_set.rom_count > 1 %} romset-multi-rom{% endif %}{% if game.default_rom_set == rom_set %} romset-default{% endif %}">
                         <td class="px-4 py-3">
                             <div class="text-base font-medium text-[var(--color-text)] flex items-center gap-2">
                                 {{ rom_set.region|region_flag }}
                                 <span>{{ rom.file_name }}</span>
                                 {% for tag in rom.tags %}{% release_tag tag %}{% endfor %}
                                 {% if game.default_rom_set == rom_set %}
-                                <span class="retro-badge text-base bg-[var(--color-teal)] text-white">Default</span>
+                                <span class="retro-badge retro-badge-teal text-base">Default</span>
                                 {% endif %}
                                 {% if rom.is_archived %}
                                 <span class="retro-badge text-base bg-[var(--color-purple)] text-white">Archived</span>
@@ -396,7 +376,16 @@
                                     </svg>
                                 </a>
                                 {% endif %}
-                                <button @click="openSendRomModal({{ rom.pk }})"
+                                {% if forloop.first and rom_set.rom_count > 1 %}
+                                <button @click="$store.romsetPicker.open({{ rom_set.pk }})"
+                                        class="text-[var(--color-text-muted)] hover:text-[var(--color-gold)]"
+                                        title="Download this version ({{ rom_set.rom_count }} files)">
+                                    <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" />
+                                    </svg>
+                                </button>
+                                {% endif %}
+                                <button @click="$store.downloadManager.openSend(sendTarget({ romIds: [{{ rom.pk }}] }))"
                                         class="text-[var(--color-text-muted)] hover:text-[var(--color-teal)]"
                                         title="Send to device">
                                     <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -419,9 +408,15 @@
         <!-- ROM Files - Mobile Cards -->
         <div class="md:hidden space-y-3 w-full">
             {% for rom_set in rom_sets %}
-            <div class="{% if rom_set.rom_count > 1 %}border-l-4 border-[var(--color-teal)] pl-2{% endif %} {% if forloop.counter|divisibleby:2 %}bg-[var(--color-surface-alt)]/20 -mx-2 px-2 py-1 rounded{% endif %}">
+            <div class="{% if rom_set.rom_count > 1 %}border-l-4 border-[var(--color-teal)] pl-2{% endif %} {% if forloop.counter|divisibleby:2 %}bg-[var(--color-surface-alt)] -mx-2 px-2 py-1 rounded{% endif %}">
+                {% if rom_set.rom_count > 1 %}
+                <button @click="$store.romsetPicker.open({{ rom_set.pk }})"
+                        class="retro-btn retro-btn-sm retro-btn-success w-full mb-2">
+                    Download this version ({{ rom_set.rom_count }} files)
+                </button>
+                {% endif %}
                 {% for rom in rom_set.roms.all %}
-                <div class="retro-rom-card {% if game.default_rom_set == rom_set %}border-[var(--color-teal)]{% endif %} {% if not forloop.first %}mt-2{% endif %}"{% if game.default_rom_set == rom_set %} style="background-color: rgba(0, 128, 128, 0.1);"{% endif %}>
+                <div class="retro-rom-card {% if game.default_rom_set == rom_set %}romset-default border-[var(--color-teal)]{% endif %} {% if not forloop.first %}mt-2{% endif %}">
                     <div class="retro-rom-card-header flex-wrap">
                         <div class="flex items-center gap-2 min-w-0 flex-1">
                             {{ rom_set.region|region_flag }}
@@ -435,7 +430,7 @@
                         <div class="flex flex-wrap gap-1 mb-3">
                             {% for tag in rom.tags %}{% release_tag tag %}{% endfor %}
                             {% if game.default_rom_set == rom_set %}
-                            <span class="retro-badge text-base bg-[var(--color-teal)] text-white">Default</span>
+                            <span class="retro-badge retro-badge-teal text-base">Default</span>
                             {% endif %}
                             <span class="retro-badge text-base retro-badge-success">Available</span>
                             {% if rom.is_archived %}
@@ -466,7 +461,7 @@
                             {% if rom.is_archived %}
                             <a href="{% url 'library:download_rom' rom.pk %}?mode=extract" class="retro-btn retro-btn-sm retro-btn-teal flex-1 text-center">Extract</a>
                             {% endif %}
-                            <button @click="openSendRomModal({{ rom.pk }})"
+                            <button @click="$store.downloadManager.openSend(sendTarget({ romIds: [{{ rom.pk }}] }))"
                                     class="retro-btn retro-btn-sm retro-btn-purple flex-1">Send</button>
                         </div>
                     </div>
@@ -510,7 +505,7 @@
 </div>
 
 <!-- Metadata Actions -->
-<div class="retro-card mb-8 bg-[var(--color-surface-alt)]/60 border-[var(--color-border)]/60">
+<div class="retro-card mb-8 bg-[var(--color-surface-alt)]">
     <div class="retro-card-body">
         <div class="flex flex-wrap items-center gap-4">
             {% if screenscraper_configured %}
@@ -538,7 +533,7 @@
             <span class="text-base text-[var(--color-text-muted)] flex items-center gap-1">
                 SS ID: <span class="font-mono">{{ game.screenscraper_id }}</span>
                 <a href="https://www.screenscraper.fr/gameinfos.php?gameid={{ game.screenscraper_id }}"
-                   target="_blank"
+                   target="_blank" rel="noopener"
                    class="text-[var(--color-primary)] hover:underline ml-1">view</a>
             </span>
             {% endif %}
@@ -616,30 +611,14 @@
     </div>
 </div>
 
-<!-- Send Modal -->
+<!-- Send and download modals -->
 {% include "library/_send_modal.html" %}
-
-<!-- ROMSet Download Modal -->
-{% retro_modal id="romset-download" title="" close_btn=False size="2xl" %}
-<div id="romset-download-modal-content">
-    <div class="retro-modal-body">
-        <div class="p-12">
-            {% include "components/_loading_spinner.html" %}
-        </div>
-    </div>
-</div>
-{% endretro_modal %}
-
-<!-- Download Progress Modal -->
-{% retro_modal id="download-progress" title="Download Progress" %}
-<div class="retro-modal-body">
-    <div id="download-progress-content">
-    </div>
-</div>
-{% endretro_modal %}
-
+{% include "components/_download_modals.html" %}
 {% include "components/_add_to_collection_modal.html" %}
+</div>
+{% endblock %}
 
+{% block extra_scripts %}
 <script>
     // Initialize GLightbox with 2x zoom for screenshots
     const lightbox = GLightbox({
@@ -680,6 +659,4 @@
         else img.addEventListener('load', applyZoom);
     });
 </script>
-
-</div>
 {% endblock %}

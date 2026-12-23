@@ -1,5 +1,9 @@
 """Tests for the retro_modal template tag."""
 
+from pathlib import Path
+
+import pytest
+from django.conf import settings
 from django.template import Context, Template, TemplateSyntaxError
 from django.test import SimpleTestCase
 
@@ -159,8 +163,12 @@ class TestRetroModalAlpineIntegration(SimpleTestCase):
         template = Template(template_str)
         result = template.render(Context())
 
-        # Check close button has Alpine click handler
-        self.assertIn("@click=\"$store.modals.close('mymodal')\"", result)
+        # A locked modal (download or send in progress) must stay open
+        self.assertIn(
+            "@click=\"!$store.modals.isLocked('mymodal') "
+            "&& $store.modals.close('mymodal')\"",
+            result,
+        )
 
     def test_modal_lock_check_on_backdrop_click(self):
         """Test that modal lock is checked before closing on backdrop click."""
@@ -366,3 +374,90 @@ class TestRetroModalContextVariables(SimpleTestCase):
         result = template.render(Context({"modal_size": "xl"}))
 
         self.assertIn("max-w-xl", result)
+
+
+class TestRetroModalRequiredArguments(SimpleTestCase):
+    """id and title are checked when the template compiles, not when it renders."""
+
+    def test_missing_id_with_other_arguments(self):
+        """Two arguments are not enough if neither is the id."""
+        with self.assertRaisesMessage(TemplateSyntaxError, "requires 'id'"):
+            Template(
+                "{% load retro_components %}"
+                '{% retro_modal title="Test" size="lg" %}x{% endretro_modal %}'
+            )
+
+    def test_missing_title_with_other_arguments(self):
+        """Two arguments are not enough if neither is the title."""
+        with self.assertRaisesMessage(TemplateSyntaxError, "requires 'title'"):
+            Template(
+                "{% load retro_components %}"
+                '{% retro_modal id="test" size="lg" %}x{% endretro_modal %}'
+            )
+
+
+class TestRetroModalEscaping(SimpleTestCase):
+    """Context values cannot break out of the markup or the Alpine expressions."""
+
+    TEMPLATE = (
+        "{% load retro_components %}"
+        "{% retro_modal id=modal_id title=modal_title %}<b>{{ body }}</b>"
+        "{% endretro_modal %}"
+    )
+
+    def _render(self, **context) -> str:
+        return Template(self.TEMPLATE).render(
+            Context({"modal_id": "test", "modal_title": "Test", **context})
+        )
+
+    def test_title_is_escaped(self):
+        result = self._render(modal_title="<script>alert(1)</script> & more")
+        self.assertNotIn("<script>", result)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; more", result)
+
+    def test_safe_title_markup_is_kept(self):
+        """Titles written in the template are trusted, like any literal."""
+        result = Template(
+            "{% load retro_components %}"
+            '{% retro_modal id="test" title="Save &amp; Close" %}x{% endretro_modal %}'
+        ).render(Context())
+        self.assertIn("Save &amp; Close</h3>", result)
+
+    def test_id_cannot_leave_its_attribute_or_js_string(self):
+        result = self._render(modal_id="x\"');y")
+        self.assertNotIn("x\"", result)
+        self.assertIn('data-modal="x&quot;&#x27;);y"', result)
+        # The browser decodes entities before Alpine evaluates the expression,
+        # so quotes in there need JavaScript escapes instead.
+        for call in ("isLocked", "close"):
+            self.assertEqual(
+                result.count(f"{call}('x\\u0022\\u0027)\\u003By')"), 2
+            )
+
+    def test_hyphenated_id_stays_readable(self):
+        result = self._render(modal_id="download-progress")
+        self.assertIn("$store.modals.close('download-progress')", result)
+
+    def test_body_is_rendered_once_and_escaped_by_its_own_template(self):
+        result = self._render(body="<i>")
+        self.assertIn("<b>&lt;i&gt;</b>", result)
+
+
+def _templates_with_modals() -> list[Path]:
+    """Return every template in the repository that uses the tag."""
+    return [
+        path
+        for path in sorted(settings.BASE_DIR.glob("**/templates/**/*.html"))
+        if not {".venv", "node_modules"} & set(path.parts)
+        and "{% retro_modal" in path.read_text(encoding="utf-8")
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    _templates_with_modals(),
+    ids=lambda path: str(path.relative_to(settings.BASE_DIR)),
+)
+def test_repository_templates_compile(path):
+    """Every modal in the repository passes the tag's argument checks."""
+    Template(path.read_text(encoding="utf-8"))

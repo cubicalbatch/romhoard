@@ -6,16 +6,19 @@ from .models import (
     GameImage,
     Genre,
     HasheousCache,
+    ImageMigrationJob,
     MetadataBatch,
     MetadataJob,
     ROM,
     ROMSet,
     ScanJob,
     ScanPath,
+    ScreenScraperLookupCache,
     SendJob,
     Setting,
     System,
     SystemMetadataJob,
+    UploadJob,
 )
 
 
@@ -25,10 +28,9 @@ class GenreAdmin(admin.ModelAdmin):
     search_fields = ["name", "slug"]
     prepopulated_fields = {"slug": ("name",)}
 
+    @admin.display(description="Games")
     def game_count(self, obj):
         return obj.games.count()
-
-    game_count.short_description = "Games"
 
 
 @admin.register(System)
@@ -42,13 +44,13 @@ class SystemAdmin(admin.ModelAdmin):
 class GameAdmin(admin.ModelAdmin):
     list_display = ["name", "system", "romset_count", "created_at"]
     list_filter = ["system"]
+    list_select_related = ["system"]
     search_fields = ["name"]
     raw_id_fields = ["default_rom_set"]
 
+    @admin.display(description="ROM Sets")
     def romset_count(self, obj):
         return obj.rom_sets.count()
-
-    romset_count.short_description = "ROM Sets"
 
 
 @admin.register(ROMSet)
@@ -62,33 +64,33 @@ class ROMSetAdmin(admin.ModelAdmin):
         "is_multi_disc",
     ]
     list_filter = ["game__system", "region"]
+    list_select_related = ["game", "game__system"]
     search_fields = ["game__name", "region", "revision"]
     raw_id_fields = ["game"]
 
+    @admin.display(description="ROM Count")
     def rom_count(self, obj):
         return obj.rom_count
-
-    rom_count.short_description = "ROM Count"
 
 
 @admin.register(ROM)
 class ROMAdmin(admin.ModelAdmin):
     list_display = ["file_name", "get_game", "rom_number", "disc"]
     list_filter = ["rom_set__game__system"]
+    list_select_related = ["rom_set", "rom_set__game", "rom_set__game__system"]
     search_fields = ["file_name", "rom_set__game__name", "rom_number"]
     raw_id_fields = ["rom_set"]
 
+    @admin.display(description="Game", ordering="rom_set__game")
     def get_game(self, obj):
         return obj.game
-
-    get_game.short_description = "Game"
-    get_game.admin_order_field = "rom_set__game"
 
 
 @admin.register(GameImage)
 class GameImageAdmin(admin.ModelAdmin):
     list_display = ["file_name", "game", "file_size", "created_at"]
     list_filter = ["game__system"]
+    list_select_related = ["game", "game__system"]
     search_fields = ["file_name", "game__name"]
     raw_id_fields = ["game"]
 
@@ -103,6 +105,28 @@ class ScanPathAdmin(admin.ModelAdmin):
 class SettingAdmin(admin.ModelAdmin):
     list_display = ["key", "value"]
     search_fields = ["key"]
+
+    def save_model(self, request, obj, form, change):
+        """Route saves through Setting.set() so sensitive keys are encrypted."""
+        from .crypto import is_sensitive_key
+
+        value = obj.value
+        if (
+            is_sensitive_key(obj.key)
+            and isinstance(value, str)
+            and value.startswith("enc:")
+        ):
+            super().save_model(request, obj, form, change)
+            return
+
+        if change and obj.pk is not None:
+            existing = Setting.objects.filter(pk=obj.pk).first()
+            if existing is not None and existing.key != obj.key:
+                existing.delete()
+
+        saved = Setting.set(obj.key, value)
+        obj.pk = saved.pk
+        obj.value = saved.value
 
 
 @admin.register(ScanJob)
@@ -123,6 +147,7 @@ class DownloadJobAdmin(admin.ModelAdmin):
         "created_at",
     ]
     list_filter = ["status", "system_slug"]
+    raw_id_fields = ["rom_set"]
     readonly_fields = ["task_id", "created_at", "completed_at", "expires_at"]
 
 
@@ -138,8 +163,47 @@ class SendJobAdmin(admin.ModelAdmin):
         "created_at",
     ]
     list_filter = ["status"]
+    list_select_related = ["device"]
     readonly_fields = ["task_id", "created_at", "started_at", "completed_at"]
     raw_id_fields = ["device"]
+
+
+@admin.register(UploadJob)
+class UploadJobAdmin(admin.ModelAdmin):
+    list_display = [
+        "status",
+        "files_total",
+        "files_uploaded",
+        "games_added",
+        "games_skipped",
+        "games_failed",
+        "created_at",
+        "completed_at",
+    ]
+    list_filter = ["status"]
+    readonly_fields = [
+        "task_id",
+        "created_at",
+        "updated_at",
+        "upload_completed_at",
+        "completed_at",
+    ]
+
+
+@admin.register(ImageMigrationJob)
+class ImageMigrationJobAdmin(admin.ModelAdmin):
+    list_display = [
+        "action",
+        "status",
+        "total_images",
+        "processed_images",
+        "failed_images",
+        "created_at",
+        "completed_at",
+    ]
+    list_filter = ["status", "action"]
+    search_fields = ["old_path", "new_path"]
+    readonly_fields = ["task_id", "created_at", "started_at", "completed_at"]
 
 
 @admin.register(MetadataBatch)
@@ -154,7 +218,7 @@ class MetadataBatchAdmin(admin.ModelAdmin):
         "completed_at",
     ]
     list_filter = ["status", "system_slug"]
-    readonly_fields = ["created_at", "started_at", "completed_at"]
+    readonly_fields = ["task_id", "created_at", "started_at", "completed_at"]
 
 
 @admin.register(MetadataJob)
@@ -168,6 +232,7 @@ class MetadataJobAdmin(admin.ModelAdmin):
         "created_at",
     ]
     list_filter = ["status", "matched"]
+    list_select_related = ["game", "game__system", "batch"]
     readonly_fields = ["task_id", "created_at", "started_at", "completed_at"]
     raw_id_fields = ["batch", "game"]
 
@@ -199,9 +264,33 @@ class HasheousCacheAdmin(admin.ModelAdmin):
     search_fields = ["hash_value", "game_name", "raw_name"]
     readonly_fields = ["created_at"]
 
+    @admin.display(description="Hash")
     def hash_value_short(self, obj):
         return (
             f"{obj.hash_value[:12]}..." if len(obj.hash_value) > 12 else obj.hash_value
         )
 
-    hash_value_short.short_description = "Hash"
+
+@admin.register(ScreenScraperLookupCache)
+class ScreenScraperLookupCacheAdmin(admin.ModelAdmin):
+    list_display = [
+        "lookup_type",
+        "lookup_value_short",
+        "system_id",
+        "matched",
+        "screenscraper_id",
+        "game_name",
+        "confidence",
+        "created_at",
+    ]
+    list_filter = ["lookup_type", "matched", "system_id"]
+    search_fields = ["lookup_value", "game_name"]
+    readonly_fields = ["created_at"]
+
+    @admin.display(description="Lookup Value")
+    def lookup_value_short(self, obj):
+        return (
+            f"{obj.lookup_value[:24]}..."
+            if len(obj.lookup_value) > 24
+            else obj.lookup_value
+        )

@@ -1,18 +1,15 @@
 {% load duration %}
 <div id="scan-status-container"
+     data-active-ids="{% for job in active_jobs %}{{ job.pk }}{% if not forloop.last %},{% endif %}{% endfor %}"
      {% if active_jobs %}
      hx-get="{% url 'library:scan_status' %}"
      hx-trigger="every 3s"
      hx-swap="outerHTML"
      {% endif %}>
-<!-- Hidden element for Alpine.js to track active scan jobs -->
-<div id="scan-status-data" class="hidden"
-     data-active-job-ids="{% for job in active_jobs %}{{ job.pk }}{% if not forloop.last %},{% endif %}{% endfor %}">
-</div>
 {% if active_jobs %}
 <div class="retro-system-card retro-system-card-static mb-6">
     <div class="retro-system-card-header retro-header-teal flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
         </svg>
         <h3>Active Scans</h3>
@@ -97,7 +94,7 @@
         x-init="$el.open = open"
         @toggle="open = $el.open; localStorage.setItem('recentScansOpen', open)">
     <summary class="retro-system-card-header retro-header-navy cursor-pointer flex items-center gap-2 !text-left list-none">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
         </svg>
         <h3 class="flex-1">Recent Scans ({{ recent_jobs|length }})</h3>
@@ -181,10 +178,10 @@
                     <summary class="cursor-pointer text-[var(--color-danger)] hover:opacity-80 flex items-center gap-2">
                         <span>{{ job.errors|length }} error{% if job.errors|length != 1 %}s{% endif %}</span>
                         <button type="button" @click.prevent.stop="copyErrors()"
-                                class="text-base px-1.5 py-0.5 bg-[var(--color-danger)]/20 hover:bg-[var(--color-danger)]/30 rounded"
+                                class="text-base px-1.5 py-0.5 bg-[var(--color-danger-bg)] hover:bg-[var(--color-danger)]/30 rounded"
                                 x-text="copied ? 'Copied!' : 'Copy'"></button>
                     </summary>
-                    <div class="mt-1 bg-[var(--color-danger)]/10 rounded p-2 max-h-32 overflow-y-auto">
+                    <div class="mt-1 bg-[var(--color-danger-bg)] rounded p-2 max-h-32 overflow-y-auto">
                         {% for error in job.errors|slice:":5" %}
                         <div class="text-[var(--color-danger)]">{{ error }}</div>
                         {% endfor %}

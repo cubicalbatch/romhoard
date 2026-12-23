@@ -728,9 +728,7 @@ class TestNameSearch:
         mock_client.search_game.assert_called()
 
     def test_name_search_requires_minimum_confidence(self, mock_system):
-        """With rescues disabled, sub-floor candidates stay unmatched
-        (P3e alias-trust intentionally accepts the single-exact case when
-        the flag is on)."""
+        """With rescues disabled, sub-floor candidates stay unmatched."""
         from library.models import Setting
 
         Setting.set("matching_rescue_enabled", False)
@@ -1221,7 +1219,7 @@ class TestMatchRecoveryRegressions:
                 "library.metadata.screenscraper.get_pause_until", return_value=None
             ),
             patch("library.metadata.screenscraper.Setting.get", return_value=None),
-            patch("library.metadata.screenscraper.requests.get", return_value=response),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=response),
         ):
             client = ScreenScraperClient()
             assert client._make_request("jeuInfos", {"crc": "0E298455"}) == {}
@@ -1243,7 +1241,7 @@ class TestMatchRecoveryRegressions:
                 "library.metadata.screenscraper.get_pause_until", return_value=None
             ),
             patch("library.metadata.screenscraper.Setting.get", return_value=None),
-            patch("library.metadata.screenscraper.requests.get", return_value=response),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=response),
         ):
             client = ScreenScraperClient()
             assert client.search_by_crc("0E298455", 3) is None
@@ -1671,3 +1669,524 @@ class TestRescueRules:
             result = service.lookup(system=mock_system, game_name="Qwak")
         assert result is not None
         assert result.screenscraper_id == 106286
+
+
+class TestStage3ALookupRegressions:
+    """Test-first regressions for Stage 3A lookup & matching fixes."""
+
+    def test_jp_score_repeated_words_no_zero_division(self):
+        """Repeated-word titles must never divide by zero and stay in [0.0, 1.0]."""
+        from library.lookup.screenscraper import _jp_score
+
+        score = _jp_score("go go go", "go go go x")
+        assert score == pytest.approx(0.75)
+        assert 0.0 <= score <= 1.0
+
+    def test_jp_score_puyo_puyo_sun_vs_fever_not_one(self):
+        """'Puyo Puyo Sun' vs 'Puyo Puyo Fever' must not score 1.0."""
+        from library.lookup.screenscraper import _jp_score
+
+        score = _jp_score("puyo puyo sun", "puyo puyo fever")
+        assert score == pytest.approx(0.5)
+        assert calculate_match_score("Puyo Puyo Sun", "Puyo Puyo Fever") < 0.85
+
+    def test_normalize_name_strips_every_leading_article(self):
+        """'The A Train' is 'A Train': stripping only 'The' kept 'a train',
+        which no longer equalled 'A Train' ('train')."""
+        assert normalize_name("The A Train") == normalize_name("A Train") == "train"
+        assert normalize_name("The An Experiment") == "experiment"
+
+    def test_p3a_does_not_bypass_console_terms_guard(self):
+        """Console-term-only title must score 0.0 against a game starting with it."""
+        assert calculate_match_score("Sega", "Sega Rally Championship") == 0.0
+
+    def test_p3a_does_not_bypass_short_substring_precision(self):
+        """Short 1-word title must not score 0.85 against an unrelated franchise title."""
+        assert calculate_match_score("Star", "Star Wars: Episode I - Racer") < 0.60
+
+    def test_p3a_does_not_bypass_sequel_in_subtitle(self):
+        """Standalone sequel number in subtitle must not score 0.85 for base title."""
+        assert calculate_match_score("Mega Man", "Mega Man: Battle Network 2") == 0.0
+
+    def test_extract_romnom_arcade_filename_with_exclamation(self):
+        """Loose arcade archive containing '!' must not be split at '!'."""
+        assert _extract_romnom("/roms/arcade/Bang!.zip", archive_as_rom=True) == "Bang!.zip"
+        assert (
+            _extract_romnom(
+                "/roms/arcade/Bang!.zip!bang/game.rom", archive_as_rom=True
+            )
+            == "Bang!.zip"
+        )
+
+    def test_extract_romnom_loose_file_with_dot_and_exclamation(self):
+        """Loose non-archive filename with '.xx!' must not be split as an archive."""
+        assert _extract_romnom("/roms/nes/Go.Go!.nes", archive_as_rom=False) == "Go.Go!.nes"
+
+    def test_reject_placeholder_accepts_clean_all_name(self):
+        """_reject_placeholder must inspect all_names and promote a clean alias."""
+        from library.lookup.screenscraper import _reject_placeholder
+
+        raw = {
+            "id": 42222,
+            "name": "ZZZ(notgame):Snatcher",
+            "all_names": ["ZZZ(notgame):Snatcher", "Snatcher"],
+            "system_id": 114,
+        }
+        accepted = _reject_placeholder("crc", "deadbeef", raw)
+        assert accepted is not None
+        assert accepted["name"] == "Snatcher"
+
+
+@pytest.mark.django_db
+class TestStage3ALookupServiceRegressions:
+    """Django-DB regressions for Stage 3A lookup service fixes."""
+
+    def test_lookup_picks_up_updated_credentials_without_recreation(self, mock_system):
+        """Updating credentials in Setting takes effect immediately on next lookup."""
+        from library.models import Setting
+
+        Setting.set("screenscraper_username", "user_one")
+        Setting.set("screenscraper_password", "pass_one")
+
+        service = ScreenScraperLookupService()
+        seen_urls: list[str] = []
+
+        def fake_get(url, **kwargs):
+            seen_urls.append(url)
+            resp = MagicMock()
+            resp.status_code = 404
+            return resp
+
+        with patch("requests.Session.get", side_effect=fake_get), patch(
+            "requests.get", side_effect=fake_get
+        ):
+            service.lookup(
+                system=mock_system, crc32="11111111", allow_name_search=False
+            )
+            Setting.set("screenscraper_username", "user_two")
+            Setting.set("screenscraper_password", "pass_two")
+            service.lookup(
+                system=mock_system, crc32="22222222", allow_name_search=False
+            )
+
+        assert len(seen_urls) == 2
+        assert "ssid=user_one" in seen_urls[0]
+        assert "ssid=user_two" in seen_urls[1]
+        assert "sspassword=pass_two" in seen_urls[1]
+
+    def test_try_romnom_cache_hit_keeps_verified_alias_match(self):
+        """A romnom match verified via all_names must not be rejected on cache read."""
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.search_by_romnom.return_value = {
+            "id": 500,
+            "name": "Mega Man",
+            "all_names": ["Mega Man", "Rockman"],
+            "system_id": 3,
+        }
+        with patch.object(service, "_get_client", return_value=mock_client):
+            first = service._try_romnom("Rockman (Japan).nes", 3, verify_title=True)
+            assert first is not None
+            assert first.screenscraper_id == 500
+
+            mock_client.search_by_romnom.side_effect = AssertionError(
+                "Should serve from cache"
+            )
+            second = service._try_romnom("Rockman (Japan).nes", 3, verify_title=True)
+
+        assert second is not None
+        assert second.screenscraper_id == 500
+
+    @pytest.mark.parametrize(
+        "query,candidate",
+        [
+            ("Madoh Monogatari", "Madou Monogatari"),
+            ("Daimakai Mura", "Daimakaimura"),
+        ],
+    )
+    def test_jp_romanization_passes_end_to_end_name_search(
+        self, mock_system, query, candidate
+    ):
+        """P3c JP-romanization matches must survive _candidate_omits_identity_words."""
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.has_credentials.return_value = True
+        mock_client.search_game.return_value = [
+            {"id": 700, "name": candidate, "all_names": [candidate], "system_id": 12}
+        ]
+        with (
+            patch.object(service, "_get_client", return_value=mock_client),
+            patch(
+                "library.metadata.screenscraper._get_search_variants",
+                return_value=[query],
+            ),
+            patch("library.lookup.screenscraper.expand_system_ids", return_value=[12]),
+        ):
+            result = service.lookup(system=mock_system, game_name=query)
+
+        assert result is not None
+        assert result.screenscraper_id == 700
+
+    @pytest.mark.parametrize(
+        "title",
+        ["Fate/stay night", ".hack//Infection", "Pokemon Red/Blue", "R/C Stunt Copter"],
+    )
+    def test_aggregate_name_search_preserves_slash_titles(self, mock_system, title):
+        """Titles containing '/' must not be truncated by Path().name in name search."""
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.has_credentials.return_value = True
+        mock_client.search_game.return_value = [
+            {"id": 808, "name": title, "all_names": [title], "system_id": 12}
+        ]
+        with (
+            patch.object(service, "_get_client", return_value=mock_client),
+            patch("library.lookup.screenscraper.expand_system_ids", return_value=[12]),
+        ):
+            result = service.lookup(system=mock_system, game_name=title)
+
+        assert result is not None
+        assert result.screenscraper_id == 808
+        first_queried = mock_client.search_game.call_args_list[0][0][0]
+        assert "/" in first_queried
+
+    def test_arcade_name_search_accepts_child_board_system_id(self, mock_arcade_system):
+        """Arcade name search querying 75 must accept results under child board 151."""
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.has_credentials.return_value = True
+        mock_client.search_game.side_effect = lambda variant, sid: (
+            [{"id": 39874, "name": "1942", "all_names": ["1942"], "system_id": 151}]
+            if sid == 75
+            else []
+        )
+        with (
+            patch.object(service, "_get_client", return_value=mock_client),
+            patch(
+                "library.metadata.screenscraper._get_search_variants",
+                return_value=["1942"],
+            ),
+            patch("library.lookup.screenscraper.expand_system_ids", return_value=[75]),
+        ):
+            result = service.lookup(system=mock_arcade_system, game_name="1942")
+
+        assert result is not None
+        assert result.screenscraper_id == 39874
+        assert result.matched_system_id == 151
+
+    def test_multi_id_exhausts_crc_before_romnom(self):
+        """Multi-ID systems must try CRC on every system ID before falling back to romnom."""
+        system = MagicMock()
+        system.slug = "multi"
+        system.archive_as_rom = False
+        system.all_screenscraper_ids = [12, 13]
+
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.has_credentials.return_value = True
+        call_order: list[tuple[str, int]] = []
+
+        def fake_crc(crc, sid):
+            call_order.append(("crc", sid))
+            if sid == 13:
+                return {"id": 999, "name": "Multi Game", "system_id": 13}
+            return None
+
+        def fake_romnom(romnom, sid):
+            call_order.append(("romnom", sid))
+            return {"id": 111, "name": "Multi Game", "system_id": sid}
+
+        mock_client.search_by_crc.side_effect = fake_crc
+        mock_client.search_by_romnom.side_effect = fake_romnom
+
+        with patch.object(service, "_get_client", return_value=mock_client):
+            result = service.lookup(
+                system=system,
+                crc32="abcd1234",
+                file_path="/roms/Multi Game.gba",
+                allow_name_search=False,
+            )
+
+        assert result is not None
+        assert result.match_type == "crc32"
+        assert result.screenscraper_id == 999
+        assert call_order == [("crc", 12), ("crc", 13)]
+
+    def test_tie_expansion_rejects_when_unrelated_runner_up_within_margin(self):
+        """P3d tie-expansion must still enforce >= 0.15 margin against non-tied candidates."""
+        pool = [
+            {"id": 10, "name": "Melty Blood Ver.A", "system_id": 12, "confidence": 0.85},
+            {"id": 9, "name": "Melty Blood Ver.B", "system_id": 12, "confidence": 0.85},
+            {"id": 11, "name": "Melty Blood Act Cadenza", "system_id": 12, "confidence": 0.80},
+        ]
+        assert _rank_candidates(pool, {"12"}, {"12"}) is None
+
+    def test_rescue_the_article_title_not_excluded_from_exact(self, mock_system):
+        """'The ...' titles must be eligible for exact-query rescues."""
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.has_credentials.return_value = True
+        mock_client.search_game.return_value = [
+            {
+                "id": 8837,
+                "name": "Magical Quest",
+                "all_names": [],
+                "system_id": 12,
+            }
+        ]
+        with (
+            patch.object(service, "_get_client", return_value=mock_client),
+            patch(
+                "library.metadata.screenscraper._get_search_variants",
+                return_value=["Magical Quest Starring Mickey"],
+            ),
+            patch("library.lookup.screenscraper.expand_system_ids", return_value=[12]),
+        ):
+            result = service.lookup(
+                system=mock_system, game_name="The Magical Quest Starring Mickey"
+            )
+
+        assert result is not None
+        assert result.screenscraper_id == 8837
+
+    def test_rescue_rare_token_rejects_winner_missing_weak_candidates_word(self):
+        """'Firstword' is an identity word only the weak candidate holds.
+
+        The strong candidate lacks it, so the pool names two different games
+        and neither is rescued. (This test used to expect id 2: going on past
+        the weak token accepted a candidate missing an identity word, the
+        "Pokemon Puzzle League" -> "Puzzle League" mistake.)
+        """
+        service = ScreenScraperLookupService()
+        raw_pool = [
+            {
+                "id": 1,
+                "name": "Firstword Other",
+                "names": ["Firstword Other"],
+                "system_id": 12,
+                "score": 0.30,
+                "exact": True,
+                "rescuable": True,
+            },
+            {
+                "id": 2,
+                "name": "Secondword Adventure",
+                "names": ["Secondword Adventure"],
+                "system_id": 12,
+                "score": 0.80,
+                "exact": True,
+                "rescuable": True,
+            },
+        ]
+        winner = service._rescue_candidates(
+            "Firstword Secondword Adventure",
+            "Firstword Secondword Adventure",
+            raw_pool,
+            {"12"},
+            {"12"},
+        )
+        assert winner is None
+        # Without the weak candidate the strong one is a plain shortening.
+        winner = service._rescue_candidates(
+            "Firstword Secondword Adventure",
+            "Firstword Secondword Adventure",
+            raw_pool[1:],
+            {"12"},
+            {"12"},
+        )
+        assert winner is not None and winner["id"] == 2
+
+    def test_rescue_composite_split_guards_empty_and_single_part(self):
+        """composite-split must not match empty identities or non-composite titles."""
+        service = ScreenScraperLookupService()
+        # Non-composite candidate (no " And ") with exact=False should NOT be rescued by composite-split
+        raw_pool = [
+            {
+                "id": 5,
+                "name": "Solo Game",
+                "names": ["Solo Game"],
+                "system_id": 12,
+                "score": 0.0,
+                "exact": False,
+                "rescuable": True,
+            }
+        ]
+        assert (
+            service._rescue_candidates("Solo Game", "Solo Game", raw_pool, {"12"}, {"12"})
+            is None
+        )
+        # Empty normalized identity should NOT match an empty composite part
+        empty_pool = [
+            {
+                "id": 6,
+                "name": " And ",
+                "names": [" And "],
+                "system_id": 12,
+                "score": 0.0,
+                "exact": False,
+                "rescuable": True,
+            }
+        ]
+        assert (
+            service._rescue_candidates("!!!", "!!!", empty_pool, {"12"}, {"12"})
+            is None
+        )
+
+
+class TestStage3AMatchingPrecision:
+    """Fixes found while doing Stage 3A: these must stay rejected."""
+
+    def test_similar_words_are_not_the_same_title(self):
+        """Edit-distance-similar tokens never make an exact (1.0) match."""
+        assert calculate_match_score("Super Mario Land", "Super Wario Land") < 1.0
+        assert _candidate_omits_identity_words("Super Mario Land", ["Super Wario Land"])
+        assert not _romnom_title_matches(
+            "Super Mario Land (World).gb", {"name": "Super Wario Land"}
+        )
+
+    def test_hyphenated_title_does_not_match_its_sequel(self):
+        """'Spider-Man' must not split at the hyphen and accept 'Spider-Man 2'."""
+        assert calculate_match_score("Spider-Man", "Spider-Man 2") == 0.0
+        assert calculate_match_score("Pac-Man", "Pac-Man 2: The New Adventures") == 0.0
+
+    def test_romanization_variants_keep_identity_words(self):
+        assert not _candidate_omits_identity_words(
+            "Madoh Monogatari", ["Madou Monogatari"]
+        )
+        assert not _candidate_omits_identity_words("Daimakai Mura", ["Daimakaimura"])
+
+    def test_reject_placeholder_without_clean_name(self):
+        from library.lookup.screenscraper import _reject_placeholder
+
+        raw = {"id": 1, "name": "ZZZ(notgame):X", "all_names": ["ZZZ(notgame):X"]}
+        assert _reject_placeholder("crc", "deadbeef", raw) is None
+
+
+@pytest.mark.django_db
+class TestStage3ARomnomCache:
+    def test_unverified_cached_alias_is_looked_up_again(self):
+        """A cached romnom hit without a title check is re-verified by the API."""
+        _save_to_cache("romnom", "Rockman (Japan).nes", 3, {"id": 500, "name": "Mega Man"})
+        service = ScreenScraperLookupService()
+        mock_client = MagicMock()
+        mock_client.search_by_romnom.return_value = {
+            "id": 500,
+            "name": "Mega Man",
+            "all_names": ["Mega Man", "Rockman"],
+            "system_id": 3,
+        }
+        with patch.object(service, "_get_client", return_value=mock_client):
+            result = service._try_romnom("Rockman (Japan).nes", 3)
+
+        assert result is not None and result.screenscraper_id == 500
+        mock_client.search_by_romnom.assert_called_once()
+        found, cached = _check_cache("romnom", "Rockman (Japan).nes", 3)
+        assert found and cached is not None and cached["confidence"] is not None
+
+
+@pytest.mark.django_db
+class TestRescueIdentityGuards:
+    """Rescues accept a shortened title, never a different game's title."""
+
+    @staticmethod
+    def _lookup(mock_system, game_name, results, variant=None):
+        service = ScreenScraperLookupService()
+        client = MagicMock()
+        client.has_credentials.return_value = True
+        client.search_game.side_effect = lambda name, system_id=None: results
+        with (
+            patch.object(service, "_get_client", return_value=client),
+            patch(
+                "library.metadata.screenscraper._get_search_variants",
+                return_value=[variant or game_name],
+            ),
+            patch("library.lookup.screenscraper.expand_system_ids", return_value=[12]),
+        ):
+            return service.lookup(system=mock_system, game_name=game_name)
+
+    def test_rare_token_rejects_candidate_missing_a_unique_identity_word(
+        self, mock_system
+    ):
+        """'Pokemon' points at one candidate, 'League' at another: the pool
+        names two games, so 'Puzzle League' is not 'Pokemon Puzzle League'."""
+        result = self._lookup(
+            mock_system,
+            "Pokemon Puzzle League",
+            [
+                {"id": 1, "name": "Pokemon Puzzle Challenge", "all_names": [], "system_id": 12},
+                {"id": 2, "name": "Puzzle League", "all_names": [], "system_id": 12},
+            ],
+        )
+        assert result is None
+
+    def test_rare_token_rejects_candidate_missing_a_shared_identity_word(
+        self, mock_system
+    ):
+        """Two candidates hold 'Pokemon'; the sole holder of 'League' lacks it."""
+        result = self._lookup(
+            mock_system,
+            "Pokemon Puzzle League",
+            [
+                {"id": 1, "name": "Pokemon Puzzle Challenge", "all_names": [], "system_id": 12},
+                {"id": 3, "name": "Pokemon Stadium", "all_names": [], "system_id": 12},
+                {"id": 2, "name": "Puzzle League", "all_names": [], "system_id": 12},
+            ],
+        )
+        assert result is None
+
+    def test_lone_near_miss_is_not_rescued(self, mock_system):
+        """'Dr. Wario' (0.95 through the similar-word pass) swaps a word of
+        'Dr. Mario'; being ScreenScraper's only answer proves nothing."""
+        assert calculate_match_score("Dr. Mario", "Dr. Wario") >= 0.6
+        result = self._lookup(
+            mock_system,
+            "Dr. Mario",
+            [{"id": 7, "name": "Dr. Wario", "all_names": [], "system_id": 12}],
+        )
+        assert result is None
+
+    def test_lone_near_miss_on_tag_words_is_not_rescued(self, mock_system):
+        """The raw name's tag word ('USA') lifts 'Wario (USA)' to 0.95 for
+        'Mario (USA)' without sharing a title word: the old alias-trust
+        rule accepted it."""
+        result = self._lookup(
+            mock_system,
+            "Mario (USA)",
+            [{"id": 8, "name": "Wario (USA)", "all_names": [], "system_id": 12}],
+            variant="Mario",
+        )
+        assert result is None
+
+    def test_lone_similar_word_romanization_is_not_rescued(self, mock_system):
+        """'Grips Senki' for 'Gryps Senki' swaps one similar word, exactly like
+        'Dr. Wario' for 'Dr. Mario'; the scorer cannot tell the two apart, so
+        neither is accepted. (The rare-token rescue used to accept both.)"""
+        result = self._lookup(
+            mock_system,
+            "Gryps Senki",
+            [{"id": 700, "name": "Grips Senki", "all_names": [], "system_id": 12}],
+        )
+        assert result is None
+
+    def test_lone_shortened_title_is_still_rescued(self, mock_system):
+        """Dropping words is what rescues are for: the lone 'Puzzle League'
+        answer for 'Pokemon Puzzle League' adds no word of its own."""
+        result = self._lookup(
+            mock_system,
+            "Pokemon Puzzle League",
+            [{"id": 2, "name": "Puzzle League", "all_names": [], "system_id": 12}],
+        )
+        assert result is not None and result.screenscraper_id == 2
+
+
+class TestArticleNormalization:
+    def test_article_and_hyphen_forms_normalize_alike(self):
+        """'The A Train', 'A-Train' and 'A Train' name the same game."""
+        forms = {normalize_name(n) for n in ("The A Train", "A-Train", "A Train")}
+        assert len(forms) == 1
+        assert calculate_match_score("A Train", "A-Train") == 1.0
+        assert calculate_match_score("The A Train", "A Train") == 1.0
+
+    def test_articles_inside_a_title_stay(self):
+        assert normalize_name("Take the A Train") == "take the a train"
+        assert normalize_name("A Boy and His Blob") == "boy and his blob"

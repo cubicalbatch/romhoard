@@ -88,6 +88,8 @@ class Collection(models.Model):
 
     @property
     def entry_count(self) -> int:
+        if hasattr(self, "entry_count_annotated"):
+            return self.entry_count_annotated
         return self.entries.count()
 
     @property
@@ -143,7 +145,12 @@ class Collection(models.Model):
         self.cover_source = source
         if generation_type:
             self.cover_generation_type = generation_type
-        update_fields = ["cover_image_path", "has_cover", "cover_source"]
+        update_fields = [
+            "cover_image_path",
+            "has_cover",
+            "cover_source",
+            "updated_at",
+        ]
         if generation_type:
             update_fields.append("cover_generation_type")
         self.save(update_fields=update_fields)
@@ -162,7 +169,14 @@ class Collection(models.Model):
         self.cover_image_path = ""
         self.has_cover = False
         self.cover_source = self.COVER_SOURCE_NONE
-        self.save(update_fields=["cover_image_path", "has_cover", "cover_source"])
+        self.save(
+            update_fields=[
+                "cover_image_path",
+                "has_cover",
+                "cover_source",
+                "updated_at",
+            ]
+        )
 
     def get_latest_export(self):
         """Get the most recent completed export for this collection.

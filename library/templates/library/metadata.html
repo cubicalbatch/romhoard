@@ -12,9 +12,11 @@
 
 <!-- ScreenScraper Credentials -->
 <div class="retro-system-card retro-system-card-static mb-8"
-     x-data="{ showForm: {% if not screenscraper_configured %}true{% else %}false{% endif %}, username: '{% if screenscraper_from_db %}{{ screenscraper_username }}{% endif %}', password: '' }">
+     data-username="{% if screenscraper_from_db %}{{ screenscraper_username }}{% endif %}"
+     x-data="{ showForm: {% if not screenscraper_configured %}true{% else %}false{% endif %}, username: '', password: '' }"
+     x-init="username = $el.dataset.username">
     <div class="retro-system-card-header {% if screenscraper_configured and screenscraper_credentials_valid != False %}retro-header-purple{% elif screenscraper_credentials_valid == False %}retro-header-red{% else %}retro-header-orange{% endif %} flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             {% if screenscraper_configured and screenscraper_credentials_valid != False %}
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
             {% elif screenscraper_credentials_valid == False %}
@@ -33,7 +35,7 @@
                 <div class="flex items-center gap-3">
                     <p class="text-[var(--color-text)]">
                         {% if screenscraper_credentials_valid == False %}
-                        <span class="text-[var(--color-error)] font-medium">Invalid</span>
+                        <span class="text-[var(--color-danger)] font-medium">Invalid</span>
                         {% elif screenscraper_credentials_valid == True %}
                         <span class="text-[var(--color-success)] font-medium">Verified</span>
                         {% else %}
@@ -59,7 +61,7 @@
                 </div>
             </div>
             {% if screenscraper_credentials_valid == False %}
-            <div class="mt-3 p-3 bg-[var(--color-danger-bg)] border border-[var(--color-error)] rounded text-base text-[var(--color-error)]">
+            <div class="mt-3 p-3 bg-[var(--color-danger-bg)] border border-[var(--color-danger)] rounded text-base text-[var(--color-danger)]">
                 Your credentials could not be verified. Metadata fetching may fail until you correct your username and password.
             </div>
             {% endif %}
@@ -72,7 +74,7 @@
         {% else %}
         <!-- Not configured state -->
         <div x-show="!showForm" class="w-full">
-            <p class="text-[var(--color-error)] font-medium mb-2">Not configured</p>
+            <p class="text-[var(--color-danger)] font-medium mb-2">Not configured</p>
             <p class="text-[var(--color-text-muted)] text-base mb-4">
                 Enter your ScreenScraper.fr account credentials to enable metadata fetching.
             </p>
@@ -145,7 +147,7 @@
 <!-- Metadata Storage -->
 <div class="retro-system-card retro-system-card-static mb-8">
     <div class="retro-system-card-header {% if metadata_path_valid %}retro-header-blue{% else %}retro-header-red{% endif %} flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             {% if metadata_path_valid %}
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
             {% else %}
@@ -156,7 +158,7 @@
     </div>
     <div class="retro-system-card-body !text-left !items-start">
         {% if not metadata_path_valid %}
-        <div class="mb-4 p-3 bg-[var(--color-danger-bg)] border border-[var(--color-error)] rounded text-base text-[var(--color-error)] w-full">
+        <div class="mb-4 p-3 bg-[var(--color-danger-bg)] border border-[var(--color-danger)] rounded text-base text-[var(--color-danger)] w-full">
             <strong>Path issue:</strong> {{ metadata_path_status }}
         </div>
         {% endif %}
@@ -206,65 +208,7 @@
             <button type="submit" class="retro-btn retro-btn-primary">Save Artwork Settings</button>
         </form>
 
-        <!-- Active Migration Job Status -->
-        {% if active_migration_job %}
-        <div class="mt-4 p-4 bg-[var(--color-surface-alt)] rounded-lg w-full"
-             hx-get="{% url 'library:image_migration_status' %}"
-             hx-trigger="every 2s"
-             hx-swap="outerHTML">
-            <div class="flex items-center gap-3 mb-3">
-                <div class="animate-spin h-5 w-5 border-2 border-[var(--color-primary)] border-t-transparent rounded-full"></div>
-                <span class="font-medium text-[var(--color-text)]">
-                    {% if active_migration_job.action == 'move' %}Moving{% elif active_migration_job.action == 'delete' %}Deleting{% else %}Processing{% endif %} metadata files...
-                </span>
-            </div>
-            <div class="retro-progress mb-2">
-                <div class="retro-progress-bar" style="width: {{ active_migration_job.progress_percent }}%"></div>
-            </div>
-            <div class="text-base text-[var(--color-text-muted)]">
-                {{ active_migration_job.processed_images }} / {{ active_migration_job.total_images }} files processed
-                {% if active_migration_job.skipped_images > 0 %}
-                <span class="text-[var(--color-gold)]">({{ active_migration_job.skipped_images }} skipped)</span>
-                {% endif %}
-            </div>
-        </div>
-        {% endif %}
-
-        <!-- Recent Migration Job Results -->
-        {% if recent_migration_job and not active_migration_job %}
-        <div class="mt-4 p-4 bg-[var(--color-surface-alt)] rounded-lg w-full">
-            <div class="flex items-center gap-2 mb-2">
-                {% if recent_migration_job.status == 'completed' %}
-                <svg class="w-5 h-5 text-[var(--color-success)]" fill="currentColor" viewBox="0 0 20 20">
-                    <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
-                </svg>
-                <span class="font-medium text-[var(--color-success)]">
-                    Image {% if recent_migration_job.action == 'move' %}migration{% elif recent_migration_job.action == 'delete' %}deletion{% else %}update{% endif %} completed
-                </span>
-                {% else %}
-                <svg class="w-5 h-5 text-[var(--color-error)]" fill="currentColor" viewBox="0 0 20 20">
-                    <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/>
-                </svg>
-                <span class="font-medium text-[var(--color-error)]">Metadata migration failed</span>
-                {% endif %}
-            </div>
-            <div class="text-base text-[var(--color-text-muted)]">
-                {% if recent_migration_job.action == 'move' %}
-                Processed {{ recent_migration_job.processed_images }} files
-                {% if recent_migration_job.skipped_images > 0 %}, {{ recent_migration_job.skipped_images }} reused existing copies{% endif %}
-                {% if recent_migration_job.failed_images > 0 %}, {{ recent_migration_job.failed_images }} failed{% endif %}
-                {% elif recent_migration_job.action == 'delete' %}
-                Processed {{ recent_migration_job.processed_images }} files
-                {% if recent_migration_job.failed_images > 0 %}, {{ recent_migration_job.failed_images }} failed{% endif %}
-                {% else %}
-                Processed {{ recent_migration_job.processed_images }} files
-                {% endif %}
-                {% if recent_migration_job.error_message %}
-                <p class="mt-1 text-[var(--color-error)]">{{ recent_migration_job.error_message }}</p>
-                {% endif %}
-            </div>
-        </div>
-        {% endif %}
+        {% include "library/_image_migration_status.html" %}
     </div>
 </div>
 
@@ -278,7 +222,7 @@
             ({{ migration_stats.size_human }}) that will be affected, including cached artwork and metadata JSON.
         </p>
         {% if migration_stats.missing_count %}
-        <p class="text-[var(--color-error)]">{{ migration_stats.missing_count }} referenced files are missing from both locations and could not be included in the size.</p>
+        <p class="text-[var(--color-danger)]">{{ migration_stats.missing_count }} referenced files are missing from both locations and could not be included in the size.</p>
         {% endif %}
         {% if migration_old_path and migration_new_path %}
         <div class="text-base text-[var(--color-text-muted)] bg-[var(--color-surface-alt)] p-3 rounded">
@@ -346,30 +290,17 @@ document.addEventListener('DOMContentLoaded', () => {
 </script>
 {% endif %}
 
-<!-- Active Batches Status -->
-<div id="metadata-status-container"
-     hx-get="{% url 'library:metadata_status' %}?type=active"
-     hx-trigger="load, every 3s"
-     hx-target="#metadata-status-container"
-     x-data="{
-         prevBatchIds: null,
-         checkForCompletion() {
-             const data = document.getElementById('active-batch-data');
-             const currentIds = data ? data.dataset.activeBatchIds : '';
-             if (this.prevBatchIds !== null && this.prevBatchIds !== '' && currentIds === '') {
-                 location.reload();
-             }
-             this.prevBatchIds = currentIds;
-         }
-     }"
-     x-init="document.addEventListener('htmx:afterSwap', (e) => { if (e.detail.target.id === 'metadata-status-container') checkForCompletion(); })">
+<!-- Active Batches Status: reloads the page (fresh coverage) once the last batch ends -->
+<div id="metadata-status-section"
+     x-data
+     @htmx:after-swap="if ($event.detail.target.dataset.activeIds && !$event.target.dataset.activeIds) location.reload()">
     {% include "library/_active_batches_status.html" %}
 </div>
 
 <!-- Library Root Path Settings -->
 <div class="retro-system-card retro-system-card-static mb-8">
     <div class="retro-system-card-header retro-header-magenta flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/>
         </svg>
         <h3>Library Storage</h3>
@@ -409,7 +340,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 <div class="retro-system-card retro-system-card-static mb-8">
     <div class="retro-system-card-header retro-header-teal flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>
         </svg>
         <h3>Metadata Coverage</h3>
@@ -426,7 +357,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="retro-stat-label">With Metadata</div>
                 <div class="retro-stat-desc">{{ coverage_percentage }}%</div>
             </div>
-            <div class="retro-stat" style="--stat-color: var(--color-danger);">
+            <div class="retro-stat retro-stat-red">
                 <div class="retro-stat-value">{{ games_match_failed }}</div>
                 <div class="retro-stat-label">No Match Found</div>
                 {% if games_match_failed > 0 %}
@@ -448,9 +379,9 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="retro-progress-labeled mb-6 w-full">
             <div class="retro-progress w-full relative">
                 <!-- Blue: has metadata -->
-                <div class="retro-progress-bar absolute left-0 top-0 bottom-0" style="width: {{ coverage_percentage }}%; z-index: 2;"></div>
+                <div class="retro-progress-bar absolute left-0 top-0 bottom-0 z-[2]" style="width: {{ coverage_percentage }}%"></div>
                 <!-- Red: tried but failed -->
-                <div class="absolute left-0 top-0 bottom-0 bg-[var(--color-danger)]" style="width: {{ coverage_percentage|add:failed_percentage }}%; z-index: 1;"></div>
+                <div class="absolute left-0 top-0 bottom-0 z-[1] bg-[var(--color-danger)]" style="width: {{ coverage_percentage|add:failed_percentage }}%"></div>
                 <!-- White: not tried (background of progress bar) -->
             </div>
             <div class="flex justify-center gap-4 mt-2 text-base text-[var(--color-text-muted)]">
@@ -476,11 +407,10 @@ document.addEventListener('DOMContentLoaded', () => {
                       fetching: {{ fetching_all|yesno:'true,false' }},
                       forceFailed: false,
                       checkStatus() {
-                          const data = document.getElementById('active-batch-data');
-                          this.fetching = data && data.dataset.fetchingAll === 'true';
+                          this.fetching = !!document.getElementById('metadata-status-container')?.dataset.fetchingAll;
                       }
                   }"
-                  x-init="document.addEventListener('htmx:afterSwap', (e) => { if (e.detail.target.id === 'metadata-status-container') checkStatus(); })"
+                  @htmx:after-swap.document="checkStatus()"
                   @submit="submitting = true">
                 {% csrf_token %}
                 <input type="hidden" name="system_slug" value="">
@@ -518,7 +448,7 @@ document.addEventListener('DOMContentLoaded', () => {
     <div class="retro-system-card-header retro-header-navy flex items-center justify-between gap-2 !text-left cursor-pointer select-none"
          @click="toggle()">
         <div class="flex items-center gap-2">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>
             </svg>
             <h3>Recent Batches</h3>
@@ -527,8 +457,11 @@ document.addEventListener('DOMContentLoaded', () => {
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
         </svg>
     </div>
-    <div class="retro-system-card-body !text-left !items-start w-full" x-show="open" x-collapse x-cloak>
-        <div id="recent-batches-container" hx-get="{% url 'library:metadata_status' %}?type=recent" hx-trigger="load, every 5s" hx-target="#recent-batches-container">
+    <div class="retro-system-card-body !text-left !items-start w-full" x-show="open" x-cloak>
+        {# Refreshed by each poll of the active batches, so it stops with them #}
+        <div id="recent-batches-container"
+             hx-get="{% url 'library:metadata_status' %}?type=recent"
+             hx-trigger="htmx:afterSwap from:#metadata-status-section">
             {% include "library/_recent_batches_status.html" %}
         </div>
     </div>
@@ -548,7 +481,7 @@ document.addEventListener('DOMContentLoaded', () => {
     <div class="retro-system-card-header retro-header-blue flex items-center justify-between gap-2 !text-left cursor-pointer select-none"
          @click="toggle()">
         <div class="flex items-center gap-2">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z"/>
             </svg>
             <h3>Coverage by System</h3>
@@ -557,7 +490,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
         </svg>
     </div>
-    <div class="retro-system-card-body !text-left !items-start w-full" x-show="open" x-collapse x-cloak>
+    <div class="retro-system-card-body !text-left !items-start w-full" x-show="open" x-cloak>
         <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {% for item in systems_with_stats %}
             <div class="retro-coverage-card {% if item.is_complete %}is-complete{% else %}has-missing{% endif %}">
@@ -586,10 +519,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 <!-- Progress Bar - Three State -->
                 <div class="retro-progress mb-3 relative">
                     <!-- Blue: has metadata -->
-                    <div class="retro-progress-bar absolute left-0 top-0 bottom-0 {% if item.is_complete %}bg-[var(--color-success)]{% endif %}" style="width: {{ item.percentage }}%; z-index: 2;"></div>
+                    <div class="retro-progress-bar absolute left-0 top-0 bottom-0 z-[2] {% if item.is_complete %}bg-[var(--color-success)]{% endif %}" style="width: {{ item.percentage }}%"></div>
                     <!-- Red: tried but failed -->
                     {% if item.match_failed > 0 %}
-                    <div class="absolute left-0 top-0 bottom-0 bg-[var(--color-danger)]" style="width: {{ item.percentage|add:item.failed_percentage }}%; z-index: 1;"></div>
+                    <div class="absolute left-0 top-0 bottom-0 z-[1] bg-[var(--color-danger)]" style="width: {{ item.percentage|add:item.failed_percentage }}%"></div>
                     {% endif %}
                 </div>
 
@@ -616,14 +549,11 @@ document.addEventListener('DOMContentLoaded', () => {
                          fetching: {{ item.has_active_batch|yesno:'true,false' }},
                          slug: '{{ item.system.slug }}',
                          checkStatus() {
-                             const data = document.getElementById('active-batch-data');
-                             if (data) {
-                                 const slugs = data.dataset.activeSlugs.split(',').filter(s => s);
-                                 this.fetching = slugs.includes(this.slug);
-                             }
+                             const slugs = document.getElementById('metadata-status-container')?.dataset.activeSlugs || '';
+                             this.fetching = slugs.split(',').includes(this.slug);
                          }
                      }"
-                     x-init="document.addEventListener('htmx:afterSwap', (e) => { if (e.detail.target.id === 'metadata-status-container') checkStatus(); })">
+                     @htmx:after-swap.document="checkStatus()">
                     <div class="flex gap-2">
                         <button type="button"
                                 class="retro-btn retro-btn-sm flex-1"
@@ -639,7 +569,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             <input type="hidden" name="force_failed" :value="forceFailed ? '1' : '0'">
                             <button type="submit"
                                     class="retro-btn retro-btn-primary retro-btn-sm w-full"
-                                    :disabled="submitting || fetching"
+                                    :disabled="submitting || fetching || (!forceFailed && {{ item.not_tried }} === 0)"
                                     x-text="(submitting || fetching) ? 'Fetching...' : (forceFailed ? 'Fetch All {{ item.not_tried|add:item.match_failed }}' : 'Fetch {{ item.not_tried }}')">
                                 Fetch {{ item.not_tried }}
                             </button>
@@ -698,7 +628,7 @@ document.addEventListener('DOMContentLoaded', () => {
     <div class="retro-system-card-header retro-header-gold flex items-center justify-between gap-2 !text-left cursor-pointer select-none"
          @click="toggle()">
         <div class="flex items-center gap-2">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"/>
             </svg>
             <h3>Region Preferences for Default ROM</h3>
@@ -707,7 +637,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
         </svg>
     </div>
-    <div class="retro-system-card-body !text-left !items-start" x-show="open" x-collapse x-cloak>
+    <div class="retro-system-card-body !text-left !items-start" x-show="open" x-cloak>
         <p class="text-[var(--color-text-muted)] text-base mb-4">
             Drag regions to set preference order. The first region is most preferred when selecting default ROMs for games.
         </p>
@@ -738,7 +668,7 @@ document.addEventListener('DOMContentLoaded', () => {
 <!-- System Metadata Card -->
 <div class="retro-system-card retro-system-card-static mb-8">
     <div class="retro-system-card-header retro-header-magenta flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/>
         </svg>
         <h3>System Metadata</h3>
@@ -760,23 +690,13 @@ document.addEventListener('DOMContentLoaded', () => {
             {% endif %}
         </div>
 
-        <div id="system-metadata-status"
-             hx-get="{% url 'library:system_metadata_status' %}"
-             hx-trigger="load, every 3s"
-             hx-target="#system-metadata-status"
-             x-data="{
-                 prevJobIds: null,
-                 checkForCompletion() {
-                     const data = document.getElementById('system-metadata-data');
-                     const currentIds = data ? data.dataset.activeJobIds : '';
-                     if (this.prevJobIds !== null && this.prevJobIds !== '' && currentIds === '') {
-                         location.reload();
-                     }
-                     this.prevJobIds = currentIds;
-                 }
-             }"
-             x-init="document.addEventListener('htmx:afterSwap', (e) => { if (e.detail.target.id === 'system-metadata-status') checkForCompletion(); })">
-            {% include "library/_system_metadata_status.html" %}
+        {# Loaded once; the partial keeps polling while a job runs, then the page reloads #}
+        <div x-data
+             @htmx:after-swap="if ($event.detail.target.dataset.activeIds && !$event.target.dataset.activeIds) location.reload()">
+            <div id="system-metadata-status"
+                 hx-get="{% url 'library:system_metadata_status' %}"
+                 hx-trigger="load"
+                 hx-swap="outerHTML"></div>
         </div>
     </div>
 </div>
@@ -784,7 +704,7 @@ document.addEventListener('DOMContentLoaded', () => {
 <!-- Tips -->
 <div class="retro-system-card retro-system-card-static">
     <div class="retro-system-card-header retro-header-purple flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
         </svg>
         <h3>Tips</h3>

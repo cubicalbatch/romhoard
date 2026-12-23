@@ -7,7 +7,6 @@ against the same quotas as any other request.
 """
 
 import json
-import logging
 import os
 from collections import Counter
 from pathlib import Path
@@ -19,6 +18,7 @@ import requests
 
 from library.lookup.base import LookupResult
 from library.metadata.matcher import (
+    apply_metadata_to_game,
     download_images_for_game,
     fetch_metadata_for_game,
     get_cached_metadata,
@@ -111,16 +111,6 @@ def client():
 
 
 @pytest.fixture
-def metadata_logs(caplog):
-    """Capture every library.metadata record (that logger does not propagate)."""
-    metadata_logger = logging.getLogger("library.metadata")
-    metadata_logger.addHandler(caplog.handler)
-    caplog.set_level(logging.DEBUG, logger="library.metadata")
-    yield caplog
-    metadata_logger.removeHandler(caplog.handler)
-
-
-@pytest.fixture
 def game(db, tmp_path):
     Setting.objects.create(key="metadata_image_path", value=str(tmp_path))
     system = System.objects.create(
@@ -153,20 +143,20 @@ class TestCredentialRedaction:
         ids=["connection-error", "http-404"],
     )
     def test_failed_download_logs_no_credentials(
-        self, client, tmp_path, metadata_logs, failure
+        self, client, tmp_path, all_logs, failure
     ):
         side_effect = failure if isinstance(failure, Exception) else None
         with patch(
-            "library.metadata.screenscraper.requests.get",
+            "library.metadata.screenscraper.requests.Session.get",
             side_effect=side_effect,
             return_value=failure,
         ):
             assert client.download_image(BOX_URL, str(tmp_path / "box.tmp")) is None
 
-        assert "mediaJeu.php" in metadata_logs.text
-        assert "[REDACTED]" in metadata_logs.text
+        assert "mediaJeu.php" in all_logs.text
+        assert "[REDACTED]" in all_logs.text
         for secret in SECRETS:
-            assert secret not in metadata_logs.text
+            assert secret not in all_logs.text
 
 
 @pytest.mark.django_db
@@ -181,7 +171,7 @@ class TestNoPartialFiles:
     def test_download_image_removes_partial_file(self, client, tmp_path):
         save_path = tmp_path / "box-2D.tmp"
         with patch(
-            "library.metadata.screenscraper.requests.get",
+            "library.metadata.screenscraper.requests.Session.get",
             return_value=self._broken_stream(),
         ):
             assert client.download_image(BOX_URL, str(save_path)) is None
@@ -192,7 +182,7 @@ class TestNoPartialFiles:
         with (
             patch.dict(os.environ, CREDENTIALS),
             patch(
-                "library.metadata.screenscraper.requests.get",
+                "library.metadata.screenscraper.requests.Session.get",
                 return_value=self._broken_stream(),
             ),
         ):
@@ -218,7 +208,7 @@ class TestThrottling:
     def test_throttle_status_pauses_and_raises(self, client, tmp_path, status, reason):
         save_path = tmp_path / "box-2D.tmp"
         with patch(
-            "library.metadata.screenscraper.requests.get",
+            "library.metadata.screenscraper.requests.Session.get",
             return_value=_response(status=status, chunks=[b"quota exceeded"]),
         ):
             with pytest.raises(ScreenScraperRateLimited) as exc_info:
@@ -232,7 +222,7 @@ class TestThrottling:
     def test_active_pause_makes_no_request(self, client, tmp_path):
         until = set_pause("daily_quota")
 
-        with patch("library.metadata.screenscraper.requests.get") as mock_get:
+        with patch("library.metadata.screenscraper.requests.Session.get") as mock_get:
             with pytest.raises(ScreenScraperRateLimited) as exc_info:
                 client.download_image(BOX_URL, str(tmp_path / "box-2D.tmp"))
 
@@ -245,7 +235,7 @@ class TestThrottling:
 
         with (
             patch.dict(os.environ, CREDENTIALS),
-            patch("library.metadata.screenscraper.requests.get", side_effect=responses),
+            patch("library.metadata.screenscraper.requests.Session.get", side_effect=responses),
         ):
             with pytest.raises(ScreenScraperRateLimited):
                 download_images_for_game(game, media)
@@ -306,7 +296,7 @@ def test_rescheduled_job_downloads_images_it_missed(game, tmp_path):
 
     with (
         patch.dict(os.environ, CREDENTIALS),
-        patch("library.metadata.screenscraper.requests.get", side_effect=scraper),
+        patch("library.metadata.screenscraper.requests.Session.get", side_effect=scraper),
         patch("library.metadata.matcher._identify_game", return_value=IDENTIFIED),
         patch("library.tasks.enqueue_job") as enqueue,
     ):
@@ -374,12 +364,13 @@ class TestCredentialsAtRest:
         with (
             patch.dict(os.environ, CREDENTIALS),
             patch(
-                "library.metadata.screenscraper.requests.get",
+                "library.metadata.screenscraper.requests.Session.get",
                 side_effect=_FakeScreenScraper(),
             ),
             patch("library.metadata.matcher._identify_game", return_value=IDENTIFIED),
         ):
             metadata = fetch_metadata_for_game(game)
+        assert apply_metadata_to_game(game, metadata)  # writes metadata.json
 
         cache = (_game_dir(game, tmp_path) / "metadata.json").read_text()
         for secret in SECRETS:
@@ -395,7 +386,7 @@ class TestCredentialsAtRest:
         cached = get_cached_metadata(game)
 
         with patch(
-            "library.metadata.screenscraper.requests.get", return_value=_response()
+            "library.metadata.screenscraper.requests.Session.get", return_value=_response()
         ) as mock_get:
             assert download_images_for_game(game, cached["media"]) == 1
 
@@ -414,7 +405,7 @@ class TestCredentialsAtRest:
         stale = _media_url("box-2D(us)", password=OLD_PASSWORD)
 
         with patch(
-            "library.metadata.screenscraper.requests.get", return_value=_response()
+            "library.metadata.screenscraper.requests.Session.get", return_value=_response()
         ) as mock_get:
             assert client.download_image(stale, str(tmp_path / "box.tmp")) == ".png"
 
@@ -439,7 +430,7 @@ class TestCredentialsAtRest:
         url = "https://images.example.invalid/box.png?size=large"
 
         with patch(
-            "library.metadata.screenscraper.requests.get",
+            "library.metadata.screenscraper.requests.Session.get",
             return_value=_response(url=url),
         ) as mock_get:
             assert client.download_image(url, str(tmp_path / "box.tmp")) == ".png"
@@ -453,26 +444,26 @@ class TestNonImageResponses:
         "content_type", ["text/html; charset=utf-8", "text/plain", ""]
     )
     def test_non_image_body_is_a_failed_image(
-        self, client, tmp_path, metadata_logs, content_type
+        self, client, tmp_path, all_logs, content_type
     ):
         save_path = tmp_path / "box-2D.tmp"
         with patch(
-            "library.metadata.screenscraper.requests.get",
+            "library.metadata.screenscraper.requests.Session.get",
             return_value=_response(chunks=[b"NOMEDIA"], content_type=content_type),
         ):
             assert client.download_image(BOX_URL, str(save_path)) is None
 
         assert not save_path.exists()
-        assert "Failed to download image" in metadata_logs.text
-        assert "[REDACTED]" in metadata_logs.text
+        assert "Failed to download image" in all_logs.text
+        assert "[REDACTED]" in all_logs.text
         for secret in SECRETS:
-            assert secret not in metadata_logs.text
+            assert secret not in all_logs.text
 
     def test_nomedia_body_leaves_no_image_for_the_game(self, game, tmp_path):
         with (
             patch.dict(os.environ, CREDENTIALS),
             patch(
-                "library.metadata.screenscraper.requests.get",
+                "library.metadata.screenscraper.requests.Session.get",
                 return_value=_response(chunks=[b"NOMEDIA"], content_type="text/html"),
             ),
         ):
@@ -481,3 +472,59 @@ class TestNonImageResponses:
         assert count == 0
         assert list(_game_dir(game, tmp_path).iterdir()) == []
         assert not game.images.exists()
+
+
+@pytest.mark.django_db
+class TestStage3AMediaDownloadGuards:
+    """Test-first regressions for streaming socket close, size cap & 0-byte rejection."""
+
+    def test_throttle_closes_streaming_response(self, client, tmp_path):
+        """_get() must close the response before raising ScreenScraperRateLimited."""
+        resp = MagicMock()
+        resp.status_code = 429
+        with (
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+        ):
+            with pytest.raises(ScreenScraperRateLimited):
+                client.download_image(BOX_URL, str(tmp_path / "box.tmp"))
+        resp.close.assert_called_once()
+
+    def test_download_image_rejects_oversized_content_length(self, client, tmp_path):
+        """Content-Length above MAX_IMAGE_BYTES is rejected before saving."""
+        resp = _response(chunks=[PNG])
+        resp.headers["Content-Length"] = str(30 * 1024 * 1024)
+        save_path = tmp_path / "huge.tmp"
+        with (
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+        ):
+            assert client.download_image(BOX_URL, str(save_path)) is None
+        assert not save_path.exists()
+
+    def test_download_image_rejects_oversized_stream_without_content_length(
+        self, client, tmp_path
+    ):
+        """Streamed bytes exceeding MAX_IMAGE_BYTES abort and leave no file."""
+        from library.metadata import screenscraper as ss_mod
+
+        resp = _response(chunks=[b"x" * 64, b"y" * 64])
+        save_path = tmp_path / "stream_huge.tmp"
+        with (
+            patch.object(ss_mod, "MAX_IMAGE_BYTES", 100),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+        ):
+            assert client.download_image(BOX_URL, str(save_path)) is None
+        assert not save_path.exists()
+
+    def test_download_image_rejects_zero_byte_body(self, client, tmp_path):
+        """0-byte image bodies are rejected and leave no 0-byte file on disk."""
+        resp = _response(chunks=[b""])
+        save_path = tmp_path / "empty.tmp"
+        with (
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+            patch("library.metadata.screenscraper.requests.Session.get", return_value=resp),
+        ):
+            assert client.download_image(BOX_URL, str(save_path)) is None
+        assert not save_path.exists()

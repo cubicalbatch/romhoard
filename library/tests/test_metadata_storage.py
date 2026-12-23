@@ -384,3 +384,35 @@ def test_legacy_empty_source_does_not_treat_working_directory_as_metadata(
         migrate("", new, action)
     assert Path(image.file_path).exists()
     assert GameImage.objects.filter(pk=image.pk).exists()
+
+
+@pytest.mark.parametrize("action", ["move", "delete", "orphan"])
+def test_collections_and_exports_are_excluded_from_inventory_and_preserved(
+    storage, action
+):
+    old, new, game = storage
+    game_cover = write(old / "audit/Sample/box-2D.png", b"game-cover")
+    register(game, game_cover)
+    # A game whose folder is literally named "collections" under a system must still migrate.
+    same_name_game_img = write(old / "audit/collections/box-2D.png", b"named-col")
+    register(game, same_name_game_img, image_type="screenshot")
+
+    collection_cover = write(old / "collections/1/my-col/cover.png", b"col-cover")
+    export_zip = write(old / "exports/1/export-1.zip", b"PK\x03\x04export")
+
+    stats = get_downloaded_images_stats()
+    assert stats["count"] == 2
+    assert stats["size_bytes"] == len(b"game-cover") + len(b"named-col")
+
+    result, job = migrate(old, new, action)
+    assert job.status == "completed"
+    assert result["failed"] == 0
+    assert result["processed"] == 2
+
+    # Collection covers and export ZIPs must remain untouched at their original paths.
+    assert collection_cover.exists()
+    assert collection_cover.read_bytes() == b"col-cover"
+    assert export_zip.exists()
+    assert export_zip.read_bytes() == b"PK\x03\x04export"
+    assert not (new / "collections/1/my-col/cover.png").exists()
+    assert not (new / "exports/1/export-1.zip").exists()

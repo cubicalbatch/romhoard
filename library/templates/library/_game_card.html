@@ -1,11 +1,11 @@
 {# Mobile game card. Requires: game object with pk, name, wheel_mini_image, rating, system.slug #}
-<div class="retro-card">
+{# Its checkbox mirrors the desktop row's; the selection store keeps them in step. #}
+<div class="retro-card" x-data>
     <div class="retro-card-body">
         {# Top row: checkbox (left) + wheel (center) + rating (right) #}
         <div class="flex items-center gap-2 mb-3">
-            <input type="checkbox" class="game-checkbox retro-checkbox flex-shrink-0"
-                   data-game-id="{{ game.pk }}"
-                   data-system-slug="{{ game.system.slug }}">
+            <input type="checkbox" class="game-checkbox retro-checkbox flex-shrink-0" aria-label="Select {{ game.name }}"
+                   data-game-id="{{ game.pk }}" data-game-name="{{ game.name }}" data-system-slug="{{ game.system.slug }}">
 
             <a href="{% url 'library:game_detail' game.pk %}" class="flex-1 flex justify-center min-w-0">
                 {% if game.wheel_mini_image %}
@@ -47,7 +47,7 @@
         {# Action buttons row #}
         <div class="flex items-center justify-end gap-2 pt-2 border-t border-[var(--color-border)]">
             <!-- Add to Collection button -->
-            <button @click="$dispatch('add-to-collection', { gameId: {{ game.pk }}, gameName: '{{ game.name|escapejs }}', systemSlug: '{{ game.system.slug }}' })"
+            <button @click="$store.collectionPicker.openForGame({ gameName: '{{ game.name|escapejs }}', systemSlug: '{{ game.system.slug|escapejs }}' })"
                     class="retro-btn retro-btn-sm retro-btn-teal"
                     title="Add to collection">
                 <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -57,7 +57,7 @@
             <!-- Visual divider -->
             <div class="w-px h-6 bg-[var(--color-border)]"></div>
             <!-- Send button -->
-            <button @click="$dispatch('open-send-for-game', { gameId: {{ game.pk }}, systemSlug: '{{ game.system.slug }}' })"
+            <button @click="$store.downloadManager.openSend({ systemSlug: '{{ game.system.slug|escapejs }}', gameIds: [{{ game.pk }}] })"
                     class="retro-btn retro-btn-sm retro-btn-purple flex items-center gap-1"
                     title="Send to device">
                 <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">

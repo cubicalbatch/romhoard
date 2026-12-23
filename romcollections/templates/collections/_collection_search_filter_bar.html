@@ -5,12 +5,8 @@
     genreDropdownOpen: false,
 
     init() {
-        // Load filters from URL on page load
+        // The page renders the unfiltered list; apply filters from the URL
         $store.searchFilters.fromUrl();
-        // Update query input
-        if (this.$refs.searchInput) {
-            this.$refs.searchInput.value = $store.searchFilters.query;
-        }
     },
 
     toggleFilters() {
@@ -44,7 +40,9 @@
             </div>
             <input type="text"
                    x-ref="searchInput"
+                   x-effect="$el.value = $store.searchFilters.query"
                    @keydown="handleSearchKeydown"
+                   aria-label="Search"
                    placeholder="Search games in collection..."
                    class="retro-search-input">
         </div>
@@ -79,8 +77,7 @@
          x-transition:leave="transition ease-in duration-150"
          x-transition:leave-start="opacity-100 translate-y-0"
          x-transition:leave-end="opacity-0 -translate-y-2"
-         class="mt-4 p-4 border-2 border-[var(--color-border)] bg-[var(--color-panel)]"
-         style="box-shadow: var(--shadow-bevel-out);">
+         class="retro-filter-panel mt-4 p-4 border-2 border-[var(--color-border)] bg-[var(--color-panel)]">
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             {# System filter - scoped to collection #}
             <div class="relative">
@@ -108,7 +105,7 @@
 
             {# Actions #}
             <div class="flex items-end gap-2">
-                <button @click="$store.searchFilters.clearAll()" class="retro-btn flex-1">
+                <button @click="$refs.searchInput.value = ''; $store.searchFilters.clearAll()" class="retro-btn flex-1">
                     Clear All
                 </button>
             </div>
@@ -116,13 +113,13 @@
     </div>
 
     {# Active filter chips #}
-    <div x-show="$store.searchFilters.activeFilterCount > 0 || $store.searchFilters.query"
+    <div x-show="$store.searchFilters.hasActiveFilters()"
          class="mt-3 flex flex-wrap gap-2">
         {# Query chip #}
         <template x-if="$store.searchFilters.query">
             <span class="retro-filter-chip">
                 <span>"<span x-text="$store.searchFilters.query"></span>"</span>
-                <button @click="$store.searchFilters.query = ''; $refs.searchInput.value = ''; $store.searchFilters.search()"
+                <button @click="$store.searchFilters.searchFor('')" aria-label="Remove search text"
                         class="ml-1 hover:text-[var(--color-danger)]">&times;</button>
             </span>
         </template>
@@ -146,13 +143,9 @@
         </template>
 
         {# Rating chip #}
-        <template x-if="$store.searchFilters.ratingOp && $store.searchFilters.ratingMin">
+        <template x-if="$store.searchFilters.hasRating">
             <span class="retro-filter-chip retro-filter-chip-rating">
-                <span x-text="
-                    $store.searchFilters.ratingOp === 'between'
-                        ? 'Rating ' + $store.searchFilters.ratingMin + '-' + $store.searchFilters.ratingMax
-                        : 'Rating ' + {'gte': '\u2265', 'lte': '\u2264', 'eq': '='}[$store.searchFilters.ratingOp] + ' ' + $store.searchFilters.ratingMin
-                "></span>
+                <span x-text="$store.searchFilters.ratingLabel"></span>
                 <button @click="$store.searchFilters.clearRating()"
                         class="ml-1 hover:text-[var(--color-danger)]">&times;</button>
             </span>

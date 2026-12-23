@@ -32,11 +32,12 @@ def test_api_failure_does_not_become_cached_miss(status, body):
     response = requests.Response()
     response.status_code = status
     response._content = body
+    response._content_consumed = True  # no socket to close
     with (
         patch("library.metadata.screenscraper.Setting.get", return_value="test"),
         patch("library.metadata.screenscraper.get_pause_until", return_value=None),
         patch("library.metadata.matcher.get_cached_metadata", return_value=None),
-        patch("requests.get", return_value=response),
+        patch("requests.Session.get", return_value=response),
     ):
         with pytest.raises((requests.RequestException, ScreenScraperRateLimited)):
             fetch_metadata_for_game(game)

@@ -5,13 +5,16 @@ import os
 import re
 import threading
 import time
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Optional
 
 import requests
+from django.utils import timezone
 
 from library.parser import parse_rom_filename, uninvert_article
 
 from .base import LookupResult, LookupService
+from .session import http_session
 
 if TYPE_CHECKING:
     from library.models import System
@@ -26,6 +29,8 @@ DEFAULT_API_BASE = "https://hasheous.org/api/v1/"
 API_TIMEOUT = (5, 20)
 REQUEST_DELAY = 0.5  # seconds between requests to be polite
 OUTAGE_COOLDOWN = 600  # seconds to skip Hasheous after it fails to answer
+# Hasheous keeps adding hashes: a remembered miss is asked again after this
+MISS_CACHE_TTL = timedelta(days=30)
 
 # Last request timestamp for rate limiting
 _last_request_time = 0.0
@@ -107,6 +112,61 @@ UNSUPPORTED_PLATFORMS = frozenset(
 )
 
 
+def _field(record: object, *keys: str) -> Any:
+    """Read a nested response field, treating JSON null like a missing key."""
+    for key in keys:
+        record = record.get(key) if isinstance(record, dict) else None
+    return record
+
+
+def _platform_matches(platform_name: str, system: "System") -> bool:
+    """Check if a Hasheous platform is our target system."""
+    slug = PLATFORM_TO_SLUG.get(platform_name)
+    if slug is None:
+        if platform_name not in UNSUPPORTED_PLATFORMS:
+            logger.warning(
+                "Hasheous returned unknown platform '%s' - add to PLATFORM_TO_SLUG",
+                platform_name,
+            )
+        return False
+    return slug == system.slug
+
+
+def _result_from_cache(cached: dict, system: "System") -> Optional[LookupResult]:
+    """Build the result of a cached match, or None if it is another platform's.
+
+    The cache stores what the first lookup parsed: the name and the region,
+    revision and tags of the matched ROM.
+    """
+    platform_name = _field(cached, "platform", "name") or ""
+    if platform_name and not _platform_matches(platform_name, system):
+        return None
+    # Matches cached while another system asked were never parsed
+    name = uninvert_article(cached["_game_name"]) or _clean_name(cached["name"])
+    if not name:
+        return None
+    return LookupResult(
+        name=name,
+        region=cached["_region"],
+        revision=cached["_revision"],
+        tags=cached["_tags"],
+        source=_field(cached, "signature", "rom", "signatureSource") or "hasheous",
+        confidence=0.9,
+        raw_name=cached["name"],
+    )
+
+
+def _clean_name(name: str) -> str:
+    """Clean up a Hasheous name by removing catalog number prefixes.
+
+    Hasheous names often include prefixes like "0983 - " from No-Intro numbering.
+    """
+    # Remove leading number prefixes like "0983 - " or "1234 - "
+    cleaned = re.sub(r"^\d{3,4}\s*-\s*", "", name)
+    # "Grinch, The" -> "The Grinch", matching filename-derived names
+    return uninvert_article(cleaned.strip())
+
+
 def _check_cache(hash_type: str, hash_value: str) -> tuple[bool, dict | None]:
     """Check cache for a hash lookup.
 
@@ -127,6 +187,8 @@ def _check_cache(hash_type: str, hash_value: str) -> tuple[bool, dict | None]:
         )
 
         if not cache_entry.matched:
+            if cache_entry.created_at <= timezone.now() - MISS_CACHE_TTL:
+                return False, None
             # Known no-match
             logger.debug(
                 "Hasheous cache hit (no match): %s=%s", hash_type, hash_value[:8]
@@ -181,24 +243,19 @@ def _save_to_cache(
             HasheousCache.objects.update_or_create(
                 hash_type=hash_type,
                 hash_value=hash_value.lower(),
-                defaults={"matched": False},
+                defaults={"matched": False, "created_at": timezone.now()},
             )
             logger.debug(
                 "Hasheous cache saved (no match): %s=%s", hash_type, hash_value[:8]
             )
         else:
             # Cache a match
-            platform_name = api_response.get("platform", {}).get("name", "")
-            source = (
-                api_response.get("signature", {}).get("rom", {}).get("signatureSource")
-                or "hasheous"
-            )
-
             defaults = {
                 "matched": True,
-                "raw_name": api_response.get("name", ""),
-                "platform_name": platform_name,
-                "source": source,
+                "raw_name": api_response.get("name") or "",
+                "platform_name": _field(api_response, "platform", "name") or "",
+                "source": _field(api_response, "signature", "rom", "signatureSource")
+                or "hasheous",
             }
 
             # Add parsed info if available
@@ -221,7 +278,7 @@ def _save_to_cache(
                 "Hasheous cache saved (matched): %s=%s -> %s",
                 hash_type,
                 hash_value[:8],
-                defaults.get("game_name", api_response.get("name", "")),
+                defaults.get("game_name", defaults["raw_name"]),
             )
 
     except Exception as e:
@@ -272,8 +329,7 @@ def lookup_hasheous_cache(
 ) -> Optional[LookupResult]:
     """Check Hasheous cache for a match without making API calls.
 
-    This function is called regardless of the use_hasheous toggle to ensure
-    cached results from previous lookups are always used.
+    Cached matches of another platform are not results for this system.
 
     Args:
         system: Target system for validation
@@ -288,40 +344,22 @@ def lookup_hasheous_cache(
     for hash_type, hash_value in [("sha1", sha1), ("md5", md5), ("crc32", crc32)]:
         if not hash_value:
             continue
-
-        found_in_cache, cached_result = _check_cache(hash_type, hash_value)
-
-        if not found_in_cache:
-            continue
-
-        if cached_result is None:
-            # Known no-match cached - don't return, try other hashes
-            continue
-
-        # We have a cached match - convert to LookupResult
-        # The cached result has _game_name, _region, etc. from previous parsing
-        if cached_result.get("_cached"):
-            result = LookupResult(
-                name=uninvert_article(cached_result.get("_game_name", "")),
-                region=cached_result.get("_region", ""),
-                revision=cached_result.get("_revision", ""),
-                tags=cached_result.get("_tags", []),
-                source=cached_result.get("signature", {})
-                .get("rom", {})
-                .get("signatureSource", "hasheous"),
-                confidence=0.9,
-                raw_name=cached_result.get("name", ""),
+        _, cached = _check_cache(hash_type, hash_value)
+        result = _result_from_cache(cached, system) if cached else None
+        if result:
+            logger.info(
+                "Hasheous cache lookup hit for %s: '%s' [%s]",
+                system.slug,
+                result.name,
+                result.region or "no region",
             )
-            if result.name:
-                logger.info(
-                    "Hasheous cache lookup hit for %s: '%s' [%s]",
-                    system.slug,
-                    result.name,
-                    result.region or "no region",
-                )
-                return result
+            return result
 
     return None
+
+
+# _api_lookup() keyword for each hash type
+_LOOKUP_ARGS = {"sha1": "sha1", "md5": "md5", "crc32": "crc"}
 
 
 class HasheousLookupService(LookupService):
@@ -356,32 +394,20 @@ class HasheousLookupService(LookupService):
         if system.archive_as_rom:
             return None
 
-        # Regular lookup with provided hashes
-        # Prefer SHA1 > MD5 > CRC32 (more reliable matches)
-        if sha1:
-            result = self._api_lookup(sha1=sha1)
-            if result:
-                parsed = self._parse_response(result, system)
-                if parsed:
-                    # Update cache with parsed info
-                    _save_to_cache("sha1", sha1, result, parsed)
-                return parsed
-
-        if md5:
-            result = self._api_lookup(md5=md5)
-            if result:
-                parsed = self._parse_response(result, system)
-                if parsed:
-                    _save_to_cache("md5", md5, result, parsed)
-                return parsed
-
-        if crc32:
-            result = self._api_lookup(crc=crc32)
-            if result:
-                parsed = self._parse_response(result, system)
-                if parsed:
-                    _save_to_cache("crc32", crc32, result, parsed)
-                return parsed
+        # Prefer SHA1 > MD5 > CRC32 (more reliable matches); the first hash
+        # Hasheous knows decides
+        for hash_type, hash_value in (("sha1", sha1), ("md5", md5), ("crc32", crc32)):
+            if not hash_value:
+                continue
+            response = self._api_lookup(**{_LOOKUP_ARGS[hash_type]: hash_value})
+            if not response:
+                continue
+            if response.get("_cached"):
+                return _result_from_cache(response, system)
+            parsed = self._parse_response(response, system)
+            if parsed:
+                _save_to_cache(hash_type, hash_value, response, parsed)
+            return parsed
 
         return None
 
@@ -439,7 +465,7 @@ class HasheousLookupService(LookupService):
             body["mD5"] = md5.lower()
 
         try:
-            response = requests.post(
+            response = http_session().post(
                 _lookup_url(),
                 json=body,
                 timeout=API_TIMEOUT,
@@ -482,16 +508,7 @@ class HasheousLookupService(LookupService):
 
     def _platform_matches(self, platform_name: str, system: "System") -> bool:
         """Check if Hasheous platform matches our target system."""
-        slug = PLATFORM_TO_SLUG.get(platform_name)
-        if slug is None:
-            if platform_name in UNSUPPORTED_PLATFORMS:
-                return False
-            logger.warning(
-                "Hasheous returned unknown platform '%s' - add to PLATFORM_TO_SLUG",
-                platform_name,
-            )
-            return False
-        return slug == system.slug
+        return _platform_matches(platform_name, system)
 
     def _parse_response(
         self, response: dict[str, Any], system: "System"
@@ -505,75 +522,46 @@ class HasheousLookupService(LookupService):
         Returns:
             LookupResult if valid, None if platform mismatch
         """
-        # Get the game name from top-level "name" field (authoritative database name)
-        # This is the clean game name without region tags
-        game_name = response.get("name", "")
-        if not game_name:
-            game_name = response.get("signature", {}).get("game", {}).get("name", "")
-
+        # The top-level "name" is the clean database name without tags
+        game_name = response.get("name") or _field(
+            response, "signature", "game", "name"
+        )
         if not game_name:
             return None
 
-        # Validate platform matches our system (skip for arcade which is flexible)
-        platform_name = response.get("platform", {}).get("name", "")
-        if platform_name and platform_name.lower() != "arcade":
-            if not self._platform_matches(platform_name, system):
-                logger.debug(
-                    "Hasheous platform mismatch: got '%s', expected system '%s'",
-                    platform_name,
-                    system.slug,
-                )
-                return None
+        # Validate platform matches our system. Arcade sets are identified by
+        # romnom instead (lookup() skips archive_as_rom systems), so an
+        # "Arcade" answer is just another platform.
+        platform_name = _field(response, "platform", "name") or ""
+        if platform_name and not _platform_matches(platform_name, system):
+            logger.debug(
+                "Hasheous platform mismatch: got '%s', expected system '%s'",
+                platform_name,
+                system.slug,
+            )
+            return None
 
-        # Extract signature source to determine which database matched
-        signature_source = (
-            response.get("signature", {}).get("rom", {}).get("signatureSource", "")
-        )
+        signature_source = _field(response, "signature", "rom", "signatureSource")
+        cleaned_game_name = _clean_name(game_name)
 
-        # Use signatureSource directly, or "hasheous" if missing
-        source = signature_source if signature_source else "hasheous"
-
-        # Clean up the game name - remove number prefixes like "0983 - "
-        cleaned_game_name = self._clean_name(game_name)
-
-        # Get region/revision from signature.rom.name which includes tags like "(USA)"
-        # This is the full ROM filename, not the game name
-        rom_name = response.get("signature", {}).get("rom", {}).get("name", "")
-        region = ""
-        revision = ""
-        tags = []
-
-        if rom_name:
-            # Parse the ROM filename to extract region/revision
-            parsed = parse_rom_filename(rom_name)
-            region = parsed["region"]
-            revision = parsed["revision"]
-            tags = parsed["tags"]
+        # The matched ROM's filename carries its tags: "... (USA) (Rev 1).nes"
+        rom_name = _field(response, "signature", "rom", "name")
+        parsed = parse_rom_filename(rom_name) if rom_name else None
 
         logger.debug(
             "Hasheous match: '%s' -> name='%s', region='%s', source='%s'",
             game_name,
             cleaned_game_name,
-            region or "(none)",
+            (parsed and parsed["region"]) or "(none)",
             signature_source or "unknown",
         )
 
         return LookupResult(
             name=cleaned_game_name,
-            region=region,
-            revision=revision,
-            tags=tags,
-            source=source,
+            region=parsed["region"] if parsed else "",
+            revision=parsed["revision"] if parsed else "",
+            tags=parsed["tags"] if parsed else [],
+            source=signature_source or "hasheous",
             confidence=0.9,  # Slightly less than DAT (external service)
             raw_name=game_name,
         )
-
-    def _clean_name(self, name: str) -> str:
-        """Clean up Hasheous name by removing catalog number prefixes.
-
-        Hasheous names often include prefixes like "0983 - " from No-Intro numbering.
-        """
-        # Remove leading number prefixes like "0983 - " or "1234 - "
-        cleaned = re.sub(r"^\d{3,4}\s*-\s*", "", name)
-        # "Grinch, The" -> "The Grinch", matching filename-derived names
-        return uninvert_article(cleaned.strip())

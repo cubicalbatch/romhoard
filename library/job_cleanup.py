@@ -4,8 +4,9 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 
-from django.db import DatabaseError, connection, models
+from django.db import ProgrammingError, connection, models
 from django.utils import timezone
 
 from romcollections.models import CoverJob, ExportJob
@@ -13,6 +14,7 @@ from romcollections.models import CoverJob, ExportJob
 from .models import (
     DownloadJob,
     ImageMigrationJob,
+    MetadataBatch,
     MetadataJob,
     ScanJob,
     SendJob,
@@ -24,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 ORPHAN_ERROR = "Worker crashed during execution"
 
+# PostgreSQL SQLSTATE for undefined_table (tables not yet migrated).
+_SQLSTATE_UNDEFINED_TABLE = "42P01"
+
 # A worker is alive while its heartbeat is recent. Procrastinate beats every
 # 10 s and prunes workers silent for 30 s; 60 s leaves room for slow beats.
 LIVE_WORKER_WINDOW = timedelta(seconds=60)
@@ -34,6 +39,13 @@ HAS_LIVE_WORKER_SQL = (
     "EXISTS (SELECT 1 FROM procrastinate_workers w"
     " WHERE w.id = j.worker_id AND w.last_heartbeat > now() - %s)"
 )
+
+
+def _is_missing_table_error(exc: ProgrammingError) -> bool:
+    """Return True when ``exc`` is PostgreSQL's undefined_table (42P01) error."""
+    cause = exc.__cause__
+    sqlstate = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    return sqlstate == _SQLSTATE_UNDEFINED_TABLE
 
 
 @dataclass(frozen=True)
@@ -55,6 +67,10 @@ class OrphanSpec:
     def set_error_sql(self) -> tuple[str, str]:
         """Return the SET clause recording ORPHAN_ERROR and its parameter."""
         field = self.model._meta.get_field(self.error_field)
+        if not isinstance(field, models.Field) or not field.column:
+            raise TypeError(
+                f"{self.model.__name__}.{self.error_field} has no database column"
+            )
         column = connection.ops.quote_name(field.column)
         if isinstance(field, models.JSONField):
             return f"{column} = {column} || %s::jsonb", json.dumps([ORPHAN_ERROR])
@@ -64,6 +80,7 @@ class OrphanSpec:
 ORPHAN_SPECS = (
     OrphanSpec(ScanJob, (ScanJob.STATUS_RUNNING,), "errors"),
     OrphanSpec(DownloadJob, (DownloadJob.STATUS_RUNNING,), "errors"),
+    OrphanSpec(MetadataBatch, (MetadataBatch.STATUS_QUEUING,), "error"),
     OrphanSpec(MetadataJob, (MetadataJob.STATUS_RUNNING,), "error"),
     OrphanSpec(SystemMetadataJob, (SystemMetadataJob.STATUS_RUNNING,), "error"),
     OrphanSpec(SendJob, (SendJob.STATUS_TESTING, SendJob.STATUS_RUNNING), "error"),
@@ -87,6 +104,9 @@ def mark_orphaned_jobs() -> int:
     alive for up to LIVE_WORKER_WINDOW; the periodic `cleanup_orphaned_jobs`
     task catches it.
 
+    Also transitions dead ``'doing'`` rows in ``procrastinate_jobs`` to
+    ``'failed'`` so crashed workers do not leave phantom in-progress rows.
+
     Records without a task_id are left alone. `enqueue_job` saves the task ID
     in the transaction that publishes the task, so a worker never runs a
     record without one; such a record is driven inline (an upload resolved by
@@ -97,7 +117,7 @@ def mark_orphaned_jobs() -> int:
     against a stale snapshot and falsely failed.
 
     Returns:
-        Number of records marked FAILED.
+        Number of application job records marked FAILED.
     """
     cleaned = 0
     now = timezone.now()
@@ -106,6 +126,13 @@ def mark_orphaned_jobs() -> int:
             for spec in ORPHAN_SPECS:
                 set_error, error_param = spec.set_error_sql()
                 statuses = ", ".join(["%s"] * len(spec.active_statuses))
+                params: list[Any] = [
+                    getattr(spec.model, "STATUS_FAILED"),
+                    now,
+                    error_param,
+                    *spec.active_statuses,
+                    LIVE_WORKER_WINDOW,
+                ]
                 cursor.execute(
                     f"UPDATE {connection.ops.quote_name(spec.model._meta.db_table)} "
                     f"SET status = %s, completed_at = %s, {set_error} "
@@ -115,13 +142,7 @@ def mark_orphaned_jobs() -> int:
                     "    SELECT j.id::text FROM procrastinate_jobs j"
                     "    WHERE j.status = 'todo'"
                     f"      OR (j.status = 'doing' AND {HAS_LIVE_WORKER_SQL}))",
-                    [
-                        spec.model.STATUS_FAILED,
-                        now,
-                        error_param,
-                        *spec.active_statuses,
-                        LIVE_WORKER_WINDOW,
-                    ],
+                    params,
                 )
                 count = cursor.rowcount
                 if count:
@@ -129,7 +150,20 @@ def mark_orphaned_jobs() -> int:
                         f"Marked {count} orphaned {spec.model.__name__}(s) as FAILED"
                     )
                 cleaned += count
-    except DatabaseError:
-        logger.debug("Skipping orphan cleanup - tables not yet created")
-        return 0
+
+            procrastinate_params: list[Any] = [LIVE_WORKER_WINDOW]
+            cursor.execute(
+                "UPDATE procrastinate_jobs AS j SET status = 'failed' "
+                f"WHERE j.status = 'doing' AND NOT {HAS_LIVE_WORKER_SQL}",
+                procrastinate_params,
+            )
+            if cursor.rowcount:
+                logger.info(
+                    f"Marked {cursor.rowcount} orphaned Procrastinate job(s) as failed"
+                )
+    except ProgrammingError as exc:
+        if _is_missing_table_error(exc):
+            logger.debug("Skipping orphan cleanup - tables not yet created")
+            return 0
+        raise
     return cleaned

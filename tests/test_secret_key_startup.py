@@ -185,24 +185,6 @@ prepare_runtime_secret()
     assert stat.S_IMODE(secret_file.stat().st_mode) == 0o640
 
 
-def test_bootstrap_environment_key_does_not_require_data_directory(tmp_path):
-    occupied = tmp_path / "file"
-    occupied.write_text("unchanged")
-    env = _environment(occupied)
-    env["DJANGO_SECRET_KEY"] = "explicit-environment-key"
-    result = _settings_process(
-        env,
-        """
-import os
-os.geteuid = lambda: 0
-from romhoard.bootstrap import prepare_runtime_secret
-prepare_runtime_secret()
-""",
-    )
-    assert result.returncode == 0, result.stderr
-    assert occupied.read_text() == "unchanged"
-
-
 @pytest.mark.parametrize("mode", [0o600, 0o644])
 def test_existing_key_on_read_only_storage_survives_bootstrap(tmp_path, mode):
     key = tmp_path / ".secret_key"
@@ -272,3 +254,209 @@ def test_entrypoint_prepares_secret_before_application_commands(tmp_path, mode):
     )
     assert result.returncode == 0, result.stderr
     assert log.read_text().splitlines()[0] == "python -m romhoard.bootstrap"
+
+
+def test_bootstrap_calls_get_secret_key_once(tmp_path):
+    secret_file = tmp_path / ".secret_key"
+    secret_file.write_text("existing-key")
+    code = """
+from pathlib import Path
+orig_read_text = Path.read_text
+reads = 0
+def counting_read_text(self, *args, **kwargs):
+    global reads
+    if self.name == '.secret_key':
+        reads += 1
+    return orig_read_text(self, *args, **kwargs)
+Path.read_text = counting_read_text
+from romhoard.bootstrap import prepare_runtime_secret
+prepare_runtime_secret()
+print(reads)
+"""
+    result = _settings_process(_environment(tmp_path), code)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1"
+
+
+def test_bootstrap_environment_key_prepares_data_dir_ownership(tmp_path):
+    data_dir = tmp_path / "fresh-data"
+    env = _environment(data_dir)
+    env["DJANGO_SECRET_KEY"] = "explicit-environment-key"
+    code = """
+import os, pwd
+from types import SimpleNamespace
+chowned = []
+pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=1234, pw_gid=5678)
+os.geteuid = lambda: 0
+os.chown = lambda path, uid, gid: chowned.append((str(path), uid, gid))
+from romhoard.bootstrap import prepare_runtime_secret
+prepare_runtime_secret()
+print(chowned)
+"""
+    result = _settings_process(env, code)
+    assert result.returncode == 0, result.stderr
+    assert data_dir.is_dir()
+    assert not (data_dir / ".secret_key").exists()
+    assert f"('{data_dir}', 1234, 5678)" in result.stdout
+
+
+def test_bootstrap_environment_key_tolerates_read_only_data_dir(tmp_path):
+    data_dir = tmp_path / "ro-data"
+    data_dir.mkdir()
+    env = _environment(data_dir)
+    env["DJANGO_SECRET_KEY"] = "explicit-environment-key"
+    code = """
+import errno, os, pwd
+from types import SimpleNamespace
+pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+os.geteuid = lambda: 0
+def read_only(*args, **kwargs):
+    raise OSError(errno.EROFS, 'Read-only filesystem')
+os.chown = read_only
+from romhoard.bootstrap import prepare_runtime_secret
+prepare_runtime_secret()
+"""
+    result = _settings_process(env, code)
+    assert result.returncode == 0, result.stderr
+
+
+def test_bootstrap_environment_key_survives_refused_ownership_change(tmp_path):
+    """NFS root_squash refuses chown; the documented DJANGO_SECRET_KEY workaround works."""
+    data_dir = tmp_path / "nfs-data"
+    data_dir.mkdir()
+    env = _environment(data_dir)
+    env["DJANGO_SECRET_KEY"] = "explicit-environment-key"
+    code = """
+import os, pwd
+from types import SimpleNamespace
+pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid())
+os.geteuid = lambda: 0
+def denied(*args, **kwargs):
+    raise PermissionError(1, 'Operation not permitted')
+os.chown = denied
+from romhoard.bootstrap import prepare_runtime_secret
+prepare_runtime_secret()
+"""
+    result = _settings_process(env, code)
+    assert result.returncode == 0, result.stderr
+    assert "Operation not permitted" in result.stderr
+    assert not (data_dir / ".secret_key").exists()
+
+
+def test_existing_key_still_requires_ownership_unless_read_only(tmp_path):
+    """Without DJANGO_SECRET_KEY only a read-only volume excuses a failed chown."""
+    (tmp_path / ".secret_key").write_text("existing-installation-key")
+    code = """
+import os, pwd
+from types import SimpleNamespace
+pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid())
+os.geteuid = lambda: 0
+def denied(*args, **kwargs):
+    raise PermissionError(1, 'Operation not permitted')
+os.chown = denied
+from romhoard.bootstrap import prepare_runtime_secret
+prepare_runtime_secret()
+"""
+    result = _settings_process(_environment(tmp_path), code)
+    assert result.returncode != 0
+    assert "Operation not permitted" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["all", "web", "worker", "migrate", "shell"])
+def test_entrypoint_drops_privileges_when_running_as_root(tmp_path, mode):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    log = tmp_path / "commands.log"
+    for name in ["python", "gunicorn", "supervisord"]:
+        executable = commands / name
+        executable.write_text(
+            '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$COMMAND_LOG"\n'
+        )
+        executable.chmod(0o755)
+    fake_id = commands / "id"
+    fake_id.write_text("#!/bin/sh\necho 0\n")
+    fake_id.chmod(0o755)
+    fake_setpriv = commands / "setpriv"
+    fake_setpriv.write_text(
+        '#!/bin/sh\nprintf "setpriv %s\\n" "$*" >> "$COMMAND_LOG"\n'
+    )
+    fake_setpriv.chmod(0o755)
+
+    env = _environment(tmp_path / "unused-data")
+    env["PATH"] = f"{commands}:{env['PATH']}"
+    env["COMMAND_LOG"] = str(log)
+    result = subprocess.run(
+        ["bash", str(ROOT / "docker/docker-entrypoint.sh"), mode],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text().splitlines()
+    assert lines[0] == "python -m romhoard.bootstrap"
+    priv_prefix = "setpriv --reuid=romhoard --regid=romhoard --init-groups "
+    if mode == "all":
+        assert any(
+            line.startswith(priv_prefix + "python manage.py migrate") for line in lines
+        )
+        assert any(
+            line.startswith(priv_prefix + "python manage.py sync_systems")
+            for line in lines
+        )
+        assert any(
+            line.startswith(priv_prefix + "python manage.py rescan_if_rules_changed")
+            for line in lines
+        )
+        assert any(
+            line.startswith(priv_prefix + "python manage.py sync_presets")
+            for line in lines
+        )
+        assert lines[-1].startswith("supervisord ")
+    elif mode == "web":
+        assert any(line.startswith(priv_prefix + "gunicorn ") for line in lines)
+    elif mode == "worker":
+        assert any(
+            line.startswith(priv_prefix + "python manage.py worker") for line in lines
+        )
+    elif mode == "migrate":
+        assert any(
+            line.startswith(priv_prefix + "python manage.py migrate") for line in lines
+        )
+    elif mode == "shell":
+        assert any(
+            line.startswith(priv_prefix + "python manage.py shell") for line in lines
+        )
+
+
+def test_entrypoint_wait_for_db_logs_connection_errors(tmp_path):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    counter_file = tmp_path / "db_attempts"
+    fake_python = commands / "python"
+    fake_python.write_text(
+        f"""#!/bin/sh
+if [ "$1" = "-c" ]; then
+    if [ ! -f "{counter_file}" ]; then
+        echo 1 > "{counter_file}"
+        echo "connection refused: simulated db error" >&2
+        exit 1
+    fi
+fi
+exit 0
+"""
+    )
+    fake_python.chmod(0o755)
+    env = _environment(tmp_path / "unused-data")
+    env["PATH"] = f"{commands}:{env['PATH']}"
+    result = subprocess.run(
+        ["bash", str(ROOT / "docker/docker-entrypoint.sh"), "migrate"],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "connection refused: simulated db error" in result.stderr

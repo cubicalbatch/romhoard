@@ -3,6 +3,8 @@
 from django.test import TestCase
 from pathlib import Path
 
+import pytest
+
 from library.download import (
     create_romset_bundle,
     get_rom_file,
@@ -359,31 +361,41 @@ class TestDownloadViewsWithMode(TestCase):
         self.assertIn(Path(rom.archive_path).name, response["Content-Disposition"])
 
     def test_download_rom_extract_mode(self):
-        """Test downloading ROM with extract mode."""
-        from django.test import RequestFactory
-        from library.views import download_rom
+        """Extracting a ROM of an expanded archive serves its own file."""
+        from django.urls import reverse
 
-        # Find a single-ROM archive to test
-        archived_roms = ROM.objects.exclude(archive_path="")
-        rom = None
-        for r in archived_roms:
-            count = ROM.objects.filter(archive_path=r.archive_path).count()
-            if count == 1:
-                rom = r
-                break
+        rom = ROM.objects.get(path_in_archive="Zelda.z64")
 
-        if not rom:
-            self.skipTest("No single-ROM archive found in fixtures")
-
-        factory = RequestFactory()
-        request = factory.get("/download/rom/?mode=extract")
-
-        response = download_rom(request, rom.pk)
+        response = self.client.get(
+            reverse("library:download_rom", args=[rom.pk]) + "?mode=extract"
+        )
 
         self.assertEqual(response.status_code, 200)
-        # For extract mode, should get the extracted ROM filename
-        expected_filename = Path(rom.path_in_archive).name
-        self.assertIn(expected_filename, response["Content-Disposition"])
+        self.assertIn('filename="Zelda.z64"', response["Content-Disposition"])
+        self.assertTrue(b"".join(response.streaming_content))  # Closes it
+
+    def test_extracting_a_multi_file_rom_serves_all_its_files(self):
+        """A ROM standing for a two-disc archive extracts to a ZIP of both."""
+        import io
+        import zipfile
+
+        from django.urls import reverse
+
+        rom = ROM.objects.get(file_name="Final Fantasy VII (USA).zip")
+
+        response = self.client.get(
+            reverse("library:download_rom", args=[rom.pk]) + "?mode=extract"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            'filename="Final Fantasy VII (USA).zip"', response["Content-Disposition"]
+        )
+        with zipfile.ZipFile(io.BytesIO(b"".join(response.streaming_content))) as zf:
+            self.assertEqual(
+                sorted(zf.namelist()),
+                ["Final Fantasy VII (Disc 1).bin", "Final Fantasy VII (Disc 2).bin"],
+            )
 
 
 class TestRomsetDownloadPickerReleaseTags(TestCase):
@@ -429,8 +441,145 @@ class TestRomsetDownloadPickerReleaseTags(TestCase):
         self.assertIn("Verified good dump", content)
         self.assertIn('title="Verified good dump"', content)
         self.assertIn("mystery-tag", content)
-        self.assertIn(
-            '<span class="retro-badge">mystery-tag</span>', content
-        )
+        self.assertIn('<span class="retro-badge">mystery-tag</span>', content)
         self.assertNotIn("2 trainers added", content)
         self.assertNotIn("trained.bin", content)
+
+
+class TestCreateRomsetBundleNamingAndCollisions(TestCase):
+    """Tests for disc naming, compound extensions, and ZIP collision deduplication."""
+
+    def setUp(self):
+        import tempfile
+        from library.models import System
+
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.tmp_path = Path(self.tmpdir.name)
+        self.system = System.objects.create(
+            name="PS1",
+            slug="ps1-dl-test",
+            extensions=[".chd", ".p8.png"],
+            folder_names=["PS1"],
+        )
+        self.game = Game.objects.create(name="Final Fantasy VII", system=self.system)
+
+    def test_does_not_duplicate_disc_label_when_already_present(self):
+        import zipfile
+
+        rom_set = ROMSet.objects.create(game=self.game, region="USA")
+        d1 = self.tmp_path / "FF7 (USA) (Disc 1).chd"
+        d2 = self.tmp_path / "FF7 (USA).chd"
+        d1.write_bytes(b"disc1")
+        d2.write_bytes(b"disc2")
+        ROM.objects.create(
+            rom_set=rom_set,
+            file_path=str(d1),
+            file_name=d1.name,
+            file_size=5,
+            disc=1,
+        )
+        ROM.objects.create(
+            rom_set=rom_set,
+            file_path=str(d2),
+            file_name=d2.name,
+            file_size=5,
+            disc=2,
+        )
+
+        zip_path, _ = create_romset_bundle(rom_set)
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+            assert "FF7 (USA) (Disc 1).chd" in names
+            assert "FF7 (USA) (Disc 1) (Disc 1).chd" not in names
+            assert "FF7 (USA) (Disc 2).chd" in names
+        finally:
+            Path(zip_path).unlink(missing_ok=True)
+
+    def test_preserves_compound_extension_when_appending_disc(self):
+        import zipfile
+
+        rom_set = ROMSet.objects.create(game=self.game, region="World")
+        cart = self.tmp_path / "Adventure.p8.png"
+        cart.write_bytes(b"pico8")
+        ROM.objects.create(
+            rom_set=rom_set,
+            file_path=str(cart),
+            file_name=cart.name,
+            file_size=5,
+            disc=1,
+        )
+
+        zip_path, _ = create_romset_bundle(rom_set)
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                assert zf.namelist() == ["Adventure (Disc 1).p8.png"]
+        finally:
+            Path(zip_path).unlink(missing_ok=True)
+
+    def test_deduplicates_colliding_zip_member_paths(self):
+        import warnings
+        import zipfile
+
+        rom_set = ROMSet.objects.create(game=self.game, region="USA")
+        dir_a = self.tmp_path / "a"
+        dir_b = self.tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        f1 = dir_a / "game.chd"
+        f2 = dir_b / "game.chd"
+        f1.write_bytes(b"first")
+        f2.write_bytes(b"second")
+        ROM.objects.create(
+            rom_set=rom_set, file_path=str(f1), file_name="game.chd", file_size=5
+        )
+        ROM.objects.create(
+            rom_set=rom_set, file_path=str(f2), file_name="game.chd", file_size=6
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            zip_path, _ = create_romset_bundle(rom_set)
+        try:
+            dup_warnings = [w for w in caught if "Duplicate name" in str(w.message)]
+            assert dup_warnings == []
+            with zipfile.ZipFile(zip_path) as zf:
+                names = zf.namelist()
+                assert len(names) == 2
+                assert len(set(names)) == 2
+                assert {zf.read(n) for n in names} == {b"first", b"second"}
+        finally:
+            Path(zip_path).unlink(missing_ok=True)
+
+
+@pytest.fixture
+def system_tmp(tmp_path, monkeypatch) -> Path:
+    """An empty system temp folder that sync downloads write into."""
+    import tempfile
+
+    folder = tmp_path / "system-tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("url_suffix", ["?mode=extract", ""])
+@pytest.mark.parametrize("case", ["disc", "single"])
+def test_sync_downloads_leave_no_temp_files(
+    client, system_tmp, tmp_path, case, url_suffix
+):
+    """A download with no job removes what it extracted once it is sent."""
+    from django.urls import reverse
+
+    from library.tests.test_bundle_references import scan_whole_archive_game
+
+    game, _ = scan_whole_archive_game(tmp_path, case)
+    rom = ROM.objects.get(rom_set__game=game)
+
+    response = client.get(reverse("library:download_rom", args=[rom.pk]) + url_suffix)
+    assert response.status_code == 200
+    assert b"".join(response.streaming_content)  # Sending it closes it
+
+    assert list(system_tmp.iterdir()) == []

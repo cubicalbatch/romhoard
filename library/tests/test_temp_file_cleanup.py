@@ -113,11 +113,11 @@ def test_bundle_of_killed_worker_is_found_and_deleted(bundle_dir, game):
     job = download_job(game_ids=[game.pk], task_id="t1")
     rom = ROM.objects.get()
 
-    def killed_after_first_file(_game):
+    def killed_after_first_file(*_args):
         yield rom.file_name, rom.file_path
         raise WorkerKilled
 
-    with patch("library.multidownload.iter_game_files", killed_after_first_file):
+    with patch("library.multidownload.iter_romset_files", killed_after_first_file):
         with pytest.raises(WorkerKilled):
             tasks.create_download_bundle.func(job.pk)
 
@@ -265,6 +265,75 @@ def test_abandoned_upload_is_failed_and_its_files_removed(upload_dir):
     assert active_dir.exists()
 
 
+def test_upload_awaiting_input_expires_after_a_week(upload_dir):
+    """Files nobody assigns a system to must not fill the disk forever."""
+    now = timezone.now()
+
+    def awaiting(age: timedelta) -> tuple[UploadJob, Path]:
+        job = UploadJob.objects.create(
+            status=UploadJob.STATUS_AWAITING_INPUT,
+            unidentified_files=[{"temp_path": "/tmp/x.bin", "filename": "x.bin"}],
+            errors=["other.zip: bad CRC"],
+        )
+        UploadJob.objects.filter(pk=job.pk).update(updated_at=now - age)
+        return job, upload_job_dir(upload_dir, job)
+
+    expired, expired_dir = awaiting(timedelta(days=7, minutes=1))
+    waiting, waiting_dir = awaiting(timedelta(days=6, hours=23))
+
+    tasks.cleanup_upload_temp_dirs.func(0)
+
+    expired.refresh_from_db()
+    assert expired.status == UploadJob.STATUS_FAILED
+    assert expired.completed_at is not None
+    assert expired.unidentified_files == []
+    assert expired.errors[0] == "other.zip: bad CRC"
+    assert "7 days" in expired.errors[1]
+    assert not expired_dir.exists()
+    waiting.refresh_from_db()
+    assert waiting.status == UploadJob.STATUS_AWAITING_INPUT
+    assert len(waiting.unidentified_files) == 1
+    assert waiting_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("task_id", "silent_for", "failed"),
+    [
+        ("", timedelta(hours=25), True),  # web request died mid-import
+        ("", timedelta(minutes=10), False),  # still importing
+        # One huge copy to a slow NAS saves no progress for hours
+        ("", timedelta(hours=2), False),
+        ("42", timedelta(hours=25), False),  # a worker's job: orphan sweep's
+    ],
+)
+def test_interrupted_inline_import_is_failed(upload_dir, task_id, silent_for, failed):
+    job = UploadJob.objects.create(
+        status=UploadJob.STATUS_PROCESSING, task_id=task_id, games_added=1
+    )
+    UploadJob.objects.filter(pk=job.pk).update(updated_at=timezone.now() - silent_for)
+    folder = upload_job_dir(upload_dir, job)
+
+    tasks.cleanup_upload_temp_dirs.func(0)
+
+    job.refresh_from_db()
+    expected = UploadJob.STATUS_FAILED if failed else UploadJob.STATUS_PROCESSING
+    assert job.status == expected
+    assert folder.exists() is not failed
+    if failed:
+        assert "interrupted" in job.errors[0].lower()
+        assert job.completed_at is not None
+
+
+def test_sweep_ignores_non_ascii_digit_directories(upload_dir):
+    """'\u00b2'.isdigit() is true, but int('\u00b2') raises."""
+    foreign = upload_dir / "\u00b2"
+    foreign.mkdir(parents=True)
+
+    tasks.cleanup_upload_temp_dirs.func(0)
+
+    assert foreign.exists()
+
+
 def test_sweep_removes_dirs_only_of_finished_or_deleted_uploads(upload_dir):
     def job_dir(status: str) -> Path:
         return upload_job_dir(upload_dir, UploadJob.objects.create(status=status))
@@ -313,7 +382,7 @@ def test_failed_extraction_leaves_no_temp_file(
     with patch(
         "library.upload.ensure_destination_dir", side_effect=OSError("disk full")
     ):
-        result = tasks._process_extracted_rom(str(archive), member, system)
+        result = tasks._import_archive_member(str(archive), member, system)
 
     assert result["success"] is False
     assert list(system_tmp.iterdir()) == []
@@ -374,3 +443,88 @@ def test_old_cover_jobs_are_deleted_without_rescheduling():
     assert remaining == {recent.pk, old_running.pk}
     assert old.pk not in remaining and old_failed.pk not in remaining
     assert procrastinate_job_count() == 0
+
+
+class TestStaleUploadStagingFiles:
+    """A worker killed mid-copy leaves a hidden .part file in a system folder."""
+
+    PART = ".romhoard-upload-abc123.part"
+
+    @pytest.fixture
+    def library(self, tmp_path, system) -> Path:
+        from library.models import Setting
+
+        root = tmp_path / "library"
+        (root / system.slug).mkdir(parents=True)
+        Setting.set("library_root", str(root))
+        return root
+
+    @pytest.fixture
+    def failed_upload(self) -> UploadJob:
+        """The killed import's job, failed by the orphan sweep."""
+        return UploadJob.objects.create(
+            status=UploadJob.STATUS_FAILED, completed_at=timezone.now()
+        )
+
+    @pytest.fixture
+    def any_age(self, monkeypatch):
+        """Count every staging file as stale (a test cannot age a ctime)."""
+        monkeypatch.setattr("library.upload.STALE_UPLOAD_PART_AGE", timedelta(0))
+
+    def test_stale_part_in_a_system_folder_is_removed(
+        self, library, system, upload_dir, failed_upload, any_age
+    ):
+        stale = library / system.slug / self.PART
+        stale.write_bytes(b"half a rom")
+        kept = [
+            library / system.slug / "Game (USA).rom",
+            library / system.slug / "sub" / self.PART,  # uploads write one level
+            library / self.PART,  # not a system folder
+            library / system.slug / ".romhoard-upload-x.tmp",
+        ]
+        for path in kept:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"keep")
+
+        tasks.cleanup_upload_temp_dirs.func(0)
+
+        assert not stale.exists()
+        assert all(path.exists() for path in kept)
+
+    def test_recent_part_is_kept(self, library, system, upload_dir, failed_upload):
+        """A slow copy to a NAS keeps writing its file."""
+        part = library / system.slug / self.PART
+        part.write_bytes(b"copy in progress")
+
+        tasks.cleanup_upload_temp_dirs.func(0)
+
+        assert part.exists()
+
+    def test_folders_are_not_listed_while_an_upload_imports(
+        self, library, system, upload_dir, failed_upload, any_age
+    ):
+        UploadJob.objects.create(status=UploadJob.STATUS_PROCESSING, task_id="7")
+        part = library / system.slug / self.PART
+        part.write_bytes(b"being renamed into place")
+
+        tasks.cleanup_upload_temp_dirs.func(0)
+
+        assert part.exists()
+
+    def test_folders_are_not_listed_without_a_recent_failed_upload(
+        self, library, system, upload_dir, any_age
+    ):
+        """Only a killed import leaves one; a NAS is not woken every half hour."""
+        UploadJob.objects.create(
+            status=UploadJob.STATUS_FAILED,
+            completed_at=timezone.now() - timedelta(days=8),
+        )
+        UploadJob.objects.create(
+            status=UploadJob.STATUS_COMPLETED, completed_at=timezone.now()
+        )
+        part = library / system.slug / self.PART
+        part.write_bytes(b"old")
+
+        tasks.cleanup_upload_temp_dirs.func(0)
+
+        assert part.exists()

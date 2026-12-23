@@ -34,7 +34,7 @@
       "gg": {
         "folder": "GG"
       },
-      "psx": {
+      "ps1": {
         "folder": "PS"
       },
       "n64": {
@@ -49,26 +49,20 @@
       "arcade": {
         "folder": "ARCADE"
       },
-      "fbneo": {
-        "folder": "FBNEO"
-      },
       "neogeo": {
         "folder": "NEOGEO"
       },
-      "neogeocd": {
+      "neocd": {
         "folder": "NEOCD"
       },
-      "atari2600": {
+      "2600": {
         "folder": "ATARI"
       },
-      "atari5200": {
+      "5200": {
         "folder": "FIFTYTWOHUNDRED"
       },
-      "atari7800": {
+      "7800": {
         "folder": "SEVENTYEIGHTHUNDRED"
-      },
-      "atari800": {
-        "folder": "EIGHTHUNDRED"
       },
       "lynx": {
         "folder": "LYNX"
@@ -76,40 +70,34 @@
       "ngp": {
         "folder": "NGP"
       },
-      "ngpc": {
-        "folder": "NGPC"
-      },
-      "pcengine": {
+      "pce": {
         "folder": "PCE"
       },
-      "pcenginecd": {
+      "pcecd": {
         "folder": "PCECD"
       },
-      "supergrafx": {
+      "sgfx": {
         "folder": "SGFX"
       },
-      "wonderswan": {
+      "ws": {
         "folder": "WS"
-      },
-      "wonderswancolor": {
-        "folder": "WSC"
       },
       "segacd": {
         "folder": "SEGACD"
       },
-      "sega32x": {
+      "32x": {
         "folder": "THIRTYTWOX"
       },
       "dreamcast": {
         "folder": "DC"
       },
-      "virtualboy": {
+      "vb": {
         "folder": "VB"
       },
       "coleco": {
         "folder": "COLECO"
       },
-      "intellivision": {
+      "intv": {
         "folder": "INTELLIVISION"
       },
       "vectrex": {
@@ -133,7 +121,7 @@
       "gameandwatch": {
         "folder": "GW"
       },
-      "amstradcpc": {
+      "cpc": {
         "folder": "CPC"
       },
       "c64": {
@@ -145,7 +133,7 @@
       "atarist": {
         "folder": "ATARIST"
       },
-      "zxspectrum": {
+      "spectrum": {
         "folder": "ZXS"
       },
       "sgb": {
@@ -163,11 +151,8 @@
       "pico8": {
         "folder": "PICO8"
       },
-      "segasgone": {
+      "sg1000": {
         "folder": "SEGASGONE"
-      },
-      "x68000": {
-        "folder": "X68000"
       },
       "vic20": {
         "folder": "VIC20"
@@ -184,38 +169,14 @@
       "megaduck": {
         "folder": "MEGADUCK"
       },
-      "fairchild": {
+      "channelf": {
         "folder": "FAIRCHILD"
       },
-      "videopac": {
-        "folder": "VIDEOPAC"
-      },
-      "odyssey": {
+      "odyssey2": {
         "folder": "ODYSSEY"
       },
       "arduboy": {
         "folder": "ARDUBOY"
-      },
-      "chai": {
-        "folder": "CHAI"
-      },
-      "fake08": {
-        "folder": "FAKE08"
-      },
-      "mame2003plus": {
-        "folder": "MAME2003PLUS"
-      },
-      "msu1": {
-        "folder": "MSU1"
-      },
-      "msumd": {
-        "folder": "MSUMD"
-      },
-      "openbor": {
-        "folder": "OPENBOR"
-      },
-      "snesalt": {
-        "folder": "SNES"
       },
       "tic80": {
         "folder": "TIC"

@@ -1,19 +1,23 @@
 """Background tasks using Procrastinate task queue."""
 
 import logging
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from django.db import transaction
-from django.db.models import Count, OuterRef, Q, Subquery
+from django.db import DatabaseError, IntegrityError, connection, models, transaction
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
 from django.utils import timezone
 from procrastinate import RetryStrategy, job_context
+from procrastinate.job_context import AbortReason
 from procrastinate.contrib.django import app
-from procrastinate.exceptions import JobAborted
+from procrastinate.exceptions import AlreadyEnqueued, JobAborted
 
 if TYPE_CHECKING:
+    from .archive import ArchiveInfo
     from .lookup import LookupResult
+    from .scanner import ArchiveMember
 
 from .metadata.screenscraper import ScreenScraperRateLimited
 from .models import (
@@ -24,6 +28,7 @@ from .models import (
     MetadataBatch,
     MetadataJob,
     ROM,
+    ROMSet,
     ScanJob,
     ScanPath,
     System,
@@ -47,13 +52,176 @@ from .scanner import scan_directory
 
 logger = logging.getLogger(__name__)
 
-# Retry strategy for API calls (metadata fetching)
-# Exponential backoff: 5s, 10s, 20s
+# Retry strategy for API calls (metadata fetching). A job runs at most four
+# times: Procrastinate's attempt counter (0 on the first run) must stay below
+# max_attempts for a retry. Waits are wait + exponential_wait ** (attempts + 1):
+# 7 s, 9 s, 13 s.
 api_retry = RetryStrategy(
     max_attempts=3,
     wait=5,
     exponential_wait=2,
 )
+
+# Job models whose task can be retried or rescheduled after a ScreenScraper pause
+RetryableJob = MetadataJob | SystemMetadataJob
+
+
+def _user_cancelled(context: job_context.JobContext) -> bool:
+    """Whether the user asked to abort this job (a worker shutdown is no cancel)."""
+    return context.should_abort() and context.abort_reason() is not AbortReason.SHUTDOWN
+
+
+def _will_retry(context: job_context.JobContext, error: BaseException) -> bool:
+    """Whether Procrastinate runs this job again after ``error`` ends the run.
+
+    Mirrors procrastinate's worker: an aborted job is retried only when the
+    worker shuts down, and a job whose abort the user requested is failed
+    instead of retried (procrastinate_retry_job). Otherwise the retry
+    strategy decides from the job's attempt counter.
+    """
+    if _user_cancelled(context):
+        return False
+    if isinstance(error, JobAborted) and not context.should_abort():
+        return False
+    return api_retry.get_retry_exception(error, context.job) is not None
+
+
+def _finish_job(job: models.Model, status: str, **fields) -> None:
+    """Store a job's final status and results; a user's cancel keeps its status.
+
+    Conditional updates also never resurrect a job deleted meanwhile (a
+    metadata job goes with its game).
+    """
+    records = type(job).objects.filter(pk=job.pk)
+    if fields:
+        records.update(**fields)
+    records.exclude(status=getattr(job, "STATUS_CANCELLED")).update(
+        status=status, completed_at=timezone.now()
+    )
+
+
+def _cancel_job(job: models.Model) -> None:
+    """Mark a job cancelled."""
+    type(job).objects.filter(pk=job.pk).update(
+        status=getattr(job, "STATUS_CANCELLED"), completed_at=timezone.now()
+    )
+
+
+def _locked_job_cancelled(
+    context: job_context.JobContext, job: RetryableJob
+) -> bool | None:
+    """Lock a job (and its batch first) and tell whether it was cancelled.
+
+    Must run in a transaction. A cancel view changing the batch or the job
+    waits for the caller's commit, so it sees the status set meanwhile.
+
+    Returns:
+        None when the job no longer exists (deleted with its game), else
+        whether the user cancelled the job, or the batch it belongs to.
+    """
+    batch_id = getattr(job, "batch_id", None)
+    batch = (
+        MetadataBatch.objects.select_for_update().filter(pk=batch_id).first()
+        if batch_id
+        else None
+    )
+    current = type(job).objects.select_for_update().filter(pk=job.pk).first()
+    if current is None:
+        return None
+    return (
+        _user_cancelled(context)
+        or current.status == job.STATUS_CANCELLED
+        or (batch is not None and batch.status == MetadataBatch.STATUS_CANCELLED)
+    )
+
+
+def _requeue_job(
+    context: job_context.JobContext,
+    job: RetryableJob,
+    error: str = "",
+    reschedule: Callable[[], object] | None = None,
+) -> str:
+    """Return a running job to PENDING for a later run, unless it was cancelled.
+
+    Args:
+        context: Worker context of the run
+        job: The job
+        error: Why the run ended, shown until the next run starts
+        reschedule: Publishes the later run in the same transaction; None
+            when Procrastinate itself retries the job
+
+    Returns:
+        The status stored: PENDING or CANCELLED, or "" when the job is gone.
+    """
+    with transaction.atomic():
+        cancelled = _locked_job_cancelled(context, job)
+        if cancelled is None:
+            return ""
+        if cancelled:
+            _cancel_job(job)
+            return job.STATUS_CANCELLED
+        type(job).objects.filter(pk=job.pk).update(
+            status=job.STATUS_PENDING, started_at=None, error=error
+        )
+        if reschedule is not None:
+            reschedule()
+    return job.STATUS_PENDING
+
+
+def _record_ended_run(
+    context: job_context.JobContext,
+    job: RetryableJob,
+    error: BaseException,
+    cancelled: bool = False,
+) -> str:
+    """Record a run that ``error`` ended (JobAborted for a cancel or shutdown).
+
+    Returns:
+        The status stored: PENDING when Procrastinate retries the job,
+        CANCELLED for a cancel, otherwise FAILED; "" when the job is gone.
+    """
+    if _will_retry(context, error):
+        return _requeue_job(context, job, error=str(error))
+    if not type(job).objects.filter(pk=job.pk).exists():
+        return ""
+    if cancelled or _user_cancelled(context):
+        _cancel_job(job)
+        return job.STATUS_CANCELLED
+    # A JobAborted nobody asked for: the worker stopped for good
+    message = "Worker stopped" if isinstance(error, JobAborted) else str(error)
+    _finish_job(job, job.STATUS_FAILED, error=message)
+    return job.STATUS_FAILED
+
+
+def _reschedule_after_pause(
+    context: job_context.JobContext,
+    job: RetryableJob,
+    pause: ScreenScraperRateLimited,
+    task,
+    **task_kwargs,
+) -> dict:
+    """Run a job again once a ScreenScraper pause ends, unless it was cancelled.
+
+    Raises:
+        JobAborted: The user cancelled the job; it is now CANCELLED.
+    """
+    delay = max(60, int((pause.retry_after - timezone.now()).total_seconds()))
+    status = _requeue_job(
+        context,
+        job,
+        reschedule=lambda: enqueue_job(
+            job, task.configure(schedule_in={"seconds": delay}), **task_kwargs
+        ),
+    )
+    if status == job.STATUS_CANCELLED:
+        raise JobAborted()
+    if not status:
+        return {"status": "skipped", "reason": "job_deleted"}
+    logger.info(
+        f"Rescheduled {type(job).__name__} {job.pk} for {pause.retry_after} "
+        f"(in {delay}s) due to rate limiting"
+    )
+    return {"status": "rescheduled", "retry_after": pause.retry_after.isoformat()}
 
 
 def metadata_skip_reason(game: Game) -> str | None:
@@ -96,21 +264,15 @@ def queue_game_metadata(game: Game) -> bool:
         logger.debug(f"Skip metadata queue for {game}: {reason}")
         return False
 
-    # Create job without a batch (standalone auto-queued job)
-    job = MetadataJob.objects.create(
-        task_id=None,
-        batch=None,
-        game=game,
-    )
-
-    # Enqueue the actual metadata fetch task
-    # Use PRIORITY_BULK so scans take precedence over auto-queued metadata
-    # Note: run_metadata_job_for_game is defined later in this file
-    enqueue_job(
-        job,
-        run_metadata_job_for_game.configure(priority=PRIORITY_BULK),
-        metadata_job_id=job.pk,
-    )
+    # A standalone job (no batch), published with its task or not at all.
+    # PRIORITY_BULK lets scans take precedence over auto-queued metadata.
+    with transaction.atomic():
+        job = MetadataJob.objects.create(task_id=None, batch=None, game=game)
+        enqueue_job(
+            job,
+            run_metadata_job_for_game.configure(priority=PRIORITY_BULK),
+            metadata_job_id=job.pk,
+        )
 
     logger.info(f"Auto-queued metadata fetch for {game} (job {job.pk})")
     return True
@@ -118,11 +280,21 @@ def queue_game_metadata(game: Game) -> bool:
 
 @app.task(queue=QUEUE_BACKGROUND, pass_context=True)
 def run_scan(context: job_context.JobContext, scan_job_id: int) -> dict:
-    """Background task to scan a ROM directory."""
+    """Background task to scan a ROM directory.
+
+    A scan the user cancelled keeps that status, even when it finishes before
+    noticing the cancel.
+    """
     scan_job = ScanJob.objects.get(pk=scan_job_id)
-    scan_job.status = ScanJob.STATUS_RUNNING
-    scan_job.scan_started_at = timezone.now()
-    scan_job.save()
+    if (
+        context.should_abort()
+        or scan_job.status == ScanJob.STATUS_CANCELLED
+        or not ScanJob.objects.filter(pk=scan_job_id)
+        .exclude(status=ScanJob.STATUS_CANCELLED)
+        .update(status=ScanJob.STATUS_RUNNING, scan_started_at=timezone.now())
+    ):
+        _finish_job(scan_job, ScanJob.STATUS_CANCELLED)
+        raise JobAborted()
 
     # Create a callback function that updates ScanJob in the database
     # and checks for abort requests
@@ -146,51 +318,43 @@ def run_scan(context: job_context.JobContext, scan_job_id: int) -> dict:
             fetch_metadata=scan_job.fetch_metadata,
         )
 
-        scan_job.refresh_from_db()
-        scan_job.status = ScanJob.STATUS_COMPLETED
-        scan_job.added = result.get("added", 0)
-        scan_job.skipped = result.get("skipped", 0)
-        scan_job.deleted_roms = result.get("deleted_roms", 0)
-        scan_job.images_added = result.get("images_added", 0)
-        scan_job.images_skipped = result.get("images_skipped", 0)
-        scan_job.metadata_queued = result.get("metadata_queued", 0)
-        scan_job.errors = result.get("errors", [])
-        scan_job.completed_at = timezone.now()
-        scan_job.save()
+        _finish_job(
+            scan_job,
+            ScanJob.STATUS_COMPLETED,
+            added=result.get("added", 0),
+            skipped=result.get("skipped", 0),
+            deleted_roms=result.get("deleted_roms", 0),
+            images_added=result.get("images_added", 0),
+            images_skipped=result.get("images_skipped", 0),
+            metadata_queued=result.get("metadata_queued", 0),
+            errors=result.get("errors", []),
+        )
 
         # Save/update the scanned path for future rescans
         scan_path, _ = ScanPath.objects.get_or_create(path=scan_job.path)
         scan_path.last_scanned = timezone.now()
         scan_path.use_hasheous = scan_job.use_hasheous
         scan_path.fetch_metadata = scan_job.fetch_metadata
-        scan_path.save()
+        scan_path.save(update_fields=["last_scanned", "use_hasheous", "fetch_metadata"])
 
         # Auto-fetch system icons if any are missing
-        auto_fetch_system_icons.defer()
+        queue_system_icon_fetch()
 
         return result
     except JobAborted:
-        # Task was cancelled - update job status
-        scan_job.refresh_from_db()
-        scan_job.status = ScanJob.STATUS_CANCELLED
-        scan_job.completed_at = timezone.now()
-        scan_job.save()
+        _finish_job(scan_job, ScanJob.STATUS_CANCELLED)
         raise
     except Exception as e:
-        scan_job.refresh_from_db()
-        scan_job.status = ScanJob.STATUS_FAILED
-        scan_job.errors = [str(e)]
-        scan_job.completed_at = timezone.now()
-        scan_job.save()
+        _finish_job(scan_job, ScanJob.STATUS_FAILED, errors=[str(e)])
         raise
 
 
 @app.task(queue=QUEUE_USER_ACTIONS)
 def create_download_bundle(download_job_id: int) -> dict:
-    """Background task to create a multi-game download bundle."""
+    """Background task to create a multi-game or single-ROMSet download bundle."""
     job = DownloadJob.objects.get(pk=download_job_id)
     job.status = DownloadJob.STATUS_RUNNING
-    job.save()
+    job.save(update_fields=["status"])
 
     def update_progress(progress) -> None:
         DownloadJob.objects.filter(pk=download_job_id).update(
@@ -200,10 +364,25 @@ def create_download_bundle(download_job_id: int) -> dict:
         )
 
     try:
-        # Get games from stored IDs
-        games = list(Game.objects.filter(pk__in=job.game_ids))
+        rom_set: ROMSet | None = None
+        if job.rom_set_id:
+            rom_set = (
+                ROMSet.objects.select_related("game", "game__system")
+                .filter(pk=job.rom_set_id)
+                .first()
+            )
+            if rom_set is None:
+                raise ValueError("Selected ROMSet no longer exists")
+            games = [rom_set.game]
+        else:
+            # Get games from stored IDs
+            games = list(
+                Game.objects.filter(pk__in=job.game_ids).select_related(
+                    "system", "default_rom_set"
+                )
+            )
         job.games_total = len(games)
-        job.save()
+        job.save(update_fields=["games_total"])
 
         # Generate bundle name
         bundle_name = job.system_slug
@@ -223,11 +402,12 @@ def create_download_bundle(download_job_id: int) -> dict:
 
         # Create the bundle
         zip_path = get_bundle_path(job.pk)
-        create_multi_game_bundle(
+        progress = create_multi_game_bundle(
             games=games,
             zip_path=zip_path,
             progress_callback=update_progress,
             device_id=job.device_id,
+            rom_set=rom_set,
         )
 
         # Refresh job from database to get updated progress values
@@ -238,11 +418,24 @@ def create_download_bundle(download_job_id: int) -> dict:
         job.file_path = str(zip_path)
         job.file_name = filename
         job.file_size = zip_path.stat().st_size
-        job.games_included = job.games_processed
-        job.games_failed = len(games) - job.games_included
+        job.games_included = progress.games_included
+        job.games_failed = progress.games_failed
+        job.errors = list(progress.missing_files)
         job.completed_at = timezone.now()
         job.expires_at = job.completed_at + BUNDLE_LIFETIME
-        job.save()
+        job.save(
+            update_fields=[
+                "status",
+                "file_path",
+                "file_name",
+                "file_size",
+                "games_included",
+                "games_failed",
+                "errors",
+                "completed_at",
+                "expires_at",
+            ]
+        )
 
         return {
             "games_included": job.games_included,
@@ -253,35 +446,46 @@ def create_download_bundle(download_job_id: int) -> dict:
         job.status = DownloadJob.STATUS_FAILED
         job.errors = [str(e)]
         job.completed_at = timezone.now()
-        job.save()
+        job.save(update_fields=["status", "errors", "completed_at"])
         raise
 
 
 @app.task(queue=QUEUE_USER_ACTIONS, pass_context=True)
 def run_send_upload(context: job_context.JobContext, send_job_id: int) -> dict:
-    """Background task to upload games or specific ROMs to device via FTP/SFTP."""
+    """Background task to upload games or specific ROMs to device via FTP/SFTP.
+
+    Progress (bytes, ROM/image counters and the number of files the send
+    really has, which a disc archive's parts raise above the view's estimate)
+    is stored as it happens; the final and failure updates only add to it, so
+    a cancelled or failed send still shows how far it got. Archived files are
+    extracted into the job's own folder (`get_send_temp_dir`).
+    """
     from devices.models import Device
 
-    from .models import Game, ROM, SendJob
+    from .models import ROM, SendJob
     from .send import SendProgress, send_games_to_device
 
     job = SendJob.objects.get(pk=send_job_id)
-    job.status = SendJob.STATUS_TESTING
-    job.started_at = timezone.now()
-    job.save()
+    jobs = SendJob.objects.filter(pk=send_job_id)
+    jobs.update(status=SendJob.STATUS_TESTING, started_at=timezone.now())
 
     def update_progress(progress: SendProgress) -> None:
         """Update job progress in database and check for abortion."""
         if context.should_abort():
             raise JobAborted()
 
-        SendJob.objects.filter(pk=send_job_id).update(
+        jobs.update(
             files_uploaded=progress.files_uploaded,
             files_skipped=progress.files_skipped,
             files_failed=progress.files_failed,
+            images_uploaded=progress.images_uploaded,
+            images_skipped=progress.images_skipped,
+            images_failed=progress.images_failed,
             current_file=progress.current_file[:255],
             bytes_uploaded=progress.bytes_uploaded,
             bytes_total=progress.bytes_total,
+            # A ROM standing for a disc archive sends each of its files
+            files_total=progress.files_total,
         )
 
     try:
@@ -296,85 +500,88 @@ def run_send_upload(context: job_context.JobContext, send_job_id: int) -> dict:
             )
             games = []
         else:
-            games = list(Game.objects.filter(pk__in=job.game_ids))
+            games = list(
+                Game.objects.filter(pk__in=job.game_ids).select_related("system")
+            )
             roms = None
 
-        job.status = SendJob.STATUS_RUNNING
-        job.save()
+        jobs.update(status=SendJob.STATUS_RUNNING)
 
         uploaded, skipped, failed, image_results = send_games_to_device(
             games=games,
             device=device,
             progress_callback=update_progress,
             roms=roms,
+            job_id=send_job_id,
         )
+        uploaded_images = [r for r in image_results if r.success and not r.skipped]
+        skipped_images = [r for r in image_results if r.skipped]
+        failed_images = [r for r in image_results if not r.success and not r.skipped]
 
-        job.status = SendJob.STATUS_COMPLETED
-
-        # Store ROM results
-        job.uploaded_files = [
-            {
-                "game_id": r.game_id,
-                "filename": r.filename,
-                "remote_path": r.remote_path,
-                "bytes": r.bytes,
-            }
-            for r in uploaded
-        ]
-        job.skipped_files = [
-            {
-                "game_id": r.game_id,
-                "filename": r.filename,
-                "remote_path": r.remote_path,
-                "reason": "same size",
-            }
-            for r in skipped
-        ]
-        job.failed_files = [
-            {
-                "game_id": r.game_id,
-                "filename": r.filename,
-                "remote_path": r.remote_path,
-                "error": r.error,
-            }
-            for r in failed
-        ]
-
-        # Store image results
-        job.uploaded_images = [
-            {
-                "game_id": r.game_id,
-                "rom_filename": r.rom_filename,
-                "remote_path": r.remote_path,
-                "bytes": r.bytes,
-            }
-            for r in image_results
-            if r.success and not r.skipped
-        ]
-        job.skipped_images = [
-            {
-                "game_id": r.game_id,
-                "rom_filename": r.rom_filename,
-                "remote_path": r.remote_path,
-            }
-            for r in image_results
-            if r.skipped
-        ]
-        job.failed_images = [
-            {
-                "game_id": r.game_id,
-                "rom_filename": r.rom_filename,
-                "remote_path": r.remote_path,
-                "error": r.error,
-            }
-            for r in image_results
-            if not r.success and not r.skipped
-        ]
-        job.files_uploaded = len(uploaded)
-        job.files_skipped = len(skipped)
-        job.files_failed = len(failed)
-        job.completed_at = timezone.now()
-        job.save()
+        jobs.update(
+            status=SendJob.STATUS_COMPLETED,
+            uploaded_files=[
+                {
+                    "game_id": r.game_id,
+                    "filename": r.filename,
+                    "remote_path": r.remote_path,
+                    "bytes": r.bytes,
+                }
+                for r in uploaded
+            ],
+            skipped_files=[
+                {
+                    "game_id": r.game_id,
+                    "filename": r.filename,
+                    "remote_path": r.remote_path,
+                    "reason": "same size",
+                }
+                for r in skipped
+            ],
+            failed_files=[
+                {
+                    "game_id": r.game_id,
+                    "filename": r.filename,
+                    "remote_path": r.remote_path,
+                    "error": r.error,
+                }
+                for r in failed
+            ],
+            uploaded_images=[
+                {
+                    "game_id": r.game_id,
+                    "rom_filename": r.rom_filename,
+                    "remote_path": r.remote_path,
+                    "bytes": r.bytes,
+                }
+                for r in uploaded_images
+            ],
+            skipped_images=[
+                {
+                    "game_id": r.game_id,
+                    "rom_filename": r.rom_filename,
+                    "remote_path": r.remote_path,
+                }
+                for r in skipped_images
+            ],
+            failed_images=[
+                {
+                    "game_id": r.game_id,
+                    "rom_filename": r.rom_filename,
+                    "remote_path": r.remote_path,
+                    "error": r.error,
+                }
+                for r in failed_images
+            ],
+            files_uploaded=len(uploaded),
+            files_skipped=len(skipped),
+            files_failed=len(failed),
+            images_uploaded=len(uploaded_images),
+            images_skipped=len(skipped_images),
+            images_failed=len(failed_images),
+            current_file="",
+            completed_at=timezone.now(),
+        )
 
         return {
             "uploaded": len(uploaded),
@@ -382,11 +589,17 @@ def run_send_upload(context: job_context.JobContext, send_job_id: int) -> dict:
             "failed": len(failed),
         }
 
+    except JobAborted:
+        jobs.update(
+            status=SendJob.STATUS_FAILED,
+            error="Cancelled",
+            completed_at=timezone.now(),
+        )
+        raise
     except Exception as e:
-        job.status = SendJob.STATUS_FAILED
-        job.error = str(e)
-        job.completed_at = timezone.now()
-        job.save()
+        jobs.update(
+            status=SendJob.STATUS_FAILED, error=str(e), completed_at=timezone.now()
+        )
         raise
 
 
@@ -413,17 +626,22 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
     batch = MetadataBatch.objects.get(pk=batch_id)
     if batch.status == MetadataBatch.STATUS_CANCELLED:
         return {"jobs_queued": 0, "skipped": "cancelled"}
+    batches = MetadataBatch.objects.filter(pk=batch_id).exclude(
+        status=MetadataBatch.STATUS_CANCELLED
+    )
 
     # Skip if ScreenScraper credentials are not configured
     if not screenscraper_available():
-        batch.status = MetadataBatch.STATUS_COMPLETED
-        batch.completed_at = timezone.now()
-        batch.save()
+        batches.update(
+            status=MetadataBatch.STATUS_COMPLETED, completed_at=timezone.now()
+        )
         return {"jobs_queued": 0, "skipped": "no credentials"}
 
-    # Get games without metadata, filtered by system if specified
-    games = Game.objects.filter(metadata_updated_at__isnull=True).exclude(
-        metadata_jobs__status__in=MetadataJob.ACTIVE_STATUSES
+    # Games without metadata whose system ScreenScraper knows
+    games = (
+        Game.objects.filter(metadata_updated_at__isnull=True)
+        .exclude(system__screenscraper_ids=[])
+        .exclude(metadata_jobs__status__in=MetadataJob.ACTIVE_STATUSES)
     )
     if batch.system_slug:
         games = games.filter(system__slug=batch.system_slug)
@@ -434,22 +652,30 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
         games = games.filter(metadata_match_failed=False)
 
     job_count = 0
-    for game in games:
-        if job_count % BATCH_CANCEL_CHECK_INTERVAL == 0 and _batch_cancelled(batch_id):
-            break
-        job = MetadataJob.objects.create(
-            task_id=None,
-            batch=batch,
-            game=game,
+    try:
+        for game in games:
+            if job_count % BATCH_CANCEL_CHECK_INTERVAL == 0 and _batch_cancelled(
+                batch_id
+            ):
+                break
+            # Bulk priority: scans take precedence over batch metadata. The job
+            # and its task are published together or not at all.
+            with transaction.atomic():
+                job = MetadataJob.objects.create(task_id=None, batch=batch, game=game)
+                enqueue_job(
+                    job,
+                    run_metadata_job_for_game.configure(priority=PRIORITY_BULK),
+                    metadata_job_id=job.pk,
+                )
+            job_count += 1
+    except Exception as e:
+        logger.exception(f"Queueing metadata batch {batch_id} failed")
+        batches.update(
+            status=MetadataBatch.STATUS_FAILED,
+            error=str(e),
+            completed_at=timezone.now(),
         )
-        # Enqueue the actual metadata fetch task with bulk priority
-        # (scans take precedence over batch metadata operations)
-        enqueue_job(
-            job,
-            run_metadata_job_for_game.configure(priority=PRIORITY_BULK),
-            metadata_job_id=job.pk,
-        )
-        job_count += 1
+        raise
 
     # Workers can already have started or finished while we enqueue. Keep
     # their timestamps and a user's cancellation, then check current jobs.
@@ -476,16 +702,18 @@ def queue_metadata_batch(batch_id: int, force_failed: bool = False) -> dict:
 def run_metadata_job_for_game(
     context: job_context.JobContext, metadata_job_id: int
 ) -> dict:
-    """Background task to fetch metadata for a single game."""
-    from .metadata.matcher import (
-        apply_metadata_to_game,
-        download_images_for_game,
-        fetch_metadata_for_game,
-    )
+    """Background task to fetch metadata for a single game.
 
-    try:
-        job = MetadataJob.objects.select_related("batch").get(pk=metadata_job_id)
-    except MetadataJob.DoesNotExist:
+    Status changes never overwrite a user's cancel, and never resurrect a job
+    deleted with its game. A merge during the fetch moves the job to the
+    surviving game, which then receives the metadata. A failed run that
+    Procrastinate retries leaves the job PENDING; only a final outcome
+    completes its batch and may trigger collection covers.
+    """
+    from .metadata.matcher import download_images_for_game, fetch_metadata_for_game
+
+    job = MetadataJob.objects.select_related("batch").filter(pk=metadata_job_id).first()
+    if job is None:
         # Job was deleted with its game or batch. A rescan deleting the game
         # may have removed the last job a batch was waiting for.
         logger.info(f"MetadataJob {metadata_job_id} no longer exists, skipping")
@@ -493,24 +721,24 @@ def run_metadata_job_for_game(
         return {"status": "skipped", "reason": "job_deleted"}
 
     # Check if already cancelled (the job or its whole batch) before starting
-    batch_cancelled = (
+    cancelled = job.status == MetadataJob.STATUS_CANCELLED or (
         job.batch is not None and job.batch.status == MetadataBatch.STATUS_CANCELLED
     )
-    if (
-        context.should_abort()
-        or job.status == MetadataJob.STATUS_CANCELLED
-        or batch_cancelled
-    ):
-        job.status = MetadataJob.STATUS_CANCELLED
-        job.completed_at = timezone.now()
-        job.save()
-        _check_batch_completion(job.batch)
+    if cancelled or context.should_abort():
+        status = _record_ended_run(context, job, JobAborted(), cancelled=cancelled)
+        _after_metadata_run(job, status)
         raise JobAborted()
 
-    # Mark as running
-    job.status = MetadataJob.STATUS_RUNNING
-    job.started_at = timezone.now()
-    job.save()
+    # Mark as running, unless cancelled meanwhile
+    if not (
+        MetadataJob.objects.filter(pk=job.pk)
+        .exclude(status=MetadataJob.STATUS_CANCELLED)
+        .update(status=MetadataJob.STATUS_RUNNING, started_at=timezone.now(), error="")
+    ):
+        _check_batch_completion(job.batch)
+        if MetadataJob.objects.filter(pk=job.pk).exists():
+            raise JobAborted()
+        return {"status": "skipped", "reason": "game_deleted"}
 
     # Update batch started_at if this is the first job
     if job.batch_id:
@@ -522,89 +750,106 @@ def run_metadata_job_for_game(
             pk=job.batch_id, status=MetadataBatch.STATUS_PENDING
         ).update(status=MetadataBatch.STATUS_RUNNING)
 
-    game = Game.objects.filter(pk=job.game_id).first()
-    if game is None:
-        # Game was deleted (user removed entries / scan cleanup) - nothing to do
-        logger.info(
-            f"Game for MetadataJob {metadata_job_id} no longer exists, skipping"
-        )
-        job.delete()
-        _check_batch_completion(job.batch)
-        return {"status": "skipped", "reason": "game_deleted"}
+    game = _metadata_job_game(job.pk)
     try:
-        # Try to match and fetch metadata
-        metadata = fetch_metadata_for_game(game)
+        if game is not None:
+            metadata = fetch_metadata_for_game(game)
+            game, matched = _apply_metadata(job.pk, game, metadata)
+        if game is None:
+            # The game was deleted (user removed it, scan cleanup), its job too
+            logger.info(f"Game of MetadataJob {metadata_job_id} is gone, skipping")
+            _check_batch_completion(job.batch)
+            return {"status": "skipped", "reason": "game_deleted"}
 
-        if metadata:
-            # Apply metadata to game
-            if apply_metadata_to_game(game, metadata):
-                # Refresh job from database in case apply_metadata_to_game triggered
-                # a merge (which updates job.game in the DB but not in memory)
-                job.refresh_from_db()
-                game = Game.objects.filter(pk=job.game_id).first()
-                if game is None:
-                    raise JobAborted()
-
-                job.matched = True
-                # Clear the failed flag if it was set before (e.g., from a force retry)
-                if game.metadata_match_failed:
-                    game.metadata_match_failed = False
-                    game.save(update_fields=["metadata_match_failed"])
-
-                # Download images if media is available
-                media_list = metadata.get("media", [])
-                if media_list:
-                    job.images_downloaded = download_images_for_game(game, media_list)
-        else:
-            # No match found - mark the game as tried and failed
-            game.metadata_match_failed = True
-            game.save(update_fields=["metadata_match_failed"])
-
-        job.status = MetadataJob.STATUS_COMPLETED
-        job.completed_at = timezone.now()
-        job.save()
-
-        return {"matched": job.matched, "images": job.images_downloaded}
-
-    except JobAborted:
-        job.status = MetadataJob.STATUS_CANCELLED
-        job.completed_at = timezone.now()
-        job.save()
-        raise
+        images = 0
+        if matched:
+            Game.objects.filter(pk=game.pk, metadata_match_failed=True).update(
+                metadata_match_failed=False
+            )
+            media_list = (metadata or {}).get("media") or []
+            if media_list:
+                images = download_images_for_game(game, media_list)
     except ScreenScraperRateLimited as e:
-        # Rate limited - reschedule job to run after pause expires
-        job.status = MetadataJob.STATUS_PENDING
-        job.started_at = None
-        job.save()
-
-        delay_seconds = (e.retry_after - timezone.now()).total_seconds()
-        delay_seconds = max(60, delay_seconds)  # At least 1 minute
-
-        # Schedule new job for after pause expires
-        enqueue_job(
-            job,
-            run_metadata_job_for_game.configure(
-                schedule_in={"seconds": int(delay_seconds)}
-            ),
-            metadata_job_id=metadata_job_id,
-        )
-
-        logger.info(
-            f"Rescheduled metadata job {metadata_job_id} for {e.retry_after} "
-            f"(in {int(delay_seconds)}s) due to rate limiting"
-        )
-        return {"status": "rescheduled", "retry_after": e.retry_after.isoformat()}
+        try:
+            return _reschedule_after_pause(
+                context,
+                job,
+                e,
+                run_metadata_job_for_game,
+                metadata_job_id=metadata_job_id,
+            )
+        except JobAborted:
+            _after_metadata_run(job, MetadataJob.STATUS_CANCELLED)
+            raise
     except Exception as e:
-        job.status = MetadataJob.STATUS_FAILED
-        job.error = str(e)
-        job.completed_at = timezone.now()
-        job.save()
+        _after_metadata_run(job, _record_ended_run(context, job, e))
         raise
-    finally:
-        _check_batch_completion(job.batch)
-        game = Game.objects.filter(pk=job.game_id).first()
-        if game:
-            _trigger_cover_for_collections_if_done(game)
+
+    _finish_job(
+        job,
+        MetadataJob.STATUS_COMPLETED,
+        matched=matched,
+        images_downloaded=images,
+        error="",
+    )
+    _after_metadata_run(job, MetadataJob.STATUS_COMPLETED)
+    return {"matched": matched, "images": images}
+
+
+def _metadata_job_game(job_id: int) -> Game | None:
+    """Return a metadata job's game; merges move jobs to the surviving game."""
+    return (
+        Game.objects.select_related("system").filter(metadata_jobs__pk=job_id).first()
+    )
+
+
+def _apply_metadata(
+    job_id: int, game: Game, metadata: dict | None
+) -> tuple[Game | None, bool]:
+    """Apply fetched metadata to the job's game, following merges meanwhile.
+
+    Hasheous naming can merge the game into another while ScreenScraper
+    answers; the merge moves the job, and the metadata belongs to the game
+    the job is on now.
+
+    Args:
+        job_id: The metadata job
+        game: The game the metadata was fetched for
+        metadata: Fetched metadata, or None when nothing matched
+
+    Returns:
+        The job's game now (None when it was deleted) and whether the
+        metadata was applied to it.
+    """
+    from .metadata.matcher import apply_metadata_to_game
+
+    current = _metadata_job_game(job_id)
+    if not metadata:
+        if current is not None and current.pk == game.pk:
+            # Tried and failed; a merge survivor may still match on its own
+            Game.objects.filter(pk=game.pk).update(metadata_match_failed=True)
+        return current, False
+
+    while current is not None:
+        applied = apply_metadata_to_game(current, metadata)
+        moved_to = _metadata_job_game(job_id)
+        if applied or moved_to is None or moved_to.pk == current.pk:
+            return moved_to, applied
+        current = moved_to
+    return None, False
+
+
+def _after_metadata_run(job: MetadataJob, status: str) -> None:
+    """Finish the batch and trigger collection covers after a final status.
+
+    A PENDING job runs again later, so it changes neither.
+    """
+    if status == MetadataJob.STATUS_PENDING:
+        return
+    _check_batch_completion(job.batch)
+    game = _metadata_job_game(job.pk) if status else None
+    if game is not None:
+        _trigger_cover_for_collections_if_done(game)
 
 
 def _check_batch_completion(batch):
@@ -650,46 +895,27 @@ def _trigger_cover_for_collections_if_done(game: Game) -> None:
 
     Called after each metadata job reaches a terminal state. When the last
     pending job for any collection completes, this triggers cover generation
-    so the collage can use images from all matched games.
+    so the collage can use images from all matched games. Collections that
+    already have a cover are not looked at.
     """
     try:
-        from romcollections.models import Collection, CollectionEntry
+        from romcollections.models import Collection
         from romcollections.tasks import maybe_generate_cover
 
-        # Find all collections that contain this game (by name+system match)
-        collection_ids = list(
-            CollectionEntry.objects.filter(
-                game_name__iexact=game.name,
-                system_slug=game.system.slug,
-            )
-            .values_list("collection_id", flat=True)
-            .distinct()
+        # Collections without a cover holding this game (by name+system match)
+        collections = Collection.objects.filter(
+            has_cover=False,
+            entries__game_name__iexact=game.name,
+            entries__system_slug=game.system.slug,
+        ).distinct()
+        active_job = MetadataJob.objects.filter(
+            status__in=MetadataJob.ACTIVE_STATUSES,
+            game__name__iexact=OuterRef("game_name"),
+            game__system__slug=OuterRef("system_slug"),
         )
-
-        for col_id in collection_ids:
-            # Check if any game in this collection still has a pending/running job
-            col_entries = CollectionEntry.objects.filter(collection_id=col_id)
-            still_pending = False
-            for ce in col_entries:
-                matched = Game.objects.filter(
-                    name__iexact=ce.game_name, system__slug=ce.system_slug
-                ).first()
-                if (
-                    matched
-                    and MetadataJob.objects.filter(
-                        game=matched,
-                        status__in=[
-                            MetadataJob.STATUS_PENDING,
-                            MetadataJob.STATUS_RUNNING,
-                        ],
-                    ).exists()
-                ):
-                    still_pending = True
-                    break
-
-            if not still_pending:
-                col = Collection.objects.get(pk=col_id)
-                maybe_generate_cover(col)
+        for collection in collections:
+            if not collection.entries.filter(Exists(active_job)).exists():
+                maybe_generate_cover(collection)
     except Exception:
         logger.exception(f"Error checking cover generation for game {game}")
 
@@ -726,33 +952,60 @@ def apply_hash_name(
 
     known_sources = Game.HASH_SOURCES | {Game.SOURCE_SCREENSCRAPER}
     source = result.source if result.source in known_sources else Game.SOURCE_HASHEOUS
-    with transaction.atomic():
-        game = Game.objects.select_for_update().filter(pk=game.pk).first()
-        if game is None or (only_from and game.name_source != only_from):
-            return None
-        existing = (
-            Game.objects.filter(name=result.name, system=game.system)
-            .exclude(pk=game.pk)
-            .first()
-        )
-        if existing:
-            merge_games(existing, game)
-            logger.info(f"Merged '{game.name}' into '{existing.name}' (hash match)")
-            return Game.objects.get(pk=existing.pk)
+    # A name taken during the rename (unique per system) is retried as a merge
+    for _ in range(3):
+        existing = _game_named(result.name, game)
+        with transaction.atomic():
+            # Lock both rows in ascending PK order, like merge_games, so two
+            # identifications of the same pair cannot deadlock.
+            pks = sorted({game.pk, existing.pk} if existing else {game.pk})
+            locked = {
+                row.pk: row
+                for row in Game.objects.select_for_update()
+                .filter(pk__in=pks)
+                .order_by("pk")
+            }
+            current = locked.get(game.pk)
+            if current is None or (only_from and current.name_source != only_from):
+                return None
+            if existing is not None:
+                target = locked.get(existing.pk)
+                if target is None or target.name.lower() != result.name.lower():
+                    continue  # renamed or merged away meanwhile: look again
+                merge_games(target, current)
+                logger.info(
+                    f"Merged '{current.name}' into '{target.name}' (hash match)"
+                )
+                return Game.objects.get(pk=target.pk)
 
-        old_name = game.name
-        game.name = result.name
-        game.name_source = source
-        fields = ["name", "name_source"]
-        if result.screenscraper_id and not game.screenscraper_id:
-            game.screenscraper_id = result.screenscraper_id
-            fields.append("screenscraper_id")
-        game.save(update_fields=fields)
-    if old_name != game.name:
-        logger.info(f"Renamed '{old_name}' -> '{game.name}' (source: {source})")
-    else:
-        logger.info(f"Confirmed name '{game.name}' (source: {source})")
-    return game
+            old_name = current.name
+            current.name = result.name
+            current.name_source = source
+            fields = ["name", "name_source"]
+            if result.screenscraper_id and not current.screenscraper_id:
+                current.screenscraper_id = result.screenscraper_id
+                fields.append("screenscraper_id")
+            try:
+                with transaction.atomic():
+                    current.save(update_fields=fields)
+            except IntegrityError:
+                continue
+        if old_name != current.name:
+            logger.info(f"Renamed '{old_name}' -> '{current.name}' (source: {source})")
+        else:
+            logger.info(f"Confirmed name '{current.name}' (source: {source})")
+        return current
+    raise DatabaseError(f"Could not give '{game.name}' the name '{result.name}'")
+
+
+def _game_named(name: str, game: Game) -> Game | None:
+    """Return another game of ``game``'s system named ``name`` (any case)."""
+    return (
+        Game.objects.filter(name__iexact=name, system_id=game.system_id)
+        .exclude(pk=game.pk)
+        .order_by("pk")
+        .first()
+    )
 
 
 @app.task(queue=QUEUE_USER_ACTIONS)
@@ -764,7 +1017,7 @@ def run_hash_lookup(game_id: int) -> dict:
     """
     from .lookup import lookup_rom
 
-    game = Game.objects.filter(pk=game_id).first()
+    game = Game.objects.select_related("system").filter(pk=game_id).first()
     if not game:
         return {"matched": False, "error": "Game not found"}
 
@@ -777,13 +1030,22 @@ def run_hash_lookup(game_id: int) -> dict:
         if not rom.crc32 and not rom.sha1:
             continue
 
-        result = lookup_rom(
-            system=game.system,
-            crc32=rom.crc32,
-            sha1=rom.sha1,
-            file_path=rom.file_path,
-            use_hasheous=True,
-        )
+        try:
+            # Exact hash/filename matches only: a fuzzy name match must not
+            # rename the game.
+            result = lookup_rom(
+                system=game.system,
+                crc32=rom.crc32,
+                sha1=rom.sha1,
+                file_path=rom.file_path,
+                use_hasheous=True,
+                allow_name_search=False,
+            )
+        except ScreenScraperRateLimited as e:
+            return {
+                "matched": False,
+                "error": f"ScreenScraper is paused until {e.retry_after:%Y-%m-%d %H:%M}",
+            }
 
         if result:
             old_name = game.name
@@ -917,13 +1179,28 @@ def identify_game(
 
 @app.task(queue=QUEUE_METADATA, retry=api_retry, pass_context=True)
 def run_system_metadata_fetch(context: job_context.JobContext, job_id: int) -> dict:
-    """Background task to fetch system metadata from ScreenScraper."""
+    """Background task to fetch system metadata from ScreenScraper.
+
+    Progress is stored as it happens and kept when the job fails or is
+    cancelled. A user's cancel is never overwritten.
+    """
     from .metadata.matcher import fetch_system_metadata_for_job
 
     job = SystemMetadataJob.objects.get(pk=job_id)
-    job.status = SystemMetadataJob.STATUS_RUNNING
-    job.started_at = timezone.now()
-    job.save()
+    cancelled = job.status == SystemMetadataJob.STATUS_CANCELLED
+    if cancelled or context.should_abort():
+        _record_ended_run(context, job, JobAborted(), cancelled=cancelled)
+        raise JobAborted()
+    if not (
+        SystemMetadataJob.objects.filter(pk=job_id)
+        .exclude(status=SystemMetadataJob.STATUS_CANCELLED)
+        .update(
+            status=SystemMetadataJob.STATUS_RUNNING,
+            started_at=timezone.now(),
+            error="",
+        )
+    ):
+        raise JobAborted()
 
     def update_progress(data: dict) -> None:
         # Check for cancellation
@@ -940,65 +1217,42 @@ def run_system_metadata_fetch(context: job_context.JobContext, job_id: int) -> d
 
     try:
         result = fetch_system_metadata_for_job(progress_callback=update_progress)
-
-        job.refresh_from_db()
-        job.status = SystemMetadataJob.STATUS_COMPLETED
-        job.systems_updated = result.get("updated", 0)
-        job.systems_skipped = result.get("skipped", 0)
-        job.icons_downloaded = result.get("icons_downloaded", 0)
-        job.completed_at = timezone.now()
-        job.save()
-
-        return result
-    except JobAborted:
-        job.status = SystemMetadataJob.STATUS_CANCELLED
-        job.completed_at = timezone.now()
-        job.save()
-        raise
     except ScreenScraperRateLimited as e:
-        # Rate limited - reschedule job to run after pause expires
-        job.status = SystemMetadataJob.STATUS_PENDING
-        job.started_at = None
-        job.save()
-
-        delay_seconds = (e.retry_after - timezone.now()).total_seconds()
-        delay_seconds = max(60, delay_seconds)  # At least 1 minute
-
-        # Schedule new job for after pause expires
-        enqueue_job(
-            job,
-            run_system_metadata_fetch.configure(
-                schedule_in={"seconds": int(delay_seconds)}
-            ),
-            job_id=job_id,
+        return _reschedule_after_pause(
+            context, job, e, run_system_metadata_fetch, job_id=job_id
         )
-
-        logger.info(
-            f"Rescheduled system metadata job {job_id} for {e.retry_after} "
-            f"(in {int(delay_seconds)}s) due to rate limiting"
-        )
-        return {"status": "rescheduled", "retry_after": e.retry_after.isoformat()}
     except Exception as e:
-        job.status = SystemMetadataJob.STATUS_FAILED
-        job.error = str(e)
-        job.completed_at = timezone.now()
-        job.save()
+        _record_ended_run(context, job, e)
         raise
 
+    _finish_job(
+        job,
+        SystemMetadataJob.STATUS_COMPLETED,
+        systems_updated=result.get("updated", 0),
+        systems_skipped=result.get("skipped", 0),
+        icons_downloaded=result.get("icons_downloaded", 0),
+        error="",
+    )
+    return result
 
-@app.task(queue=QUEUE_METADATA, retry=api_retry)
+
+@app.task(queue=QUEUE_METADATA, queueing_lock="auto_fetch_system_icons")
 def auto_fetch_system_icons() -> dict:
     """Auto-fetch system icons if any are missing. No job tracking.
 
-    Called automatically after scans and uploads complete.
-    Reuses the existing fetch_system_metadata_for_job() which handles
-    all the icon downloading logic and skips systems that already have icons.
+    Queued after scans and uploads complete (see `queue_system_icon_fetch`);
+    the queueing lock keeps one waiting job at most. Reuses
+    fetch_system_metadata_for_job(), which skips systems that have icons.
+    Not retried: Procrastinate cannot put a job back in the queue while
+    another with its queueing lock waits, and the next scan queues one anyway.
     """
     from .metadata.matcher import fetch_system_metadata_for_job
-    from .metadata.screenscraper import screenscraper_available
+    from .metadata.screenscraper import get_pause_until, screenscraper_available
 
     if not screenscraper_available():
         return {"status": "skipped", "reason": "no_credentials"}
+    if get_pause_until():
+        return {"status": "skipped", "reason": "paused"}
 
     # Quick check: any systems with games but no icon?
     systems_needing_icons = (
@@ -1016,7 +1270,10 @@ def auto_fetch_system_icons() -> dict:
         return {"status": "skipped", "reason": "no_systems_need_icons"}
 
     logger.info("Auto-fetching system icons")
-    result = fetch_system_metadata_for_job()
+    try:
+        result = fetch_system_metadata_for_job()
+    except ScreenScraperRateLimited:
+        return {"status": "skipped", "reason": "paused"}
     return {"status": "completed", **result}
 
 
@@ -1035,6 +1292,23 @@ def recalculate_all_default_romsets() -> dict:
     return {"total": total, "changed": changed}
 
 
+def queue_system_icon_fetch() -> None:
+    """Queue `auto_fetch_system_icons` unless one is already waiting to run.
+
+    The savepoint keeps the caller's transaction usable when Procrastinate
+    rejects the duplicate.
+    """
+    try:
+        with transaction.atomic():
+            auto_fetch_system_icons.defer()
+    except AlreadyEnqueued:
+        logger.debug("System icon fetch already queued")
+
+
+# Result message of an uploaded BIOS file; scans skip them (is_bios_file)
+BIOS_NOT_IMPORTED = "BIOS files are not imported"
+
+
 @app.task(queue=QUEUE_USER_ACTIONS, pass_context=True)
 def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> dict:
     """Process uploaded files - detect systems, handle duplicates, create DB records.
@@ -1046,20 +1320,19 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
     import os
 
     from .archive import is_archive_file
+    from .scanner import is_bios_file
     from .upload import (
-        check_duplicate,
         detect_system_from_extension,
-        get_library_root,
         get_upload_job_dir,
         identify_rom_by_hash,
         remove_upload_job_dir,
+        systems_accepting_upload,
     )
 
     job = UploadJob.objects.get(pk=upload_job_id)
     job.status = UploadJob.STATUS_PROCESSING
     job.save()
 
-    library_root = get_library_root()
     temp_dir = get_upload_job_dir(job.pk)
 
     if not os.path.exists(temp_dir):
@@ -1069,11 +1342,10 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
         job.save()
         return {"error": "temp directory not found"}
 
-    unidentified = []
+    unidentified: list[dict] = []
 
     try:
-        for filename in os.listdir(temp_dir):
-            # Check for cancellation
+        for filename in sorted(os.listdir(temp_dir)):
             if context.should_abort():
                 raise JobAborted()
 
@@ -1081,53 +1353,53 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
             if not os.path.isfile(temp_path):
                 continue
 
-            job.current_file = filename
+            job.current_file = filename[:255]
             job.save()
+
+            # BIOS files and archives named as one: no lookup, no system choice
+            if is_bios_file(filename, filename):
+                Path(temp_path).unlink(missing_ok=True)
+                _record_upload_result(job, filename, _bios_skipped())
+                continue
 
             # Archives (never an exclusive extension) are judged by their members
             if is_archive_file(filename):
-                _process_uploaded_archive(temp_path, filename, job, unidentified)
+                _process_uploaded_archive(
+                    context, temp_path, filename, job, unidentified
+                )
                 continue
 
-            # Exclusive extension first, then Hasheous CRC32 lookup
-            system = detect_system_from_extension(filename) or identify_rom_by_hash(
+            # Exclusive extension first, then Hasheous CRC32 lookup. A system
+            # whose folder a rescan would drop the file from is no answer.
+            system = detect_system_from_extension(temp_path) or identify_rom_by_hash(
                 temp_path
             )
-            if not system:
+            if system is None or system not in systems_accepting_upload(
+                temp_path, filename
+            ):
                 # Still can't identify - queue for user input
                 unidentified.append({"temp_path": temp_path, "filename": filename})
                 continue
 
-            if check_duplicate(filename, system):
-                job.games_skipped += 1
-                os.remove(temp_path)
-                job.save()
-                continue
-
-            result = _process_uploaded_file(
-                temp_path,
-                filename,
-                system,
-                library_root,
+            _record_imports(
+                context,
                 job,
-                fetch_metadata=job.fetch_metadata,
+                filename,
+                import_uploaded_file(temp_path, filename, system, job.fetch_metadata),
             )
-            _record_upload_result(job, filename, result)
 
-        # Handle unidentified files
+        job.current_file = ""
         if unidentified:
+            # Not finished: the user still has to pick their systems
             job.unidentified_files = unidentified
             job.status = UploadJob.STATUS_AWAITING_INPUT
         else:
             job.status = UploadJob.STATUS_COMPLETED
-
-        job.current_file = ""
-        job.completed_at = timezone.now()
+            job.completed_at = timezone.now()
         job.save()
 
-        # Auto-fetch system icons if any games were added
         if job.games_added > 0:
-            auto_fetch_system_icons.defer()
+            queue_system_icon_fetch()
 
         return {
             "added": job.games_added,
@@ -1153,155 +1425,124 @@ def process_upload_job(context: job_context.JobContext, upload_job_id: int) -> d
             remove_upload_job_dir(job.pk)
 
 
-def _process_uploaded_file(
-    temp_path: str,
-    filename: str,
-    system,
-    library_root: str,
-    job: UploadJob,
-    fetch_metadata: bool = True,
-) -> dict:
-    """Process a single uploaded ROM file."""
-    import os
-
-    from .chd import extract_chd_sha1, is_chd_file
-    from .parser import parse_rom_filename
-    from .scanner import get_or_create_rom_set, rom_file_crc32
-    from .upload import ensure_destination_dir, move_uploaded_file
-
-    try:
-        # Ensure destination directory exists
-        dest_dir = ensure_destination_dir(system.slug)
-        dest_path = move_uploaded_file(temp_path, dest_dir, filename)
-
-        # Parse filename and compute hashes (CHD files identify by internal SHA1)
-        parsed = parse_rom_filename(filename, arcade=system.archive_as_rom)
-        file_size = os.path.getsize(dest_path)
-        crc32 = ""
-        sha1 = ""
-
-        # For CHD files, extract internal SHA1 (more useful than outer CRC32)
-        if is_chd_file(filename):
-            sha1 = extract_chd_sha1(dest_path) or ""
-            # CRC32 of CHD container is not useful for lookup, skip it
-        else:
-            crc32 = rom_file_crc32(system, dest_path)
-
-        # Create DB records using existing scanner logic
-        rom_set, followup_needed = get_or_create_rom_set(
-            name=parsed["name"],
-            system=system,
-            region=parsed["region"],
-            revision=parsed["revision"],
-            source_path=os.path.dirname(dest_path),
-            crc32=crc32,
-            sha1=sha1,
-        )
-
-        ROM.objects.create(
-            rom_set=rom_set,
-            file_path=dest_path,
-            file_name=os.path.basename(dest_path),
-            file_size=file_size,
-            crc32=crc32,
-            sha1=sha1,
-            tags=parsed.get("tags", []),
-            rom_number=parsed.get("rom_number", ""),
-            disc=parsed.get("disc"),
-        )
-
-        # Recalculate default ROMSet now that a ROM exists
-        from library.romset_scoring import recalculate_default_romset
-
-        recalculate_default_romset(rom_set.game)
-        if followup_needed:
-            queue_game_followup(
-                rom_set.game, use_hasheous=True, fetch_metadata=fetch_metadata
-            )
-
-        return {"success": True, "added": 1}
-
-    except Exception as e:
-        logger.exception(f"Failed to process uploaded file: {filename}")
-        return {"success": False, "error": str(e)}
+def _bios_skipped() -> dict:
+    """Upload result of a BIOS file: skipped, since the next scan would drop it."""
+    return {"success": True, "added": 0, "skipped": 1, "warning": BIOS_NOT_IMPORTED}
 
 
 def _record_upload_result(job: UploadJob, name: str, result: dict) -> None:
-    """Add one processed upload's outcome to the job's counters and errors."""
-    if result["success"]:
-        job.games_added += result.get("added", 0)
-        job.games_skipped += result.get("skipped", 0)
-    else:
+    """Add one processed upload's outcome to the job's counters and errors.
+
+    A failed archive still counts the ROMs it imported or skipped before. A
+    result's warning (a skipped BIOS file) is listed with the errors.
+    """
+    job.games_added += result.get("added", 0)
+    job.games_skipped += result.get("skipped", 0)
+    if not result["success"]:
         job.games_failed += 1
         job.errors = job.errors + [f"{name}: {result['error']}"]
+    elif "warning" in result:
+        job.errors = job.errors + [f"{name}: {result['warning']}"]
     job.save()
 
 
+def _record_imports(
+    context: job_context.JobContext,
+    job: UploadJob,
+    name: str,
+    results: Iterator[tuple[str, dict]],
+) -> None:
+    """Record each import outcome on the job, stopping once it is cancelled.
+
+    Args:
+        context: Worker context of the upload job
+        job: Upload job receiving the outcomes
+        name: Uploaded file the results come from; an error raised while
+            producing them (unreadable archive) is recorded under it
+        results: (name, result) pairs from `import_uploaded_file`
+    """
+    try:
+        for item_name, result in results:
+            _record_upload_result(job, item_name, result)
+            if context.should_abort():
+                raise JobAborted()
+    except JobAborted:
+        raise
+    except Exception as e:
+        logger.exception(f"Failed to import upload {name}")
+        _record_upload_result(job, name, {"success": False, "error": str(e)})
+
+
 def _process_uploaded_archive(
-    temp_path: str, filename: str, job: UploadJob, unidentified: list[dict]
+    context: job_context.JobContext,
+    temp_path: str,
+    filename: str,
+    job: UploadJob,
+    unidentified: list[dict],
 ) -> None:
     """Import an uploaded .zip/.7z, recording every outcome on the job.
 
-    ROM members identified by exclusive extension or Hasheous CRC are
-    extracted and imported one by one; the archive's other ROM members are
-    extracted next to it and join `unidentified`, waiting for the user's
-    system choice like loose files. An archive without identified members is
-    looked up as a whole by its CRC: a single game stays intact, a multi-game
-    archive is split as above, and an unknown archive waits intact.
+    Members are identified by exclusive extension or Hasheous CRC. An archive
+    is one system's when its identified members all belong to that system
+    and the system takes its other ROM members too, when they all belong to
+    archive-as-ROM systems (an arcade set), or, with no member identified,
+    when Hasheous knows the archive's own CRC. Such an archive is imported
+    the way a scan of it in the system's folder would import it (see
+    `import_uploaded_file`); an unknown one waits intact. BIOS members play
+    no part in this. In any other archive the BIOS members are skipped, the
+    scanner's preferred dumps among the identified members are extracted
+    and imported one by one, and the other ROM members are extracted next
+    to it and join `unidentified`, waiting for the user's system choice like
+    loose files.
     """
-    import os
-
-    from .archive import list_archive_contents
-    from .scanner import filter_rom_files_in_archive, should_expand_archive
-    from .upload import (
-        check_duplicate,
-        detect_systems_from_archive,
-        identify_rom_by_hash,
-    )
+    from .scanner import select_preferred_dumps
+    from .upload import detect_systems_from_archive, identify_rom_by_hash
 
     try:
         members = detect_systems_from_archive(temp_path)
-        if not any(system for _, system, _ in members):
-            system = identify_rom_by_hash(temp_path)
-            if system is None:
+        roms = [member for member in members if member.reason != "bios"]
+        whole = _uploaded_archive_system(roms)
+        bios_only = bool(members) and not roms
+        if whole is None and not bios_only and not any(m.system for m in roms):
+            whole = identify_rom_by_hash(temp_path)
+            if whole is None:
                 unidentified.append({"temp_path": temp_path, "filename": filename})
                 return
-            if check_duplicate(filename, system):
-                os.remove(temp_path)
-                _record_upload_result(job, filename, {"success": True, "skipped": 1})
-                return
-            rom_files = filter_rom_files_in_archive(
-                list_archive_contents(temp_path), system
-            )
-            if not rom_files:
-                os.remove(temp_path)
-                _record_upload_result(
-                    job, filename, {"success": False, "error": "No valid ROM files"}
-                )
-                return
-            if not should_expand_archive(rom_files, arcade=system.archive_as_rom):
-                result = _process_single_game_archive(
-                    temp_path, filename, system, rom_files, job.fetch_metadata
-                )
-                _record_upload_result(job, filename, result)
-                return
-            members = [(item.name, system, item.crc32) for item in rom_files]
     except Exception as e:
         logger.exception(f"Failed to process archive: {filename}")
         _record_upload_result(job, filename, {"success": False, "error": str(e)})
         return
 
-    for path_in_archive, system, crc32 in members:
-        if system:
-            result = _process_extracted_rom(
-                temp_path,
-                path_in_archive,
-                system,
-                crc32,
-                fetch_metadata=job.fetch_metadata,
-            )
-            _record_upload_result(job, path_in_archive, result)
+    if whole is not None:
+        _record_imports(
+            context,
+            job,
+            filename,
+            import_uploaded_file(temp_path, filename, whole, job.fetch_metadata),
+        )
+        return
+
+    for member in members:
+        if member.reason == "bios":
+            _record_upload_result(job, member.item.name, _bios_skipped())
+    for member in select_preferred_dumps([m for m in roms if m.system]):
+        if context.should_abort():
+            raise JobAborted()
+        assert member.system is not None
+        result = _import_archive_member(
+            temp_path,
+            member.item.name,
+            member.system,
+            member.item.crc32,
+            job.fetch_metadata,
+        )
+        _record_upload_result(job, member.item.name, result)
+    for member in roms:
+        if member.system:
             continue
+        if context.should_abort():
+            raise JobAborted()
+        path_in_archive = member.item.name
         try:
             member_path = _extract_upload_member(temp_path, path_in_archive)
         except Exception as e:
@@ -1313,73 +1554,277 @@ def _process_uploaded_archive(
         unidentified.append(
             {"temp_path": member_path, "filename": Path(path_in_archive).name}
         )
-    os.remove(temp_path)
+    Path(temp_path).unlink(missing_ok=True)
 
 
-def _process_single_game_archive(
+def _uploaded_archive_system(members: "list[ArchiveMember]") -> System | None:
+    """The one system an uploaded archive belongs to as a whole, if any.
+
+    Args:
+        members: The archive's ROM members (detect_systems_from_archive)
+
+    Returns:
+        The system of all identified members when those are archive-as-ROM
+        systems (the first one), or when they share one system whose
+        extensions also cover the unidentified members; else None.
+    """
+    from .extensions import get_full_extension, is_acceptable_extension
+
+    systems = list(dict.fromkeys(m.system for m in members if m.system))
+    if not systems:
+        return None
+    if all(system.archive_as_rom for system in systems):
+        return systems[0]
+    if len(systems) == 1 and all(
+        is_acceptable_extension(get_full_extension(m.item.name), systems[0])
+        for m in members
+        if m.system is None
+    ):
+        return systems[0]
+    return None
+
+
+def import_uploaded_file(
+    temp_path: str, filename: str, system: System, fetch_metadata: bool
+) -> Iterator[tuple[str, dict]]:
+    """Import an uploaded file under a known system, the way a scan would.
+
+    A file already stored under its name for the system is a duplicate. An
+    archive-as-ROM system keeps the archive itself as the game. Other
+    archives get the scanner's plan for them in the system's folder
+    (`plan_archive`): one game stays intact (one archived ROM record standing
+    for the archive, like the scanner's), and an archive holding several is
+    split into loose ROM files, one per preferred dump; its BIOS files are
+    left out with a result of their own. Results come one by one, so a
+    caller can stop between the ROMs of a large archive.
+
+    Args:
+        temp_path: Uploaded file; consumed when imported or a duplicate
+        filename: Name the file was uploaded under
+        system: The file's system
+        fetch_metadata: Auto-queue ScreenScraper metadata for new games
+
+    Yields:
+        (name, result) for the file, or for each ROM split out of it. A result
+        is ``{"success": True, "added": n, "skipped": n}`` or
+        ``{"success": False, "error": str}``.
+
+    Raises:
+        IOError: The archive cannot be read.
+    """
+    from .archive import is_archive_file, list_archive_contents
+    from .extensions import archive_has_game_content, build_exclusive_extension_map
+    from .scanner import plan_archive
+    from .upload import check_duplicate
+
+    if check_duplicate(filename, system):
+        Path(temp_path).unlink(missing_ok=True)
+        yield filename, {"success": True, "added": 0, "skipped": 1}
+        return
+    if not is_archive_file(filename):
+        yield filename, _import_rom_file(temp_path, filename, system, fetch_metadata)
+        return
+
+    contents = list_archive_contents(temp_path)
+    if system.archive_as_rom:
+        if archive_has_game_content([item.name for item in contents]):
+            yield (
+                filename,
+                _import_whole_archive(temp_path, filename, system, fetch_metadata),
+            )
+        else:
+            yield filename, {"success": False, "error": "Archive holds no game data"}
+        return
+
+    # Planned as stored: in the system's folder, named after its slug
+    systems = list(System.objects.all())
+    plan = plan_archive(
+        str(Path(system.slug) / filename),
+        contents,
+        systems,
+        build_exclusive_extension_map(systems),
+    )
+    if not plan.imports:
+        yield filename, {"success": False, "error": f"No {system.name} ROMs in archive"}
+    elif plan.expanded:
+        for member in plan.members:
+            if member.reason == "bios":
+                yield member.item.name, _bios_skipped()
+        for member in plan.imports:
+            assert member.system is not None
+            yield (
+                member.item.name,
+                _import_archive_member(
+                    temp_path,
+                    member.item.name,
+                    member.system,
+                    member.item.crc32,
+                    fetch_metadata,
+                ),
+            )
+        Path(temp_path).unlink(missing_ok=True)
+    else:
+        [member] = plan.imports
+        assert member.system is not None
+        yield (
+            filename,
+            _import_whole_archive(
+                temp_path, filename, member.system, fetch_metadata, member=member.item
+            ),
+        )
+
+
+def _store_upload(
     temp_path: str,
     filename: str,
-    system,
-    rom_files: list,
-    fetch_metadata: bool = True,
+    system: System,
+    fetch_metadata: bool,
+    create_records: Callable[[str], dict],
 ) -> dict:
-    """Process archive containing a single game - keep archive intact."""
-    import os
+    """Move an upload into the library and create its records, or do neither.
 
-    from .parser import parse_rom_filename
-    from .scanner import get_or_create_rom_set
+    Args:
+        temp_path: Uploaded file; consumed by the move
+        filename: Name to store the file under
+        system: System whose library folder receives the file
+        fetch_metadata: Auto-queue ScreenScraper metadata for new games
+        create_records: Creates the records of the file at the library path
+            it is given. Returns `added` and `skipped` counts and the
+            `game_ids` needing follow-up jobs, like the scanner's functions.
+
+    Returns:
+        Dict with success status and added/skipped counts or error message.
+    """
     from .upload import ensure_destination_dir, move_uploaded_file
 
+    dest_path = ""
     try:
-        # Use the first ROM file's info for naming
-        first_rom = rom_files[0]
+        # Follow-up jobs are published together with the records they use
+        with transaction.atomic():
+            dest_path = move_uploaded_file(
+                temp_path, ensure_destination_dir(system.slug), filename
+            )
+            result = create_records(dest_path)
+            for game in Game.objects.select_related("system").filter(
+                pk__in=result["game_ids"]
+            ):
+                queue_game_followup(
+                    game, use_hasheous=True, fetch_metadata=fetch_metadata
+                )
+    except Exception as e:
+        logger.exception(f"Failed to import uploaded file: {filename}")
+        if dest_path:
+            Path(dest_path).unlink(missing_ok=True)
+        return {"success": False, "error": str(e)}
+    return {"success": True, "added": result["added"], "skipped": result["skipped"]}
 
-        # Ensure destination directory exists
-        dest_dir = ensure_destination_dir(system.slug)
-        dest_path = move_uploaded_file(temp_path, dest_dir, filename)
 
-        # Parse filename; the identifying hash is the inner ROM member's CRC
-        # (what identify_game looks up), not the outer archive's
-        parsed = parse_rom_filename(first_rom.name, arcade=system.archive_as_rom)
-        file_size = os.path.getsize(dest_path)
-        rom_crc = first_rom.crc32 or ""
+def _import_rom_file(
+    temp_path: str,
+    filename: str,
+    system: System,
+    fetch_metadata: bool,
+    crc32: str = "",
+) -> dict:
+    """Import one loose ROM file under a known system.
 
-        # Create DB records
+    Args:
+        temp_path: Uploaded or extracted file; moved into the library
+        filename: Name to store the file under
+        system: The ROM's system
+        fetch_metadata: Auto-queue ScreenScraper metadata for new games
+        crc32: CRC32 already known from an archive header, if any
+
+    Returns:
+        Dict with success status and added/skipped counts or error message.
+    """
+    from .chd import extract_chd_sha1, is_chd_file
+    from .parser import get_switch_content_info, parse_rom_filename
+    from .romset_scoring import recalculate_default_romset
+    from .scanner import get_or_create_rom_set, rom_file_crc32
+
+    def create_records(dest_path: str) -> dict:
+        parsed = parse_rom_filename(filename, arcade=system.archive_as_rom)
+        # CHD files are identified by their internal SHA1; the CRC32 of the
+        # container is useless for lookups.
+        if is_chd_file(filename):
+            hashes = {"crc32": "", "sha1": extract_chd_sha1(dest_path) or ""}
+        else:
+            hashes = {"crc32": crc32 or rom_file_crc32(system, dest_path), "sha1": ""}
+        switch_title_id, content_type = (
+            get_switch_content_info(filename) if system.slug == "switch" else ("", "")
+        )
         rom_set, followup_needed = get_or_create_rom_set(
             name=parsed["name"],
             system=system,
             region=parsed["region"],
             revision=parsed["revision"],
-            source_path=dest_path,  # Archive itself is the source
-            crc32=rom_crc,
+            source_path=str(Path(dest_path).parent),
+            **hashes,
         )
-
-        # Create ROM entry for archive
         ROM.objects.create(
             rom_set=rom_set,
             file_path=dest_path,
-            file_name=os.path.basename(dest_path),
-            file_size=file_size,
-            crc32=rom_crc,
-            tags=parsed.get("tags", []),
-            rom_number=parsed.get("rom_number", ""),
-            disc=parsed.get("disc"),
+            file_name=Path(dest_path).name,
+            file_size=Path(dest_path).stat().st_size,
+            tags=parsed["tags"],
+            rom_number=parsed["rom_number"],
+            disc=parsed["disc"],
+            content_type=content_type,
+            switch_title_id=switch_title_id,
+            **hashes,
+        )
+        # The default ROMSet can only be scored once a ROM exists
+        recalculate_default_romset(rom_set.game)
+        return {
+            "added": 1,
+            "skipped": 0,
+            "game_ids": [rom_set.game_id] if followup_needed else [],
+        }
+
+    return _store_upload(temp_path, filename, system, fetch_metadata, create_records)
+
+
+def _import_whole_archive(
+    temp_path: str,
+    filename: str,
+    system: System,
+    fetch_metadata: bool,
+    member: "ArchiveInfo | None" = None,
+) -> dict:
+    """Import an uploaded archive kept intact, with the scanner's records.
+
+    Args:
+        temp_path: Uploaded archive; moved into the library
+        filename: Name to store the archive under
+        system: The game's system
+        fetch_metadata: Auto-queue ScreenScraper metadata for new games
+        member: The ROM member naming a single-game archive; None when the
+            system treats the archive itself as the ROM (arcade sets)
+
+    Returns:
+        Dict with success status and added/skipped counts or error message.
+    """
+    from .scanner import create_archived_rom, create_rom_from_archive_as_rom
+
+    def create_records(dest_path: str) -> dict:
+        if member is None:
+            result = create_rom_from_archive_as_rom(dest_path, system, seen_paths=set())
+            if result["errors"]:
+                raise OSError(result["errors"][0])
+            return result
+        return create_archived_rom(
+            archive_path=dest_path,
+            path_in_archive=member.name,
+            file_size=member.size,
+            system=system,
+            seen_paths=set(),
+            use_archive_as_filename=True,
+            crc32=member.crc32,
+            parsing_filename=member.name,
         )
 
-        # Recalculate default ROMSet now that a ROM exists
-        from library.romset_scoring import recalculate_default_romset
-
-        recalculate_default_romset(rom_set.game)
-        if followup_needed:
-            queue_game_followup(
-                rom_set.game, use_hasheous=True, fetch_metadata=fetch_metadata
-            )
-
-        return {"success": True, "added": 1}
-
-    except Exception as e:
-        logger.exception(f"Failed to process single-game archive: {filename}")
-        return {"success": False, "error": str(e)}
+    return _store_upload(temp_path, filename, system, fetch_metadata, create_records)
 
 
 def _extract_upload_member(archive_path: str, path_in_archive: str) -> str:
@@ -1393,7 +1838,7 @@ def _extract_upload_member(archive_path: str, path_in_archive: str) -> str:
         path_in_archive: Path of the member inside the archive
 
     Returns:
-        Path of the extracted file.
+        Path of the extracted file; it keeps the member's extension.
     """
     import os
     import tempfile
@@ -1402,7 +1847,7 @@ def _extract_upload_member(archive_path: str, path_in_archive: str) -> str:
 
     with tempfile.NamedTemporaryFile(
         delete=False,
-        suffix=os.path.basename(path_in_archive),
+        suffix=Path(path_in_archive).suffix,
         dir=os.path.dirname(archive_path),
     ) as tmp:
         temp_path = tmp.name
@@ -1414,14 +1859,17 @@ def _extract_upload_member(archive_path: str, path_in_archive: str) -> str:
     return temp_path
 
 
-def _process_extracted_rom(
+def _import_archive_member(
     archive_path: str,
     path_in_archive: str,
-    system,
+    system: System,
     crc32: str = "",
     fetch_metadata: bool = True,
 ) -> dict:
-    """Import one ROM member of an uploaded archive under a known system.
+    """Import one ROM member of an uploaded archive as a loose ROM file.
+
+    A member with a document extension (.md) that turns out to be text is
+    not a ROM and is left out.
 
     Args:
         archive_path: Path to the archive file
@@ -1433,72 +1881,27 @@ def _process_extracted_rom(
     Returns:
         Dict with success status and added/skipped count or error message.
     """
-    import os
+    from .extensions import get_full_extension, is_non_rom_extension
+    from .scanner import is_binary_file
+    from .upload import check_duplicate
 
-    from .parser import parse_rom_filename
-    from .scanner import get_or_create_rom_set
-    from .upload import check_duplicate, ensure_destination_dir, move_uploaded_file
-
+    filename = Path(path_in_archive).name
     try:
-        filename = os.path.basename(path_in_archive)
-
-        # Check for duplicate before extracting
-        if check_duplicate(filename, system):
+        # Two archive folders may hold different builds under one name
+        if check_duplicate(filename, system, crc32):
             return {"success": True, "added": 0, "skipped": 1}
-
-        # The move into the library consumes the temp file on success
-        temp_path = _extract_upload_member(archive_path, path_in_archive)
-        try:
-            dest_dir = ensure_destination_dir(system.slug)
-            dest_path = move_uploaded_file(temp_path, dest_dir, filename)
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-        # Parse filename
-        parsed = parse_rom_filename(filename, arcade=system.archive_as_rom)
-        file_size = os.path.getsize(dest_path)
-
-        # Use pre-computed CRC32 if available, otherwise compute
-        if not crc32:
-            from .scanner import rom_file_crc32
-
-            crc32 = rom_file_crc32(system, dest_path)
-
-        # Create DB records
-        rom_set, followup_needed = get_or_create_rom_set(
-            name=parsed["name"],
-            system=system,
-            region=parsed["region"],
-            revision=parsed["revision"],
-            source_path=os.path.dirname(dest_path),
-            crc32=crc32,
-        )
-
-        ROM.objects.create(
-            rom_set=rom_set,
-            file_path=dest_path,
-            file_name=os.path.basename(dest_path),
-            file_size=file_size,
-            crc32=crc32,
-            tags=parsed.get("tags", []),
-            rom_number=parsed.get("rom_number", ""),
-            disc=parsed.get("disc"),
-        )
-
-        # Recalculate default ROMSet now that a ROM exists
-        from library.romset_scoring import recalculate_default_romset
-
-        recalculate_default_romset(rom_set.game)
-        if followup_needed:
-            queue_game_followup(
-                rom_set.game, use_hasheous=True, fetch_metadata=fetch_metadata
-            )
-
-        return {"success": True, "added": 1}
-
+        member_path = _extract_upload_member(archive_path, path_in_archive)
     except Exception as e:
         logger.exception(f"Failed to extract ROM from archive: {path_in_archive}")
         return {"success": False, "error": str(e)}
+    try:
+        if is_non_rom_extension(get_full_extension(filename)) and not is_binary_file(
+            member_path
+        ):
+            return {"success": True, "added": 0, "skipped": 0}
+        return _import_rom_file(member_path, filename, system, fetch_metadata, crc32)
+    finally:
+        Path(member_path).unlink(missing_ok=True)
 
 
 # ScanJob statuses of a scan that has yet to finish
@@ -1507,6 +1910,12 @@ ACTIVE_SCAN_STATUSES = (ScanJob.STATUS_PENDING, ScanJob.STATUS_RUNNING)
 
 def queue_path_scan(scan_path: ScanPath, priority: int) -> ScanJob | None:
     """Queue a scan of a saved path with its saved options.
+
+    Every way of starting a scan (scan page, scheduler, rules-change rescan)
+    comes here. A transaction-level advisory lock on the path makes the
+    "already active?" check and the insert one step: a concurrent caller
+    waits for this transaction to end, then sees its job. Called inside a
+    larger transaction, the lock is held until that one ends.
 
     Args:
         scan_path: Saved path; its use_hasheous and fetch_metadata settings
@@ -1517,22 +1926,28 @@ def queue_path_scan(scan_path: ScanPath, priority: int) -> ScanJob | None:
         The queued ScanJob, or None when the path already has a pending or
         running scan.
     """
-    if ScanJob.objects.filter(
-        path=scan_path.path, status__in=ACTIVE_SCAN_STATUSES
-    ).exists():
-        return None
-
-    scan_job = ScanJob.objects.create(
-        path=scan_path.path,
-        use_hasheous=scan_path.use_hasheous,
-        fetch_metadata=scan_path.fetch_metadata,
-        task_id=None,
-    )
-    enqueue_job(
-        scan_job,
-        run_scan.configure(priority=priority),
-        scan_job_id=scan_job.pk,
-    )
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('romhoard.scan_path'), "
+                "hashtext(%s))",
+                [scan_path.path],
+            )
+        if ScanJob.objects.filter(
+            path=scan_path.path, status__in=ACTIVE_SCAN_STATUSES
+        ).exists():
+            return None
+        scan_job = ScanJob.objects.create(
+            path=scan_path.path,
+            use_hasheous=scan_path.use_hasheous,
+            fetch_metadata=scan_path.fetch_metadata,
+            task_id=None,
+        )
+        enqueue_job(
+            scan_job,
+            run_scan.configure(priority=priority),
+            scan_job_id=scan_job.pk,
+        )
     return scan_job
 
 
@@ -1594,13 +2009,19 @@ def cleanup_download_bundles(timestamp) -> dict:
 @app.periodic(cron="*/30 * * * *")
 @app.task(queue=QUEUE_BACKGROUND, queueing_lock="cleanup_upload_temp_dirs")
 def cleanup_upload_temp_dirs(timestamp) -> dict:
-    """Fail abandoned uploads and delete upload temp files nothing needs."""
-    from .upload import sweep_upload_temp_dirs
+    """Fail abandoned uploads and delete upload temp files nothing needs.
+
+    Also deletes the staging files that killed imports left in the library.
+    """
+    from .upload import sweep_stale_upload_parts, sweep_upload_temp_dirs
 
     removed = sweep_upload_temp_dirs()
     if removed:
         logger.info(f"Removed {removed} upload temp director(ies)")
-    return {"removed": removed}
+    parts_removed = sweep_stale_upload_parts()
+    if parts_removed:
+        logger.info(f"Removed {parts_removed} stale upload staging file(s)")
+    return {"removed": removed, "parts_removed": parts_removed}
 
 
 @app.periodic(cron="*/30 * * * *")
@@ -1667,6 +2088,18 @@ def run_image_migration(context: job_context.JobContext, migration_job_id: int) 
     job.started_at = timezone.now()
     job.save()
 
+    processed = skipped = failed = 0
+    errors: list[str] = []
+
+    def save_progress(**fields) -> None:
+        ImageMigrationJob.objects.filter(pk=migration_job_id).update(
+            processed_images=processed,
+            skipped_images=skipped,
+            failed_images=failed,
+            errors=errors[:50],
+            **fields,
+        )
+
     try:
         action = job.action
         old_path = job.old_path
@@ -1683,11 +2116,12 @@ def run_image_migration(context: job_context.JobContext, migration_job_id: int) 
         if action == ImageMigrationJob.ACTION_MOVE:
             validate_storage_move(old_path, new_path)
         files = metadata_inventory(old_path)
-        job.total_images = len(files)
-        job.save()
+        ImageMigrationJob.objects.filter(pk=migration_job_id).update(
+            total_images=len(files)
+        )
 
-        processed = skipped = failed = 0
-        errors = []
+        # Empty folders are removed up to the old storage root, never above
+        old_root = Path(old_path)
         for file_path, entry in files.items():
             if context.should_abort():
                 raise JobAborted()
@@ -1726,10 +2160,10 @@ def run_image_migration(context: job_context.JobContext, migration_job_id: int) 
                         if error == "skipped":
                             # Relink first, then remove the verified original.
                             skipped += 1
-                            error = delete_downloaded_image(file_path)
+                            error = delete_downloaded_image(file_path, old_root)
             else:
                 if action == ImageMigrationJob.ACTION_DELETE:
-                    error = delete_downloaded_image(file_path)
+                    error = delete_downloaded_image(file_path, old_root)
                 if not error:
                     for image in entry.images:
                         Game.objects.filter(pk=image.game_id).update(
@@ -1746,29 +2180,21 @@ def run_image_migration(context: job_context.JobContext, migration_job_id: int) 
                     errors.append(f"{file_path.name}: {error}")
             processed += 1
             if processed % 50 == 0:
-                ImageMigrationJob.objects.filter(pk=migration_job_id).update(
-                    processed_images=processed,
-                    skipped_images=skipped,
-                    failed_images=failed,
-                )
+                save_progress()
 
-        # Update final status
-        job.processed_images = processed
-        job.skipped_images = skipped
-        job.failed_images = failed
-        job.errors = errors[:50]  # Limit stored errors
-        job.status = (
-            ImageMigrationJob.STATUS_FAILED
-            if failed
-            else ImageMigrationJob.STATUS_COMPLETED
+        save_progress(
+            status=(
+                ImageMigrationJob.STATUS_FAILED
+                if failed
+                else ImageMigrationJob.STATUS_COMPLETED
+            ),
+            error_message=(
+                f"{failed} metadata file(s) could not be processed. " + errors[0]
+                if failed
+                else ""
+            ),
+            completed_at=timezone.now(),
         )
-        job.error_message = (
-            f"{failed} metadata file(s) could not be processed. " + errors[0]
-            if failed
-            else ""
-        )
-        job.completed_at = timezone.now()
-        job.save()
 
         return {
             "action": action,
@@ -1778,15 +2204,17 @@ def run_image_migration(context: job_context.JobContext, migration_job_id: int) 
         }
 
     except JobAborted:
-        job.status = ImageMigrationJob.STATUS_FAILED
-        job.error_message = "Job was cancelled"
-        job.completed_at = timezone.now()
-        job.save()
+        save_progress(
+            status=ImageMigrationJob.STATUS_FAILED,
+            error_message="Job was cancelled",
+            completed_at=timezone.now(),
+        )
         raise
     except Exception as e:
         logger.exception(f"Image migration job {migration_job_id} failed")
-        job.status = ImageMigrationJob.STATUS_FAILED
-        job.error_message = str(e)
-        job.completed_at = timezone.now()
-        job.save()
+        save_progress(
+            status=ImageMigrationJob.STATUS_FAILED,
+            error_message=str(e),
+            completed_at=timezone.now(),
+        )
         raise

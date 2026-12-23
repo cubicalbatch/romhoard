@@ -91,17 +91,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  cleanup:
-    runs-on: ubuntu-latest
-    needs: build-and-push
-    permissions:
-      packages: write
-
-    steps:
-      - name: Delete old package versions
-        uses: actions/delete-package-versions@v5
-        with:
-          package-name: romhoard
-          package-type: container
-          min-versions-to-keep: 10
-          delete-only-untagged-versions: false
+  # No automatic package cleanup: each multi-platform push stores the tagged
+  # index plus untagged per-platform and provenance manifests it points to.
+  # actions/delete-package-versions sees those as unrelated untagged versions
+  # and deleting them breaks `latest`/`beta`. Prune with a tool that follows
+  # image indexes (e.g. dataaxiom/ghcr-cleanup-action) if storage matters.

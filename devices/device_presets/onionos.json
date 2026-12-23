@@ -35,28 +35,25 @@
       "gg": {
         "folder": "GG"
       },
-      "psx": {
+      "ps1": {
         "folder": "PS"
       },
       "arcade": {
         "folder": "ARCADE"
       },
-      "fbneo": {
-        "folder": "FBNEO"
-      },
       "neogeo": {
         "folder": "NEOGEO"
       },
-      "neogeocd": {
+      "neocd": {
         "folder": "NEOCD"
       },
-      "atari2600": {
+      "2600": {
         "folder": "ATARI"
       },
-      "atari5200": {
+      "5200": {
         "folder": "FIFTYTWOHUNDRED"
       },
-      "atari7800": {
+      "7800": {
         "folder": "SEVENTYEIGHTHUNDRED"
       },
       "lynx": {
@@ -65,31 +62,28 @@
       "ngp": {
         "folder": "NGP"
       },
-      "pcengine": {
+      "pce": {
         "folder": "PCE"
       },
-      "pcenginecd": {
+      "pcecd": {
         "folder": "PCECD"
       },
-      "wonderswan": {
+      "ws": {
         "folder": "WS"
-      },
-      "wonderswancolor": {
-        "folder": "WSC"
       },
       "segacd": {
         "folder": "SEGACD"
       },
-      "sega32x": {
+      "32x": {
         "folder": "THIRTYTWOX"
       },
-      "virtualboy": {
+      "vb": {
         "folder": "VB"
       },
       "coleco": {
         "folder": "COLECO"
       },
-      "intellivision": {
+      "intv": {
         "folder": "INTELLIVISION"
       },
       "msx": {
@@ -107,7 +101,7 @@
       "gameandwatch": {
         "folder": "GW"
       },
-      "amstradcpc": {
+      "cpc": {
         "folder": "CPC"
       },
       "c64": {
@@ -116,13 +110,13 @@
       "amiga": {
         "folder": "AMIGA"
       },
-      "zxspectrum": {
+      "spectrum": {
         "folder": "ZXS"
       },
       "nds": {
         "folder": "NDS"
       },
-      "poke": {
+      "pokemini": {
         "folder": "POKE"
       },
       "sgb": {
@@ -143,7 +137,7 @@
       "atarist": {
         "folder": "ATARIST"
       },
-      "supergrafx": {
+      "sgfx": {
         "folder": "SGFX"
       }
     }

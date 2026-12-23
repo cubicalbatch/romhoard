@@ -1,16 +1,19 @@
-"""Tests for game-related views (delete, rename)."""
+"""Tests for game-related views (delete, edit, merge, detail)."""
 
 import re
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from library.models import Game, GameImage, ROM, ROMSet, System
 from romcollections.models import Collection, CollectionEntry
+from tests.conftest import create_test_image
 
 
 @pytest.fixture
@@ -34,21 +37,19 @@ def game(db, system):
     )
 
 
-@pytest.fixture
-def game_with_image(db, game, tmp_path):
-    """Create a game with an associated image file on disk."""
-    # Create a temp image file
-    image_file = tmp_path / "test_image.png"
-    image_file.write_bytes(b"fake image data")
-
-    GameImage.objects.create(
+def add_image(
+    game: Game, path: Path, source: str, image_type: str = "cover"
+) -> GameImage:
+    """Register an image file, written to disk, for a game."""
+    path.write_bytes(b"fake image data")
+    return GameImage.objects.create(
         game=game,
-        file_path=str(image_file),
-        file_name="test_image.png",
+        file_path=str(path),
+        file_name=path.name,
         file_size=15,
-        image_type="cover",
+        image_type=image_type,
+        source=source,
     )
-    return game
 
 
 class TestDeleteGameView:
@@ -66,20 +67,62 @@ class TestDeleteGameView:
         )
         assert not Game.objects.filter(pk=game.pk).exists()
 
-    def test_delete_game_removes_image_files(self, client, game_with_image, tmp_path):
-        """Test that deleting a game also deletes its image files from disk."""
-        game = game_with_image
-        image = game.images.first()
-        image_path = Path(image.file_path)
+    @pytest.mark.parametrize("source", ["downloaded", "uploaded"])
+    def test_delete_game_removes_images_romhoard_made(
+        self, client, game, tmp_path, source, django_capture_on_commit_callbacks
+    ):
+        """Downloaded and uploaded artwork goes away with its game."""
+        image = add_image(game, tmp_path / "cover.png", source)
 
-        # Verify file exists before deletion
-        assert image_path.exists()
+        with django_capture_on_commit_callbacks(execute=True):
+            response = client.post(reverse("library:delete_game", args=[game.pk]))
 
-        response = client.post(reverse("library:delete_game", args=[game.pk]))
         assert response.status_code == 200
+        assert not Path(image.file_path).exists()
 
-        # Verify image file was deleted
-        assert not image_path.exists()
+    def test_delete_game_keeps_artwork_from_rom_folder(
+        self, client, game, tmp_path, django_capture_on_commit_callbacks
+    ):
+        """Scanned artwork is the user's own file, never ours to delete."""
+        image = add_image(game, tmp_path / "Test Game.png", "scanned")
+
+        with django_capture_on_commit_callbacks(execute=True):
+            response = client.post(reverse("library:delete_game", args=[game.pk]))
+
+        assert response.status_code == 200
+        assert not Game.objects.filter(pk=game.pk).exists()
+        assert Path(image.file_path).exists()
+
+    def test_delete_game_survives_undeletable_image(
+        self, client, game, tmp_path, django_capture_on_commit_callbacks
+    ):
+        """A read-only image folder does not turn the deletion into an error."""
+        add_image(game, tmp_path / "cover.png", "downloaded")
+
+        with (
+            patch.object(Path, "unlink", side_effect=PermissionError("read-only")),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            response = client.post(reverse("library:delete_game", args=[game.pk]))
+
+        assert response.status_code == 200
+        assert not Game.objects.filter(pk=game.pk).exists()
+
+    def test_failed_delete_keeps_image_files(
+        self, client, game, tmp_path, django_capture_on_commit_callbacks
+    ):
+        """Files go only once the rows are gone, so an error loses nothing."""
+        image = add_image(game, tmp_path / "cover.png", "downloaded")
+
+        with (
+            patch.object(Game, "delete", side_effect=RuntimeError("db error")),
+            django_capture_on_commit_callbacks(execute=True),
+            pytest.raises(RuntimeError),
+        ):
+            client.post(reverse("library:delete_game", args=[game.pk]))
+
+        assert Path(image.file_path).exists()
+        assert GameImage.objects.filter(pk=image.pk).exists()
 
     def test_delete_game_not_found(self, client, db):
         """Test deleting a non-existent game returns 404."""
@@ -94,145 +137,6 @@ class TestDeleteGameView:
         response = client.post(reverse("library:delete_game", args=[game.pk]))
         assert response.status_code == 200
         assert not ROMSet.objects.filter(pk=rom_set_pk).exists()
-
-
-class TestRenameGameView:
-    def test_rename_game_requires_post(self, client, game):
-        """Test that rename_game requires POST method."""
-        response = client.get(reverse("library:rename_game", args=[game.pk]))
-        assert response.status_code == 405  # Method Not Allowed
-
-    def test_rename_game_success(self, client, game):
-        """Test successful game rename."""
-        new_name = "Renamed Game"
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": new_name},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 200
-
-        game.refresh_from_db()
-        assert game.name == new_name
-        assert game.name_source == Game.SOURCE_MANUAL
-
-    def test_rename_game_empty_name(self, client, game):
-        """Test that renaming to empty name fails."""
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": ""},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 400
-        assert b"Name cannot be empty" in response.content
-
-    def test_rename_game_whitespace_only(self, client, game):
-        """Test that renaming to whitespace-only name fails."""
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": "   "},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 400
-
-    def test_rename_game_duplicate_name(self, client, game, system):
-        """Test that renaming to an existing name (same system) fails."""
-        # Create another game with the target name
-        Game.objects.create(
-            name="Existing Game",
-            system=system,
-            name_source=Game.SOURCE_FILENAME,
-        )
-
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": "Existing Game"},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 400
-        assert b"A game with this name already exists" in response.content
-
-    def test_rename_game_same_name_different_system(self, client, game, db):
-        """Test that renaming to a name on different system succeeds."""
-        # Create another system and game
-        other_system = System.objects.create(
-            name="Other System",
-            slug="other-system",
-            extensions=[".bin"],
-            folder_names=["other"],
-        )
-        Game.objects.create(
-            name="Target Name",
-            system=other_system,
-            name_source=Game.SOURCE_FILENAME,
-        )
-
-        # Should succeed because it's on a different system
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": "Target Name"},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 200
-
-        game.refresh_from_db()
-        assert game.name == "Target Name"
-
-    def test_rename_game_updates_collection_entries(self, client, game, db):
-        """Test that renaming a game updates CollectionEntry references."""
-        # Create a collection with an entry for this game
-        collection = Collection.objects.create(
-            slug="test-collection",
-            name="Test Collection",
-        )
-        entry = CollectionEntry.objects.create(
-            collection=collection,
-            game_name=game.name,
-            system_slug=game.system.slug,
-            position=0,
-        )
-
-        new_name = "Renamed Game"
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": new_name},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 200
-
-        entry.refresh_from_db()
-        assert entry.game_name == new_name
-
-    def test_rename_game_not_found(self, client, db):
-        """Test renaming a non-existent game returns 404."""
-        response = client.post(
-            reverse("library:rename_game", args=[99999]),
-            {"name": "New Name"},
-        )
-        assert response.status_code == 404
-
-    def test_rename_game_non_htmx_redirect(self, client, game):
-        """Test that non-HTMX requests redirect to game detail."""
-        new_name = "Renamed Game"
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": new_name},
-        )
-        assert response.status_code == 302
-        assert response.url == reverse("library:game_detail", args=[game.pk])
-
-    def test_rename_game_same_name_succeeds(self, client, game):
-        """Test that renaming to the same name succeeds (no-op)."""
-        original_name = game.name
-        response = client.post(
-            reverse("library:rename_game", args=[game.pk]),
-            {"name": original_name},
-            HTTP_HX_REQUEST="true",
-        )
-        assert response.status_code == 200
-
-        game.refresh_from_db()
-        assert game.name == original_name
 
 
 class TestEditGameView:
@@ -281,7 +185,7 @@ class TestEditGameView:
             {"name": game.name, "system": "nonexistent-system"},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 400
+        assert response.status_code == 200  # HTMX swaps no 4xx response
         assert b"Invalid system selected" in response.content
 
     def test_edit_game_change_system_duplicate_name(self, client, game, db):
@@ -304,8 +208,11 @@ class TestEditGameView:
             {"name": game.name, "system": new_system.slug},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 400
-        assert b"A game with this name already exists in the selected system" in response.content
+        assert response.status_code == 200  # HTMX swaps no 4xx response
+        assert (
+            b"A game with this name already exists in the selected system"
+            in response.content
+        )
 
     def test_edit_game_change_system_updates_collection_entries(self, client, game, db):
         """Test that changing system updates CollectionEntry references."""
@@ -373,13 +280,256 @@ class TestEditGameView:
         assert game.system == system
 
 
+class TestEditGameValidation:
+    """Invalid input changes nothing and is shown in the form."""
+
+    def post(self, client, game, **data):
+        return client.post(
+            reverse("library:edit_game", args=[game.pk]),
+            {"name": game.name, "system": game.system.slug, **data},
+            HTTP_HX_REQUEST="true",
+        )
+
+    @pytest.mark.parametrize(
+        "data, error",
+        [
+            ({"name": "  "}, "Name cannot be empty"),
+            ({"screenscraper_id": "abc"}, "ScreenScraper ID must be a positive"),
+            ({"screenscraper_id": "-1"}, "ScreenScraper ID must be a positive"),
+            ({"screenscraper_id": str(2**31)}, "ScreenScraper ID must be a positive"),
+            ({"delete_images": "x"}, "Invalid image selection"),
+        ],
+    )
+    def test_invalid_input_saves_nothing(self, client, game, data, error):
+        response = self.post(
+            client, game, description="New text", fetch_metadata_on_save="1", **data
+        )
+
+        assert response.status_code == 200
+        assert "library/_game_edit_form.html" in [t.name for t in response.templates]
+        assert any(error in message for message in response.context["errors"])
+        assert not response.context.get("saved")
+        game.refresh_from_db()
+        assert game.description == ""
+        assert not game.metadata_jobs.exists()
+
+    def test_form_keeps_what_the_user_typed(self, client, game):
+        response = self.post(
+            client, game, name="Typed Name", description="Typed", screenscraper_id="x"
+        )
+
+        assert b'value="Typed Name"' in response.content
+        assert b">Typed</textarea>" in response.content
+
+    def test_case_insensitive_duplicate_is_refused(self, client, game, system):
+        """Collections match games by name regardless of case."""
+        Game.objects.create(name="Other Game", system=system)
+
+        response = self.post(client, game, name="OTHER GAME")
+
+        assert response.context["errors"] == [
+            "A game with this name already exists in the selected system"
+        ]
+
+    def test_case_only_rename_is_allowed(self, client, game):
+        self.post(client, game, name="TEST GAME")
+
+        game.refresh_from_db()
+        assert game.name == "TEST GAME"
+
+
+class TestEditGameSaving:
+    def post(self, client, game, files=None, **data):
+        return client.post(
+            reverse("library:edit_game", args=[game.pk]),
+            {"name": game.name, "system": game.system.slug, **data, **(files or {})},
+            HTTP_HX_REQUEST="true",
+        )
+
+    def test_description_edit_keeps_name_source(self, client, game):
+        """Rescans and ScreenScraper may still improve a name not chosen by hand."""
+        self.post(client, game, description="Better text")
+
+        game.refresh_from_db()
+        assert game.description == "Better text"
+        assert game.name_source == Game.SOURCE_FILENAME
+
+    def test_rename_marks_name_as_manual(self, client, game):
+        self.post(client, game, name="My Name")
+
+        game.refresh_from_db()
+        assert (game.name, game.name_source) == ("My Name", Game.SOURCE_MANUAL)
+
+    @pytest.mark.parametrize(
+        "data", [{"description": "Mine now"}, {"screenscraper_id": "77"}, {}]
+    )
+    def test_any_edit_of_a_collection_placeholder_makes_it_manual(
+        self, client, game, data
+    ):
+        """The hub's cleanup deletes collection placeholders; an edited one is the user's."""
+        game.name_source = Game.SOURCE_COLLECTION
+        game.save()
+
+        self.post(client, game, **data)
+
+        game.refresh_from_db()
+        assert game.name_source == Game.SOURCE_MANUAL
+
+    def test_refused_edit_keeps_the_collection_source(self, client, game):
+        game.name_source = Game.SOURCE_COLLECTION
+        game.save()
+
+        self.post(client, game, name="  ")
+
+        game.refresh_from_db()
+        assert game.name_source == Game.SOURCE_COLLECTION
+
+    def test_saved_edit_reloads_the_game_page(self, client, game):
+        """The page behind the modal shows the new name, with a confirmation."""
+        response = self.post(client, game, name="Fresh Name")
+
+        url = reverse("library:game_detail", args=[game.pk])
+        assert response.status_code == 200
+        assert response["HX-Redirect"] == url
+        page = client.get(url).content.decode()
+        assert "<h1" in page and "Fresh Name</h1>" in page
+        assert "Changes saved" in page
+
+    def test_failed_image_upload_is_reported_on_the_reloaded_page(
+        self, client, game, tmp_path, settings
+    ):
+        settings.IMAGE_STORAGE_PATH = str(tmp_path / "metadata")
+        upload = SimpleUploadedFile("bad.png", b"not an image", content_type="image/png")
+
+        response = self.post(client, game, files={"cover_image": upload})
+
+        assert response["HX-Redirect"] == reverse("library:game_detail", args=[game.pk])
+        page = client.get(response["HX-Redirect"]).content.decode()
+        assert "Cover upload failed" in page
+
+    def test_screenscraper_id_is_saved_and_cleared(self, client, game):
+        self.post(client, game, screenscraper_id=" 1234 ")
+        game.refresh_from_db()
+        assert game.screenscraper_id == 1234
+
+        self.post(client, game, screenscraper_id="")
+        game.refresh_from_db()
+        assert game.screenscraper_id is None
+
+    def test_rename_moves_collection_entries_whatever_their_case(
+        self, client, game, system
+    ):
+        collection = Collection.objects.create(slug="mine", name="Mine")
+        entry = CollectionEntry.objects.create(
+            collection=collection,
+            game_name="TEST game",
+            system_slug=system.slug,
+            position=0,
+        )
+
+        self.post(client, game, name="Renamed Game")
+
+        entry.refresh_from_db()
+        assert entry.game_name == "Renamed Game"
+
+    def test_rename_onto_an_entry_already_listed(self, client, game, system):
+        """A collection listing both names keeps one entry, without a crash."""
+        collection = Collection.objects.create(slug="mine", name="Mine")
+        for position, name in enumerate(["Test Game", "renamed game"]):
+            CollectionEntry.objects.create(
+                collection=collection,
+                game_name=name,
+                system_slug=system.slug,
+                position=position,
+            )
+
+        response = self.post(client, game, name="Renamed Game")
+
+        assert response.status_code == 200
+        assert list(collection.entries.values_list("game_name", flat=True)) == [
+            "renamed game"
+        ]
+
+    def test_failed_save_keeps_collection_entries(self, client, game, system):
+        """The rename and its collection entries change together or not at all."""
+        collection = Collection.objects.create(slug="mine", name="Mine")
+        entry = CollectionEntry.objects.create(
+            collection=collection,
+            game_name=game.name,
+            system_slug=system.slug,
+            position=0,
+        )
+
+        with (
+            patch(
+                "library.views.game.CollectionEntry.objects.filter",
+                side_effect=RuntimeError("db error"),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            self.post(client, game, name="Renamed Game")
+
+        game.refresh_from_db()
+        entry.refresh_from_db()
+        assert game.name == entry.game_name == "Test Game"
+
+    def test_new_cover_replaces_the_old_one(
+        self, client, game, tmp_path, settings, django_capture_on_commit_callbacks
+    ):
+        """Only the uploaded cover's file goes; a scanned one is the user's."""
+        settings.IMAGE_STORAGE_PATH = str(tmp_path / "metadata")
+        old_covers = [
+            add_image(game, tmp_path / "downloaded.png", "downloaded"),
+            add_image(game, tmp_path / "Test Game.png", "scanned"),
+        ]
+        screenshot = add_image(
+            game, tmp_path / "shot.png", "downloaded", image_type="screenshot"
+        )
+        upload = SimpleUploadedFile(
+            "new.png", create_test_image(10, 10), content_type="image/png"
+        )
+
+        with django_capture_on_commit_callbacks(execute=True):
+            response = self.post(client, game, files={"cover_image": upload})
+
+        assert response.status_code == 200
+        [cover] = game.images.filter(image_type="cover")
+        assert cover.source == "uploaded"
+        assert game.images.filter(pk=screenshot.pk).exists()
+        assert not Path(old_covers[0].file_path).exists()
+        assert Path(old_covers[1].file_path).exists()
+
+    def test_removed_images_keep_user_files(
+        self, client, game, tmp_path, django_capture_on_commit_callbacks
+    ):
+        images = [
+            add_image(game, tmp_path / "uploaded.png", "uploaded"),
+            add_image(game, tmp_path / "scanned.png", "scanned"),
+        ]
+
+        with django_capture_on_commit_callbacks(execute=True):
+            self.post(client, game, delete_images=[str(i.pk) for i in images])
+
+        assert not game.images.exists()
+        assert not Path(images[0].file_path).exists()
+        assert Path(images[1].file_path).exists()
+
+    def test_other_games_images_are_untouched(self, client, game, system, tmp_path):
+        other = Game.objects.create(name="Other", system=system)
+        image = add_image(other, tmp_path / "other.png", "downloaded")
+
+        self.post(client, game, delete_images=[str(image.pk)])
+
+        assert GameImage.objects.filter(pk=image.pk).exists()
+
+
 class TestGameMergeSearchView:
     """Tests for game_search_for_merge view."""
 
     def test_search_returns_matching_games(self, client, game, system):
         """Test that search returns games matching query."""
         # Create additional games
-        other_game = Game.objects.create(
+        Game.objects.create(
             name="Another Test Game",
             system=system,
             name_source=Game.SOURCE_FILENAME,
@@ -480,6 +630,15 @@ class TestMergeGameView:
         source_romset.refresh_from_db()
         assert source_romset.game == target_game
 
+    def assert_refused(self, response, game, error: str) -> None:
+        """A refused merge answers 200 so HTMX shows the error in the edit form."""
+        assert response.status_code == 200
+        assert "library/_game_edit_form.html" in [t.name for t in response.templates]
+        assert any(error in message for message in response.context["errors"])
+        assert error in response.content.decode()
+        assert "HX-Redirect" not in response
+        assert Game.objects.filter(pk=game.pk).exists()
+
     def test_merge_requires_target_game_id(self, client, game):
         """Test that merge requires target_game_id."""
         response = client.post(
@@ -487,8 +646,16 @@ class TestMergeGameView:
             {},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 400
-        assert b"Target game is required" in response.content
+        self.assert_refused(response, game, "Target game is required")
+
+    @pytest.mark.parametrize("target", ["abc", "1.5", "-3", str(2**70)])
+    def test_merge_invalid_target(self, client, game, target):
+        response = client.post(
+            reverse("library:merge_game", args=[game.pk]),
+            {"target_game_id": target},
+            HTTP_HX_REQUEST="true",
+        )
+        self.assert_refused(response, game, "Invalid target game")
 
     def test_merge_target_not_found(self, client, game):
         """Test that merge fails if target game doesn't exist."""
@@ -497,7 +664,7 @@ class TestMergeGameView:
             {"target_game_id": 99999},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 404
+        self.assert_refused(response, game, "Target game not found")
 
     def test_merge_different_systems_fails(self, client, game, db):
         """Test that merge fails if games are from different systems."""
@@ -517,8 +684,9 @@ class TestMergeGameView:
             {"target_game_id": target_game.pk},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 400
-        assert b"Cannot merge games from different systems" in response.content
+        self.assert_refused(
+            response, game, "Cannot merge games from different systems"
+        )
 
     def test_merge_into_itself_fails(self, client, game):
         """Test that merge fails if trying to merge game into itself."""
@@ -527,8 +695,7 @@ class TestMergeGameView:
             {"target_game_id": game.pk},
             HTTP_HX_REQUEST="true",
         )
-        assert response.status_code == 400
-        assert b"Cannot merge a game into itself" in response.content
+        self.assert_refused(response, game, "Cannot merge a game into itself")
 
     def test_merge_source_not_found(self, client, db):
         """Test that merge fails if source game doesn't exist."""
@@ -672,3 +839,60 @@ class TestGameDetailReleaseTags:
             client.get(url)
 
         assert len(with_tags) == len(baseline)
+
+
+class TestGameDetail:
+    def test_mix_image_is_the_hero(self, client, game, tmp_path):
+        """The mix shows box, screen and logo together: it wins over the cover."""
+        add_image(game, tmp_path / "cover.png", "downloaded")
+        mix = add_image(game, tmp_path / "mix.png", "downloaded", image_type="mix")
+
+        response = client.get(reverse("library:game_detail", args=[game.pk]))
+
+        assert response.context["hero_image"] == mix
+        assert response.context["cover_image"].image_type == "cover"
+
+    def test_cover_then_screenshot_are_fallbacks(self, client, game, tmp_path):
+        shot = add_image(game, tmp_path / "s.png", "downloaded", image_type="screenshot")
+        url = reverse("library:game_detail", args=[game.pk])
+        assert client.get(url).context["hero_image"] == shot
+
+        cover = add_image(game, tmp_path / "c.png", "downloaded")
+        assert client.get(url).context["hero_image"] == cover
+
+    def test_collections_listed_whatever_the_case(self, client, game, system):
+        collection = Collection.objects.create(creator="me", slug="mine", name="Mine")
+        CollectionEntry.objects.create(
+            collection=collection,
+            game_name="TEST GAME",
+            system_slug=system.slug,
+            position=0,
+        )
+
+        response = client.get(reverse("library:game_detail", args=[game.pk]))
+
+        assert [e.collection for e in response.context["collection_entries"]] == [
+            collection
+        ]
+
+    def test_query_count_does_not_grow_with_genres(self, client, game):
+        from library.models import Genre
+
+        url = reverse("library:game_detail", args=[game.pk])
+
+        def add_genres(names: list[str]) -> None:
+            for name in names:
+                parent = Genre.objects.create(name=name, slug=name.lower())
+                child = Genre.objects.create(
+                    name=f"{name} / Sub", slug=f"{name.lower()}-sub", parent=parent
+                )
+                game.genres.add(child)
+
+        add_genres(["Action"])
+        with CaptureQueriesContext(connection) as few:
+            client.get(url)
+        add_genres(["Puzzle", "Racing", "Sports"])
+        with CaptureQueriesContext(connection) as many:
+            client.get(url)
+
+        assert len(many) == len(few)

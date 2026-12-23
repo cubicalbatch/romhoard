@@ -123,7 +123,7 @@ class TestPauseState:
 
 @pytest.mark.django_db
 @patch.dict(os.environ, CREDENTIALS)
-@patch("library.metadata.screenscraper.requests.get")
+@patch("library.metadata.screenscraper.requests.Session.get")
 class TestThrottleResponses:
     def _respond(self, mock_get, status):
         response = Mock(spec=Response)

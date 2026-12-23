@@ -13,8 +13,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
-import requests
 from django.utils import timezone
+
+from library.archive import SUPPORTED_ARCHIVE_EXTENSIONS
 
 from .base import LookupResult, LookupService
 
@@ -22,6 +23,20 @@ if TYPE_CHECKING:
     from library.models import System
 
 logger = logging.getLogger(__name__)
+
+# Confidence of a CRC or title-checked romnom match. Stored with cached romnom
+# matches as the mark that their title was checked against all known names.
+EXACT_LOOKUP_CONFIDENCE = 0.85
+
+# Separates an archive from its member in a ROM path ("pack.zip!game.nes").
+# A bare "!" is common in filenames ("Bang!.zip", "Punch Out!!.nes").
+_ARCHIVE_MEMBER_SEPARATOR = re.compile(
+    rf"(?:{'|'.join(map(re.escape, sorted(SUPPORTED_ARCHIVE_EXTENSIONS)))})!",
+    re.IGNORECASE,
+)
+
+# Separates a title from its subtitle; a hyphen inside a word does not.
+_SUBTITLE_SEPARATOR = re.compile(r":\s*|\s+[-–—]\s*|[-–—]\s+")
 
 
 def normalize_name(name: str) -> str:
@@ -48,15 +63,13 @@ def normalize_name(name: str) -> str:
     name = unicodedata.normalize("NFKD", name)
     name = "".join(c for c in name if not unicodedata.combining(c))
 
-    # Remove common articles
-    articles = ["the ", "a ", "an "]
-    for article in articles:
-        if name.startswith(article):
-            name = name[len(article) :]
-
     # Convert hyphens, en-dashes, em-dashes, slashes, colons, underscores into spaces
     # BEFORE removing other punctuation to avoid merging words (e.g. Pac-Man -> pac man)
     name = re.sub(r"[\-–—/:_]", " ", name)
+
+    # Remove leading articles, all of them: "The A Train", "A-Train" and
+    # "A Train" are one title.
+    name = re.sub(r"^(?:(?:the|an|a)\s+)+", "", name.lstrip())
 
     # Remove punctuation and special characters
     name = re.sub(r"[^\w\s]", "", name)
@@ -165,22 +178,28 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _same_romanization(norm_a: str, norm_b: str) -> bool:
+    """True when titles are equal after folding romanizations and spaces."""
+    fold_a, fold_b = (
+        "".join(_fold_jp(token) for token in name.split()) for name in (norm_a, norm_b)
+    )
+    return bool(fold_a) and fold_a == fold_b
+
+
 def _jp_score(norm_game: str, norm_api: str) -> float:
     """Conservative JP-romanization comparison pass (P3c).
 
     Returns 1.0 for fold-equal or squash-equal (de-spaced) forms, else a
     Jaccard-style ratio counting token pairs within edit distance <= 2
-    (>= 4 chars) as one shared token. Never lowers a score; callers apply
-    it only after the consistency gates.
+    (>= 4 chars) as one shared token. Similar tokens are no proof of identity
+    ("Mario"/"Wario"), so that ratio stays below 1.0. Never lowers a score;
+    callers apply it only after the consistency gates.
     """
+    if _same_romanization(norm_game, norm_api):
+        return 1.0
     game_tokens = [_fold_jp(t) for t in norm_game.split()]
     api_tokens = [_fold_jp(t) for t in norm_api.split()]
-    if not game_tokens or not api_tokens:
-        return 0.0
-    if game_tokens == api_tokens or "".join(game_tokens) == "".join(api_tokens):
-        return 1.0
     matched = set()
-    shared = 0
     for gt in game_tokens:
         for idx, at in enumerate(api_tokens):
             if idx in matched:
@@ -188,12 +207,12 @@ def _jp_score(norm_game: str, norm_api: str) -> float:
             if gt == at or (
                 len(gt) >= 4 and len(at) >= 4 and _levenshtein(gt, at) <= 2
             ):
-                shared += 1
                 matched.add(idx)
                 break
+    shared = len(matched)
     if not shared:
         return 0.0
-    return shared / (len(set(game_tokens)) + len(set(api_tokens)) - shared)
+    return min(shared / (len(game_tokens) + len(api_tokens) - shared), 0.95)
 
 
 def _extract_numbers(norm_name: str) -> set[int]:
@@ -247,6 +266,25 @@ def _check_number_consistency(norm1: str, norm2: str) -> bool:
     return True
 
 
+def _subtitle_after(norm_title: str, name: str) -> str | None:
+    """Return the subtitle of name if its main title equals norm_title."""
+    for separator in _SUBTITLE_SEPARATOR.finditer(name):
+        if normalize_name(name[: separator.start()]) == norm_title:
+            return name[separator.end() :]
+    return None
+
+
+def _adds_sequel_number(norm_title: str, subtitle: str) -> bool:
+    """True when a subtitle carries a sequel number the title does not have.
+
+    A number joined to a word ("18-Hole Golf") describes; a standalone one
+    ("Battle Network 2") counts sequels.
+    """
+    standalone = re.sub(r"\b\d+-(?=[A-Za-z])", "", subtitle)
+    added = _extract_numbers(normalize_name(standalone)) - _extract_numbers(norm_title)
+    return any(number >= 2 for number in added)
+
+
 def _subtitle_guard(norm_identity: str, candidates: list[str]) -> bool:
     """True when a subtitle in the identity is missing from every candidate.
 
@@ -283,9 +321,14 @@ def _is_notgame_placeholder(names: list[str]) -> bool:
 
 
 def _reject_placeholder(lookup_type: str, value: str, result: dict | None) -> dict | None:
-    """Zero out a crc/romnom result whose only name is a placeholder."""
-    names = [result.get("name", "")] if result else []
-    if result and _is_notgame_placeholder(names):
+    """Zero out a crc/romnom result that has no clean name.
+
+    A clean alias replaces a placeholder main name.
+    """
+    if not result:
+        return None
+    clean = _clean_names([result.get("name", ""), *result.get("all_names", [])])
+    if not clean:
         logger.info(
             "placeholder rejected type=%s value=%s name=%s",
             lookup_type,
@@ -293,7 +336,7 @@ def _reject_placeholder(lookup_type: str, value: str, result: dict | None) -> di
             result.get("name", ""),
         )
         return None
-    return result
+    return {**result, "name": clean[0]}
 
 
 _SYSTEM_FAMILIES: dict[str, list[str]] | None = None
@@ -415,27 +458,17 @@ def calculate_match_score(game_name: str, api_name: str) -> float:
         return 1.0
 
     # Hard identity gates before any subtitle/substring leniency: the "Vs."
-    # hardware prefix and sequel numbers decide identity. Numbers inside a
-    # separator-introduced subtitle ("ArduGolf - 18-Hole Golf Simulation")
-    # are subtitle text, not sequel continuation — judge the main title in
-    # that case; a bare continuation ("Mega Man 2 Deluxe") stays rejected.
+    # hardware prefix and sequel numbers decide identity. Numbers inside the
+    # candidate's subtitle ("ArduGolf - 18-Hole Golf Simulation") are subtitle
+    # text unless they count sequels ("Mega Man: Battle Network 2").
     if norm_game.startswith("vs ") != norm_api.startswith("vs "):
         return 0.0
 
-    if not _check_number_consistency(norm_game, norm_api):
-        main_parts = re.split(r"\s*[:\-–—]\s*", api_name)
-        main_api = normalize_name(main_parts[0]) if len(main_parts) > 1 else ""
-        if not main_api or not _check_number_consistency(norm_game, main_api):
-            return 0.0
-
-    # P3a: the candidate is the identity plus a subtitle ("ArduGolf - 18-Hole
-    # Golf Simulation"): the main titles are equal by construction, so judge
-    # the main title only. A bare-number continuation ("Mega Man 2") is a
-    # sequel, not a subtitle. (_subtitle_guard covers the opposite order.)
-    if norm_game and norm_api.startswith(f"{norm_game} "):
-        subtitle = norm_api[len(norm_game) + 1 :].strip()
-        if subtitle and any(w.isalpha() for w in subtitle.split()):
-            return 0.85
+    subtitle = _subtitle_after(norm_game, api_name)
+    if not _check_number_consistency(norm_game, norm_api) and (
+        subtitle is None or _adds_sequel_number(norm_game, subtitle)
+    ):
+        return 0.0
 
     # P3c: conservative JP-romanization fold pass (madoh/madou,
     # Daimakaimura/Daimakai Mura, gryps/grips).
@@ -454,6 +487,14 @@ def calculate_match_score(game_name: str, api_name: str) -> float:
     meaningful_overlap = overlap - CONSOLE_TERMS - STOPWORDS
     if not meaningful_overlap:
         return 1.0 if jp >= 1.0 else 0.0
+
+    # P3a: the candidate is the identity plus a subtitle ("ArduGolf - 18-Hole
+    # Golf Simulation"): the main titles are equal, so the length of the
+    # subtitle must not count against it. (_subtitle_guard covers the
+    # opposite order.)
+    if subtitle and any(w.isalpha() for w in normalize_name(subtitle).split()):
+        return 0.85
+
     # Substring match precision:
     # Substring match shorter in longer (on word boundaries) awards 0.85 ONLY IF:
     # - Shorter has at least 2 meaningful words, OR
@@ -535,7 +576,8 @@ def _rank_candidates(
     A tie at the top between different SS game ids rejects everything, except
     an exact tie at 1.0 (SS duplicate entries: lowest id wins) and — P3d,
     flagged ``matching_tie_expand_enabled`` — ties >= 0.85 whose titles share
-    a version-stripped base (mapped system preferred, then lowest id).
+    a version-stripped base (mapped system preferred, then lowest id), if
+    every candidate with another base is at least 0.15 behind.
     """
     pool = sorted(candidates, key=lambda c: c["confidence"], reverse=True)
     if not pool:
@@ -557,6 +599,13 @@ def _rank_candidates(
             and _ties_share_base([top["name"], *[t["name"] for t in tied]])
             and _flag_enabled("matching_tie_expand_enabled")
         ):
+            base = _title_base(top["name"])
+            unrelated = max(
+                (c["confidence"] for c in pool if _title_base(c["name"]) != base),
+                default=0.0,
+            )
+            if unrelated > top["confidence"] - 0.15:
+                return None
             top = min(
                 [top, *tied],
                 key=lambda c: (
@@ -612,22 +661,52 @@ def _ties_share_base(names: list[str]) -> bool:
     return len(bases) == 1 and "" not in bases
 
 
+def _title_text(text: str) -> str:
+    """Normalized title without parenthetical alt-titles.
+
+    P3b: alt-titles ("Donkey Kong (Donkey Kong '94)") are not words of the
+    title itself.
+    """
+    return normalize_name(re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text))
+
+
+def _title_words(normalized: str) -> set[str]:
+    """Meaningful words of a normalized title, romanization-folded (P3c)."""
+    words = set(normalized.split()) - STOPWORDS - CONSOLE_TERMS
+    return {_fold_jp(word) for word in words}
+
+
 def _candidate_omits_identity_words(identity: str, candidates: list[str]) -> bool:
     """True if every candidate omits a meaningful word from the identity.
 
-    P3b: parenthetical alt-titles ("Donkey Kong (Donkey Kong '94)") do not
-    belong to the word sets — they are not identity words the candidate
-    must preserve.
+    P3c: other romanizations and word breaks keep the word
+    ("Madoh"/"Madou"); merely similar words ("Mario"/"Wario") do not.
     """
-
-    def _words(text: str) -> set[str]:
-        stripped = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
-        return set(normalize_name(stripped).split()) - STOPWORDS - CONSOLE_TERMS
-
-    identity_words = _words(identity)
+    norm_identity = _title_text(identity)
+    identity_words = _title_words(norm_identity)
     if not identity_words:
         return False
-    return all(not identity_words <= _words(candidate) for candidate in candidates)
+    return not any(
+        identity_words <= _title_words(candidate)
+        or _same_romanization(norm_identity, candidate)
+        for candidate in map(_title_text, candidates)
+    )
+
+
+def _candidate_adds_words(identity: str, candidates: list[str]) -> bool:
+    """True if every candidate holds a meaningful word the identity lacks.
+
+    Rescues accept a shortened title ("Magical Quest" for "Magical Quest
+    Starring Mickey"), never one that swaps a word ("Dr. Wario" for
+    "Dr. Mario").
+    """
+    norm_identity = _title_text(identity)
+    identity_words = _title_words(norm_identity)
+    return not any(
+        _title_words(candidate) <= identity_words
+        or _same_romanization(norm_identity, candidate)
+        for candidate in map(_title_text, candidates)
+    )
 
 
 def _extract_romnom(file_path: str, archive_as_rom: bool) -> str:
@@ -643,27 +722,15 @@ def _extract_romnom(file_path: str, archive_as_rom: bool) -> str:
     This mirrors how CRC works (hash of actual ROM, not archive).
 
     Args:
-        file_path: ROM path, may contain "!" for archive contents
+        file_path: ROM path, "archive!member" for archive contents
         archive_as_rom: If True, use archive name; else use inner file name
     """
+    separator = _ARCHIVE_MEMBER_SEPARATOR.search(file_path)
+    if not separator:
+        return Path(file_path).name
     if archive_as_rom:
-        # For arcade systems, always use the archive filename
-        # "/roms/arcade/pacman.zip" → "pacman.zip"
-        # "/roms/arcade/pacman.zip!pacman/game.rom" → "pacman.zip"
-        if "!" in file_path:
-            archive_path = file_path.split("!")[0]
-            return Path(archive_path).name
-        return Path(file_path).name
-    elif re.search(r"\.\w{1,4}!", file_path):
-        # For regular systems with archives, use the inner ROM filename.
-        # The separator is an extension followed by "!" — NOT the first "!",
-        # which is common inside filenames (e.g. "Punch Out!! (U) [b1].zip!
-        # Punch Out!! (U) [b1].nes" → "Punch Out!! (U) [b1].nes").
-        return re.split(r"\.\w{1,4}!", file_path, maxsplit=1)[-1].split("/")[-1]
-    else:
-        # Loose file
-        # "Super Mario World.smc" → "Super Mario World.smc"
-        return Path(file_path).name
+        return Path(file_path[: separator.end() - 1]).name
+    return Path(file_path[separator.end() :]).name
 
 
 def _extract_rom_stem(file_path: str, archive_as_rom: bool = False) -> str:
@@ -859,16 +926,15 @@ class ScreenScraperLookupService(LookupService):
 
     name = "screenscraper"
 
-    def __init__(self):
-        self._client = None
-
     def _get_client(self):
-        """Lazy-load the ScreenScraper client."""
-        if self._client is None:
-            from library.metadata.screenscraper import ScreenScraperClient
+        """Create a client with the credentials stored right now.
 
-            self._client = ScreenScraperClient()
-        return self._client
+        The service instance lives as long as the process, so a kept client
+        would go on using credentials the user has changed.
+        """
+        from library.metadata.screenscraper import ScreenScraperClient
+
+        return ScreenScraperClient()
 
     def lookup(  # noqa: ARG002
         self,
@@ -903,52 +969,46 @@ class ScreenScraperLookupService(LookupService):
             return None
 
         # Check if ScreenScraper credentials are configured
-        client = self._get_client()
-        if not client.has_credentials():
+        if not self._get_client().has_credentials():
             logger.debug("ScreenScraper credentials not configured, skipping lookup")
             return None
 
-        # Try all system IDs in order for exact matches (CRC, romnom)
         allowed_system_ids = get_all_family_system_ids(system)
 
-        def _system_ok(result: LookupResult) -> bool:
+        def _accepted(result: LookupResult | None) -> LookupResult | None:
             """Reject matches ScreenScraper attributed to a different system."""
-            return (
-                result.matched_system_id is None
+            if (
+                result is None
+                or result.matched_system_id is None
                 or str(result.matched_system_id) in allowed_system_ids
+            ):
+                return result
+            logger.warning(
+                "%s match %s for '%s' belongs to system %s, not %s; rejected",
+                result.match_type,
+                result.screenscraper_id,
+                game_name or file_path,
+                result.matched_system_id,
+                sorted(allowed_system_ids),
             )
+            return None
 
-        for system_id in system.all_screenscraper_ids:
-            # Phase 1: CRC lookup (skip for arcade systems)
-            if crc32 and not system.archive_as_rom:
-                result = self._try_crc(crc32, system_id)
-                if result and _system_ok(result):
+        # Phase 1: CRC lookup on every system ID (skip for arcade systems). A
+        # CRC identifies the dump, so it outranks any filename match.
+        if crc32 and not system.archive_as_rom:
+            for system_id in system.all_screenscraper_ids:
+                if result := _accepted(self._try_crc(crc32, system_id)):
                     return result
-                if result:
-                    logger.warning(
-                        "CRC match %s for '%s' belongs to system %s, not %s; rejected",
-                        result.screenscraper_id,
-                        game_name or file_path,
-                        result.matched_system_id,
-                        sorted(allowed_system_ids),
-                    )
 
-            # Phase 2: Romnom lookup (filename-based fallback)
-            if file_path:
-                romnom = _extract_romnom(file_path, system.archive_as_rom)
+        # Phase 2: Romnom lookup (filename-based fallback)
+        if file_path:
+            romnom = _extract_romnom(file_path, system.archive_as_rom)
+            for system_id in system.all_screenscraper_ids:
                 result = self._try_romnom(
                     romnom, system_id, verify_title=not system.archive_as_rom
                 )
-                if result and _system_ok(result):
+                if result := _accepted(result):
                     return result
-                if result:
-                    logger.warning(
-                        "Romnom match %s for '%s' belongs to system %s, not %s; rejected",
-                        result.screenscraper_id,
-                        game_name or file_path,
-                        result.matched_system_id,
-                        sorted(allowed_system_ids),
-                    )
 
         if allow_name_search:
             # Phase 3: Name search (fuzzy matching, last resort).
@@ -984,64 +1044,40 @@ class ScreenScraperLookupService(LookupService):
 
     def _try_crc(self, crc32: str, system_id: int) -> Optional[LookupResult]:
         """Try CRC lookup with caching."""
-        from library.metadata.screenscraper import ScreenScraperRateLimited
-
-        found_in_cache, cached_result = _check_cache("crc", crc32, system_id)
-        if found_in_cache:
-            return (
-                None
-                if cached_result is None
-                else self._result_from_dict(cached_result, match_type="crc32")
+        found_in_cache, result = _check_cache("crc", crc32, system_id)
+        if not found_in_cache:
+            result = _reject_placeholder(
+                "crc", crc32, self._get_client().search_by_crc(crc32, system_id)
             )
-
-        try:
-            result = _reject_placeholder("crc", crc32, self._get_client().search_by_crc(crc32, system_id))
             _save_to_cache("crc", crc32, system_id, result)
-            return (
-                self._result_from_dict(result, match_type="crc32") if result else None
-            )
-        except (requests.RequestException, ScreenScraperRateLimited):
-            raise
-        except Exception as e:
-            logger.debug("ScreenScraper CRC lookup failed for %s: %s", crc32, e)
-            raise
+        return self._result_from_dict(result, match_type="crc32") if result else None
 
     def _try_romnom(
         self, romnom: str, system_id: int, *, verify_title: bool = True
     ) -> Optional[LookupResult]:
         """Try romnom lookup, rejecting title-prefix false positives."""
-        from library.metadata.screenscraper import ScreenScraperRateLimited
-
         found_in_cache, result = _check_cache("romnom", romnom, system_id)
-        try:
-            if not found_in_cache:
-                result = self._get_client().search_by_romnom(romnom, system_id)
-                result = _reject_placeholder("romnom", romnom, result)
+        if result and verify_title and result["confidence"] is None:
+            # Cached without proof of a title check. The cache keeps only the
+            # main name, so a mismatch may be a valid alias: look it up again.
+            found_in_cache = _romnom_title_matches(romnom, result)
 
-            rejected = result is not None and verify_title and not _romnom_title_matches(
-                romnom, result
+        if not found_in_cache:
+            result = _reject_placeholder(
+                "romnom", romnom, self._get_client().search_by_romnom(romnom, system_id)
             )
-            if rejected:
-                assert result is not None
+            if result and verify_title and not _romnom_title_matches(romnom, result):
                 logger.info(
                     "ScreenScraper romnom result rejected: '%s' -> '%s'",
                     romnom,
                     result.get("name"),
                 )
                 result = None
+            if result:
+                result["confidence"] = EXACT_LOOKUP_CONFIDENCE
+            _save_to_cache("romnom", romnom, system_id, result)
 
-            # Also overwrite a cached false positive with a no-match.
-            if not found_in_cache or rejected:
-                _save_to_cache("romnom", romnom, system_id, result)
-
-            return (
-                self._result_from_dict(result, match_type="romnom") if result else None
-            )
-        except (requests.RequestException, ScreenScraperRateLimited):
-            raise
-        except Exception as e:
-            logger.debug("ScreenScraper romnom lookup failed for '%s': %s", romnom, e)
-            raise
+        return self._result_from_dict(result, match_type="romnom") if result else None
 
     def _aggregate_name_search(
         self,
@@ -1061,135 +1097,136 @@ class ScreenScraperLookupService(LookupService):
         aggregate winner returns immediately; otherwise remaining variants run.
         ``issued`` dedupes calls across the game-name and ROM-stem phases.
         """
-        from library.metadata.screenscraper import ScreenScraperRateLimited
-        from library.metadata.screenscraper import _get_search_variants
+        from library.metadata.screenscraper import (
+            _get_search_variants,
+            _normalize_search_name,
+        )
         from library.parser import parse_rom_filename
 
+        client = self._get_client()
         search_ids = expand_system_ids(system)
         mapped_ids = {str(sid) for sid in system.all_screenscraper_ids}
-        searchable_ids = {str(sid) for sid in search_ids}
+        # A parent system's search also returns its child boards' games
+        searchable_ids = get_all_family_system_ids(system) | {
+            str(sid) for sid in search_ids
+        }
         identity_name = parse_rom_filename(
-            f"{query_name}.rom", arcade=system.archive_as_rom
+            f"{query_name}.rom", arcade=system.archive_as_rom, strip_path=False
         )["name"]
+        # Queries drop a leading "The", so compare them without it
+        exact_query = _normalize_search_name(identity_name).lower()
         variants = list(
             dict.fromkeys(
                 _get_search_variants(identity_name) + _get_search_variants(query_name)
             )
         )
 
-        try:
-            candidates: list[dict] = []
-            raw_pool: list[dict] = []  # P3e: every clean result, pre-guards
+        candidates: list[dict] = []
+        raw_pool: list[dict] = []  # P3e: every clean result, pre-guards
 
-            def _search(variant: str, system_id: int) -> None:
-                """Issue one (variant, system) query into the shared pools."""
-                pair = (variant.lower(), system_id)
-                if pair in issued:
-                    return
-                issued.add(pair)
-                for result in self._get_client().search_game(variant, system_id):
-                    if not result.get("id") or str(result.get("system_id")) != str(
-                        system_id
-                    ):
-                        continue
-                    names = _clean_names(
-                        [
-                            n
-                            for n in {
-                                result.get("name", ""),
-                                *result.get("all_names", []),
-                            }
-                            if n
-                        ]
-                    )
-                    if not names:
-                        continue
-                    score = _candidate_score(identity_name, query_name, result)
-                    # P3e eligibility: rescues never override the hard
-                    # "Vs." identity rule or a missing-subtitle verdict.
-                    vs_agrees = normalize_name(
-                        result.get("name", "")
-                    ).startswith("vs ") == normalize_name(
-                        identity_name
-                    ).startswith("vs ")
-                    subtitle_ok = not _subtitle_guard(
-                        identity_name, [normalize_name(n) for n in names]
-                    )
-                    raw_pool.append(
-                        {
-                            "id": result["id"],
-                            "name": result.get("name", ""),
-                            "names": names,
-                            "system_id": int(result["system_id"]),
-                            "score": score,
-                            "exact": variant.strip().lower()
-                            == identity_name.strip().lower(),
-                            "rescuable": vs_agrees and subtitle_ok,
+        def _search(variant: str, system_id: int) -> None:
+            """Issue one (variant, system) query into the shared pools."""
+            pair = (variant.lower(), system_id)
+            if pair in issued:
+                return
+            issued.add(pair)
+            for result in client.search_game(variant, system_id):
+                if (
+                    not result.get("id")
+                    or str(result.get("system_id")) not in searchable_ids
+                ):
+                    continue
+                names = _clean_names(
+                    [
+                        n
+                        for n in {
+                            result.get("name", ""),
+                            *result.get("all_names", []),
                         }
-                    )
-                    if score < 0.6:
-                        continue
-                    # Preserve every meaningful word in the parsed identity.
-                    # This blocks a base game from matching a distinct
-                    # hack/subtitle solely through the 0.85 substring score.
-                    if _subtitle_guard(
-                        identity_name, [normalize_name(n) for n in names]
-                    ) or _candidate_omits_identity_words(identity_name, names):
-                        logger.debug(
-                            "Identity guard rejected '%s' -> '%s'",
-                            identity_name,
-                            result.get("name"),
-                        )
-                        continue
-                    candidates.append(
-                        {
-                            "id": result["id"],
-                            "name": result.get("name", ""),
-                            "system_id": int(result["system_id"]),
-                            "confidence": score,
-                        }
-                    )
-
-            def _finish(winner: dict | None) -> Optional[LookupResult]:
-                if not winner:
+                        if n
+                    ]
+                )
+                if not names:
+                    continue
+                score = _candidate_score(identity_name, query_name, result)
+                # P3e eligibility: rescues never override the hard
+                # "Vs." identity rule or a missing-subtitle verdict.
+                vs_agrees = normalize_name(
+                    result.get("name", "")
+                ).startswith("vs ") == normalize_name(
+                    identity_name
+                ).startswith("vs ")
+                subtitle_ok = not _subtitle_guard(
+                    identity_name, [normalize_name(n) for n in names]
+                )
+                raw_pool.append(
+                    {
+                        "id": result["id"],
+                        "name": result.get("name", ""),
+                        "names": names,
+                        "system_id": int(result["system_id"]),
+                        "score": score,
+                        "exact": variant.strip().lower() == exact_query,
+                        "rescuable": vs_agrees and subtitle_ok,
+                    }
+                )
+                if score < 0.6:
+                    continue
+                # Preserve every meaningful word in the parsed identity.
+                # This blocks a base game from matching a distinct
+                # hack/subtitle solely through the 0.85 substring score.
+                if _subtitle_guard(
+                    identity_name, [normalize_name(n) for n in names]
+                ) or _candidate_omits_identity_words(identity_name, names):
                     logger.debug(
-                        "ScreenScraper name search found no match for '%s'",
-                        query_name,
+                        "Identity guard rejected '%s' -> '%s'",
+                        identity_name,
+                        result.get("name"),
                     )
-                    return None
-                logger.info(
-                    "ScreenScraper name search matched '%s' to '%s' (ID: %s, score: %.2f)",
-                    query_name,
-                    winner["name"],
-                    winner["id"],
-                    winner["confidence"],
+                    continue
+                candidates.append(
+                    {
+                        "id": result["id"],
+                        "name": result.get("name", ""),
+                        "system_id": int(result["system_id"]),
+                        "confidence": score,
+                    }
                 )
-                return self._result_from_dict(winner, match_type="name")
 
-            # Stage 1: the first variant across every searchable system ID.
-            for system_id in search_ids:
-                for variant in variants[:1]:
-                    _search(variant, system_id)
-            winner = _rank_candidates(candidates, mapped_ids, searchable_ids)
-            if winner and winner["confidence"] == 1.0:
-                return _finish(winner)
-
-            # Stage 2: remaining variants, then the full aggregate ranking.
-            for variant in variants[1:]:
-                for system_id in search_ids:
-                    _search(variant, system_id)
-            winner = _rank_candidates(candidates, mapped_ids, searchable_ids)
+        def _finish(winner: dict | None) -> Optional[LookupResult]:
             if not winner:
-                winner = self._rescue_candidates(
-                    identity_name, query_name, raw_pool, mapped_ids, searchable_ids
+                logger.debug(
+                    "ScreenScraper name search found no match for '%s'",
+                    query_name,
                 )
+                return None
+            logger.info(
+                "ScreenScraper name search matched '%s' to '%s' (ID: %s, score: %.2f)",
+                query_name,
+                winner["name"],
+                winner["id"],
+                winner["confidence"],
+            )
+            return self._result_from_dict(winner, match_type="name")
+
+        # Stage 1: the first variant across every searchable system ID.
+        for system_id in search_ids:
+            for variant in variants[:1]:
+                _search(variant, system_id)
+        winner = _rank_candidates(candidates, mapped_ids, searchable_ids)
+        if winner and winner["confidence"] == 1.0:
             return _finish(winner)
 
-        except (requests.RequestException, ScreenScraperRateLimited):
-            raise
-        except Exception as e:
-            logger.debug("ScreenScraper name search failed for '%s': %s", query_name, e)
-            raise
+        # Stage 2: remaining variants, then the full aggregate ranking.
+        for variant in variants[1:]:
+            for system_id in search_ids:
+                _search(variant, system_id)
+        winner = _rank_candidates(candidates, mapped_ids, searchable_ids)
+        if not winner:
+            winner = self._rescue_candidates(
+                identity_name, query_name, raw_pool, mapped_ids, searchable_ids
+            )
+        return _finish(winner)
 
     def _rescue_candidates(
         self,
@@ -1203,13 +1240,18 @@ class ScreenScraperLookupService(LookupService):
 
         Candidates must sit on mapped ∪ family systems and carry clean
         names. Rules, in order:
-        - rare-token: exactly one candidate shares the query's rarest
-          significant token, on a mapped system, runner-up margin >= 0.25,
-          candidate score >= 0.60;
-        - ss-alias-trust: the exact full-title query returned exactly one
-          candidate, on a mapped system, with score >= 0.60;
+        - rare-token: exactly one candidate holds an identity token, on a
+          mapped system, from the exact query, runner-up margin >= 0.25,
+          candidate score >= 0.60. It must hold every identity word any
+          other candidate holds (else the pool names two games:
+          "Pokemon Puzzle Challenge" beside "Puzzle League" for "Pokemon
+          Puzzle League") and add no word of its own (a lone "Dr. Wario"
+          is not "Dr. Mario");
         - composite-split: an `` And ``-separated part of the candidate
           title equals the identity exactly, on a mapped system.
+        Being ScreenScraper's only answer is no rescue by itself: a lone
+        candidate that passes the identity guards is already accepted by
+        the ranking.
         Flag: ``matching_rescue_enabled`` (default on).
         """
         if not _flag_enabled("matching_rescue_enabled"):
@@ -1236,30 +1278,24 @@ class ScreenScraperLookupService(LookupService):
             for t in normalize_name(identity).split()
             if t not in STOPWORDS and t not in CONSOLE_TERMS
         ]
-        freq: dict[str, int] = {}
-        for cand in pool:
-            cand_words = set(normalize_name(cand["name"]).split())
-            for n in cand["names"]:
-                cand_words.update(normalize_name(n).split())
-            for t in identity_tokens:
-                if t in cand_words:
-                    freq[t] = freq.get(t, 0) + 1
+        words = {
+            key: {w for n in (c["name"], *c["names"]) for w in normalize_name(n).split()}
+            for key, c in dedup.items()
+        }
+        held_tokens = {t for t in identity_tokens if any(t in w for w in words.values())}
         for token in identity_tokens:
-            if freq.get(token) != 1:
+            holders = [c for c in pool if token in words[str(c["id"])]]
+            if len(holders) != 1:
                 continue
-            matches = [
-                c
-                for c in mapped_pool
-                if c["exact"]
-                and token
-                in set(normalize_name(c["name"]).split())
-                | {w for n in c["names"] for w in normalize_name(n).split()}
-            ]
-            if len(matches) != 1:
+            cand = holders[0]
+            if (
+                str(cand["system_id"]) not in mapped_ids
+                or not cand["exact"]
+                or cand["score"] < 0.60
+                or not held_tokens <= words[str(cand["id"])]
+                or _candidate_adds_words(identity, cand["names"])
+            ):
                 continue
-            cand = matches[0]
-            if cand["score"] < 0.60:
-                break
             runner_up = max(
                 (c["score"] for c in pool if str(c["id"]) != str(cand["id"])),
                 default=0.0,
@@ -1272,28 +1308,14 @@ class ScreenScraperLookupService(LookupService):
                     "system_id": cand["system_id"],
                     "confidence": max(cand["score"], 0.6),
                 }
-            break
-
-        # ss-alias-trust
-        if (
-            len(pool) == 1
-            and pool[0] in mapped_pool
-            and pool[0]["exact"]
-            and pool[0]["score"] >= 0.60
-        ):
-            self._log_rescue("ss-alias-trust", query_name, pool[0])
-            return {
-                "id": pool[0]["id"],
-                "name": pool[0]["name"],
-                "system_id": pool[0]["system_id"],
-                "confidence": max(pool[0]["score"], 0.6),
-            }
 
         # composite-title split
         norm_identity = normalize_name(identity)
+        if not norm_identity:
+            return None
         for cand in mapped_pool:
             parts = re.split(r"\s+And\s+", cand["name"], flags=re.IGNORECASE)
-            if any(normalize_name(part) == norm_identity for part in parts):
+            if len(parts) > 1 and norm_identity in map(normalize_name, parts):
                 self._log_rescue("composite-split", query_name, cand)
                 return {
                     "id": cand["id"],
@@ -1329,7 +1351,9 @@ class ScreenScraperLookupService(LookupService):
             revision="",
             tags=[],
             source="screenscraper",
-            confidence=float(confidence) if confidence is not None else 0.85,
+            confidence=(
+                float(confidence) if confidence is not None else EXACT_LOOKUP_CONFIDENCE
+            ),
             raw_name=result.get("name", ""),
             screenscraper_id=result.get("id"),
             match_type=match_type,

@@ -1,13 +1,14 @@
 {% extends "base.html" %}
+{% load retro_components %}
 
-{% block title %}{% if device %}Edit{% else %}New{% endif %} Device - RomHoard{% endblock %}
+{% block title %}{% if device and device.pk %}Edit{% else %}New{% endif %} Device - RomHoard{% endblock %}
 
 {% block content %}
 <!-- Header -->
     <div class="mb-8">
-        <h1 class="retro-heading retro-heading-lg">{% if device %}Edit Device{% else %}New Device{% endif %}</h1>
+        <h1 class="retro-heading retro-heading-lg">{% if device and device.pk %}Edit Device{% else %}New Device{% endif %}</h1>
         <p class="text-[var(--color-text-muted)] mt-1">
-            {% if device %}Update device settings{% else %}Configure a new retro gaming device{% endif %}
+            {% if device and device.pk %}Update device settings{% else %}Configure a new retro gaming device{% endif %}
         </p>
     </div>
 
@@ -33,6 +34,7 @@
         async init() {
             try {
                 const resp = await fetch('{% url 'devices:preset_list' %}');
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const data = await resp.json();
                 this.presets = data.presets;
             } catch (e) {
@@ -43,12 +45,17 @@
             if (!this.selectedPreset) return;
             try {
                 const resp = await fetch(`{% url 'devices:preset_list' %}`.replace(/\/$/, '') + '/' + this.selectedPreset + '/');
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
+                }
                 const data = await resp.json();
 
                 // Apply folder config
                 if (data.folders) {
-                    if (data.folders.root_path) {
-                        document.querySelector('[name=root_path]').value = data.folders.root_path;
+                    if (data.folders.root_path !== undefined && data.folders.root_path !== null) {
+                        const rootInput = document.querySelector('[name=root_path]');
+                        rootInput.value = data.folders.root_path;
+                        rootInput.dispatchEvent(new Event('input'));
                     }
                     if (data.folders.system_paths) {
                         document.querySelector('[name=system_paths]').value = JSON.stringify(data.folders.system_paths, null, 2);
@@ -59,42 +66,44 @@
                 if (data.images) {
                     this.includeImages = true;
                     this.$nextTick(() => {
-                        document.querySelector('[name=include_images]').checked = true;
-                        if (data.images.path_template) {
-                            document.querySelector('[name=image_path_template]').value = data.images.path_template;
+                        const includeEl = document.querySelector('[name=include_images]');
+                        if (includeEl) includeEl.checked = true;
+                        const pathEl = document.querySelector('[name=image_path_template]');
+                        if (pathEl) pathEl.value = data.images.path_template || '';
+                        const widthEl = document.querySelector('[name=image_max_width]');
+                        if (widthEl) {
+                            widthEl.value = (data.images.max_width !== null && data.images.max_width !== undefined)
+                                ? data.images.max_width
+                                : '';
                         }
-                        if (data.images.max_width !== null && data.images.max_width !== undefined) {
-                            document.querySelector('[name=image_max_width]').value = data.images.max_width;
-                        } else {
-                            document.querySelector('[name=image_max_width]').value = '';
-                        }
-                        if (data.images.image_type) {
-                            document.querySelector('[name=image_type]').value = data.images.image_type;
+                        const typeEl = document.querySelector('[name=image_type]');
+                        if (typeEl && data.images.image_type) {
+                            typeEl.value = data.images.image_type;
                         }
                     });
+                } else {
+                    this.includeImages = false;
                 }
 
-                // Apply transfer config - update Alpine store directly
-                if (data.transfer && this.hasWifi) {
+                // Apply transfer config and WiFi capability
+                const hasTransfer = Boolean(data.transfer && data.transfer.protocol);
+                this.hasWifi = hasTransfer;
+                this.$nextTick(() => {
                     const store = Alpine.store('transferConfig');
-                    if (data.transfer.protocol) {
-                        store.type = data.transfer.protocol;
-                    }
-                    if (data.transfer.port) {
-                        store.port = data.transfer.port;
-                    }
-                    if (data.transfer.user) {
-                        store.user = data.transfer.user;
-                    }
-                    if (data.transfer.password) {
-                        store.password = data.transfer.password;
-                    }
-                    if (data.transfer.path_prefix) {
-                        store.pathPrefix = data.transfer.path_prefix;
-                    }
-                }
+                    store.type = hasTransfer ? (data.transfer.protocol || 'ftp') : 'ftp';
+                    store.port = hasTransfer && data.transfer.port ? String(data.transfer.port) : '';
+                    store.user = hasTransfer ? (data.transfer.user || '') : '';
+                    store.password = hasTransfer ? (data.transfer.password || '') : '';
+                    store.anonymous = Boolean(data.transfer?.anonymous);
+                    store.pathPrefix = hasTransfer ? (data.transfer.path_prefix || '') : '';
+                    store.testStatus = 'idle';
+                    store.testMessage = '';
+                });
+
+                Alpine.store('toast')?.show(`Loaded ${data.name || this.selectedPreset} preset`, 'success');
             } catch (e) {
                 console.error('Failed to load preset:', e);
+                Alpine.store('toast')?.show('Failed to load preset', 'error');
             }
         },
         includeImages: {% if device %}{{ device.include_images|yesno:'true,false' }}{% else %}false{% endif %}
@@ -239,6 +248,7 @@
                                 <select name="image_type" class="retro-select w-full">
                                     <option value="cover" {% if device.image_type == 'cover' or not device %}selected{% endif %}>Box Art</option>
                                     <option value="screenshot" {% if device.image_type == 'screenshot' %}selected{% endif %}>Screenshot</option>
+                                    <option value="mix" {% if device.image_type == 'mix' %}selected{% endif %}>Mix Art</option>
                                 </select>
                                 <p class="mt-1 text-base text-[var(--color-text-muted)]">
                                     Which image type to include
@@ -251,12 +261,12 @@
                                     Max Image Width (px)
                                 </label>
                                 <input type="number" name="image_max_width"
-                                       value="{{ device.image_max_width|default:'' }}"
+                                       value="{% if device %}{{ device.image_max_width|default_if_none:'' }}{% endif %}"
                                        placeholder="Leave empty for original size"
-                                       min="50" max="2000"
+                                       min="0" max="2000"
                                        class="retro-input w-full">
                                 <p class="mt-1 text-base text-[var(--color-text-muted)]">
-                                    Resize images to this maximum width (maintains aspect ratio)
+                                    Resize images to this maximum width (maintains aspect ratio; 0 or empty for original)
                                 </p>
                             </div>
                         </div>
@@ -328,7 +338,7 @@
                             </svg>
                             <span x-text="showSystems ? 'Hide available systems' : 'Show available systems'"></span>
                         </button>
-                        <div x-show="showSystems" x-collapse class="mt-2">
+                        <div x-show="showSystems" class="mt-2">
                             <span class="block text-base text-[var(--color-text-muted)]">
                             {% for system in systems %}
                             <code class="retro-code-inline text-base mr-1 mb-1 inline-block">{{ system.slug }}</code>
@@ -342,14 +352,21 @@
 
         <!-- Actions -->
         <div class="flex flex-col-reverse sm:flex-row justify-end gap-3">
-            {% if device %}
-            <div class="mr-auto">
+            {% if device and device.pk %}
+            <div class="mr-auto flex flex-wrap gap-2">
                 <a href="{% url 'devices:export_device' device.slug %}" class="retro-btn flex items-center gap-1">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
                     </svg>
                     <span>Export</span>
                 </a>
+                <button type="button" @click="$store.modals.open('delete-device')"
+                        class="retro-btn retro-btn-danger flex items-center gap-1">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+                    </svg>
+                    <span>Delete Device</span>
+                </button>
             </div>
             {% endif %}
             <a href="{% url 'devices:device_list' %}"
@@ -357,8 +374,23 @@
                 Cancel
             </a>
             <button type="submit" class="retro-btn retro-btn-primary">
-                {% if device %}Save Changes{% else %}Create Device{% endif %}
+                {% if device and device.pk %}Save Changes{% else %}Create Device{% endif %}
             </button>
         </div>
     </form>
+
+    {% if device and device.pk %}
+    {% retro_modal id="delete-device" title="Delete Device?" %}
+    <div class="retro-modal-body">
+        <p>Are you sure you want to delete "{{ device.name }}"? This cannot be undone.</p>
+    </div>
+    <div class="retro-modal-footer">
+        <button type="button" @click="$store.modals.close('delete-device')" class="retro-btn">Cancel</button>
+        <form method="post" action="{% url 'devices:device_delete' device.slug %}" class="inline">
+            {% csrf_token %}
+            <button type="submit" class="retro-btn retro-btn-danger">Delete</button>
+        </form>
+    </div>
+    {% endretro_modal %}
+    {% endif %}
 {% endblock %}

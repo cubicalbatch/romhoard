@@ -1,0 +1,11 @@
+{# Django messages (django.contrib.messages), shown once above the page content. #}
+<div class="mb-6 space-y-2">
+    {% for message in messages %}
+    <div x-data="{ shown: true }" x-show="shown"
+         class="retro-message retro-message-{{ message.level_tag|default:'info' }}"
+         role="{% if message.level_tag == 'error' or message.level_tag == 'warning' %}alert{% else %}status{% endif %}">
+        <span class="flex-1">{{ message }}</span>
+        <button type="button" @click="shown = false" class="retro-message-close" aria-label="Dismiss">&times;</button>
+    </div>
+    {% endfor %}
+</div>

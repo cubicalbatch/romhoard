@@ -1,18 +1,41 @@
 #!/bin/bash
 set -e
 
-# Publish the key before root-run migrations or supervised processes import
-# settings, and ensure the romhoard user can read it on every startup mode.
+# Publish the key and give the romhoard user its data before dropping
+# privileges (including files older root-run images wrote), so it can read
+# the key and write data on every startup mode.
 case "$1" in
     all|web|worker|migrate|collectstatic|shell)
         python -m romhoard.bootstrap
         ;;
 esac
 
+# setpriv keeps root's HOME; libpq reads SSL client files from ~/.postgresql.
+APP_HOME=/home/romhoard
+
+# Drop privileges to the romhoard user when running as root.
+run_as_app() {
+    if [ "$(id -u)" -eq 0 ]; then
+        HOME="$APP_HOME" setpriv --reuid=romhoard --regid=romhoard --init-groups "$@"
+    else
+        "$@"
+    fi
+}
+
+exec_as_app() {
+    if [ "$(id -u)" -eq 0 ]; then
+        HOME="$APP_HOME" exec setpriv --reuid=romhoard --regid=romhoard --init-groups "$@"
+    else
+        exec "$@"
+    fi
+}
+
 # Wait for database to be ready
 wait_for_db() {
     echo "Waiting for database..."
-    while ! python -c "
+    local attempt=0
+    local err=""
+    while ! err=$(python -c "
 import os
 import psycopg
 conn = psycopg.connect(
@@ -23,7 +46,11 @@ conn = psycopg.connect(
     port=os.environ.get('POSTGRES_PORT', '5432'),
 )
 conn.close()
-" 2>/dev/null; do
+" 2>&1); do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -eq 1 ] || [ $((attempt % 10)) -eq 0 ]; then
+            echo "Database not ready yet (attempt ${attempt}): ${err}" >&2
+        fi
         sleep 1
     done
     echo "Database is ready!"
@@ -33,7 +60,7 @@ conn.close()
 # last start. Best effort: a failure must not keep the app from starting.
 check_scanner_rules() {
     echo "Checking scanner rules..."
-    python manage.py rescan_if_rules_changed \
+    run_as_app python manage.py rescan_if_rules_changed \
         || echo "Scanner rules check failed; starting without a rescan" >&2
 }
 
@@ -41,26 +68,26 @@ case "$1" in
     all)
         wait_for_db
         echo "Running migrations..."
-        python manage.py migrate --no-input
+        run_as_app python manage.py migrate --no-input
         echo "Syncing system definitions..."
-        python manage.py sync_systems
+        run_as_app python manage.py sync_systems
         check_scanner_rules
         echo "Syncing device presets..."
-        python manage.py sync_presets
+        run_as_app python manage.py sync_presets
         echo "Starting supervisord..."
         exec supervisord -c /etc/supervisor/conf.d/romhoard.conf
         ;;
     web)
         wait_for_db
         echo "Running migrations..."
-        python manage.py migrate --no-input
+        run_as_app python manage.py migrate --no-input
         echo "Syncing system definitions..."
-        python manage.py sync_systems
+        run_as_app python manage.py sync_systems
         check_scanner_rules
         echo "Syncing device presets..."
-        python manage.py sync_presets
+        run_as_app python manage.py sync_presets
         echo "Starting Gunicorn server..."
-        exec gunicorn romhoard.wsgi:application \
+        exec_as_app gunicorn romhoard.wsgi:application \
             --bind 0.0.0.0:6766 \
             --workers ${GUNICORN_WORKERS:-2} \
             --threads ${GUNICORN_THREADS:-4} \
@@ -70,14 +97,14 @@ case "$1" in
     worker)
         wait_for_db
         echo "Starting Procrastinate worker..."
-        exec python manage.py worker \
+        exec_as_app python manage.py worker \
             --queues=${WORKER_QUEUES:-user_actions,background,metadata,identification} \
             --concurrency=${WORKER_CONCURRENCY:-4}
         ;;
     migrate)
         wait_for_db
         echo "Running migrations..."
-        exec python manage.py migrate --no-input
+        exec_as_app python manage.py migrate --no-input
         ;;
     collectstatic)
         echo "Collecting static files..."
@@ -85,7 +112,7 @@ case "$1" in
         ;;
     shell)
         wait_for_db
-        exec python manage.py shell
+        exec_as_app python manage.py shell
         ;;
     *)
         # Pass through any other command

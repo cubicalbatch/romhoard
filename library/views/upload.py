@@ -1,31 +1,32 @@
 """Upload workflow views."""
 
 import json
+import logging
 import os
 
 from django.db import transaction
 from django.http import JsonResponse
-from django.shortcuts import get_object_or_404, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from ..models import ROM, System, UploadJob
+from ._common import json_error, parse_json_object, save_library_root
+
+logger = logging.getLogger(__name__)
 
 
 def upload_page(request):
-    """Render the upload page for adding games."""
+    """Render the upload page for adding games and save its library settings."""
     from ..upload import build_extension_map_for_frontend, get_library_root
 
-    library_root = get_library_root()
-    extension_map = build_extension_map_for_frontend()
-
-    # Get all systems for unidentified resolution
-    systems = System.objects.all().order_by("name")
+    if request.method == "POST":
+        save_library_root(request)
+        return redirect("library:upload")
 
     context = {
-        "library_root": library_root,
-        "extension_map": json.dumps(extension_map),
-        "systems": systems,
+        "library_root": get_library_root(),
+        "extension_map": json.dumps(build_extension_map_for_frontend()),
     }
     return render(request, "library/upload.html", context)
 
@@ -205,25 +206,67 @@ def finalize_upload(request, job_id: int):
     return JsonResponse({"status": "processing", "job_id": job.pk})
 
 
+@require_POST
+def cancel_upload(request, job_id: int):
+    """End an upload the browser stopped sending and delete its files.
+
+    Only an upload still receiving files is cancelled; one being processed
+    or finished is left alone. The row lock waits for a file upload in
+    flight, and a file arriving later finds the job closed.
+    """
+    from ..upload import remove_upload_job_dir
+
+    with transaction.atomic():
+        job = get_object_or_404(UploadJob.objects.select_for_update(), pk=job_id)
+        cancelled = job.status == UploadJob.STATUS_UPLOADING
+        if cancelled:
+            job.status = UploadJob.STATUS_CANCELLED
+            job.completed_at = timezone.now()
+            job.save()
+    if cancelled:
+        remove_upload_job_dir(job.pk)
+    return JsonResponse({"status": job.status})
+
+
 def upload_status(request, job_id: int):
-    """HTMX endpoint to poll upload job status."""
+    """HTMX endpoint to poll upload job status.
+
+    Each file awaiting a system choice comes with the systems that accept it
+    (`systems_accepting_upload`) and its extension.
+    """
+    from ..extensions import get_full_extension
+    from ..upload import systems_accepting_upload
+
     job = get_object_or_404(UploadJob, pk=job_id)
-    systems = System.objects.all().order_by("name")
-    return render(
-        request, "library/_upload_status.html", {"job": job, "systems": systems}
-    )
+    files = []
+    if job.status == UploadJob.STATUS_AWAITING_INPUT:
+        files = [
+            {
+                **item,
+                "extension": get_full_extension(item["filename"]),
+                "systems": systems_accepting_upload(
+                    item["temp_path"], item["filename"]
+                ),
+            }
+            for item in job.unidentified_files
+        ]
+    return render(request, "library/_upload_status.html", {"job": job, "files": files})
 
 
 @require_POST
 def resolve_unidentified(request, job_id: int):
-    """Handle user system selection for unidentified games."""
-    from ..parser import parse_rom_filename
-    from ..scanner import get_or_create_rom_set, rom_file_crc32
+    """Import the files whose system the user picked; the rest are skipped.
+
+    POST body: { "assignments": { "<temp_path>": "<system slug>" | "skip" } }
+    Every file needs an explicit choice, so none is dropped by mistake, and
+    a system must accept its file (`systems_accepting_upload`): the next
+    rescan would delete it again otherwise.
+    """
+    from ..tasks import queue_system_icon_fetch
     from ..upload import (
-        check_duplicate,
-        ensure_destination_dir,
-        move_uploaded_file,
+        import_resolved_upload_file,
         remove_upload_job_dir,
+        systems_accepting_upload,
     )
 
     job = get_object_or_404(UploadJob, pk=job_id)
@@ -236,123 +279,92 @@ def resolve_unidentified(request, job_id: int):
 
     # Validate the entire request before claiming the job or moving any files.
     try:
-        data = json.loads(request.body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
-    assignments = data.get("assignments") if isinstance(data, dict) else None
+        assignments = parse_json_object(request).get("assignments")
+    except ValueError as e:
+        return json_error(str(e))
     if not isinstance(assignments, dict) or any(
         not isinstance(value, str) for value in assignments.values()
     ):
-        return JsonResponse({"error": "Invalid system assignments"}, status=400)
+        return json_error("Invalid system assignments")
     expected_paths = {item["temp_path"] for item in job.unidentified_files}
-    if set(assignments) != expected_paths:
-        return JsonResponse(
-            {"error": "Select a system or skip for every file"}, status=400
-        )
-    system_slugs = set(assignments.values()) - {"skip"}
-    valid_slugs = set(
-        System.objects.filter(slug__in=system_slugs).values_list("slug", flat=True)
-    )
-    if system_slugs != valid_slugs:
-        return JsonResponse({"error": "Unknown system selected"}, status=400)
+    if set(assignments) != expected_paths or not all(assignments.values()):
+        return json_error("Select a system or skip for every file")
+    slugs = set(assignments.values()) - {"skip"}
+    systems = {system.slug: system for system in System.objects.filter(slug__in=slugs)}
+    if slugs != set(systems):
+        return json_error("Unknown system selected")
+    for item in job.unidentified_files:
+        choice = assignments[item["temp_path"]]
+        if choice != "skip" and systems[choice] not in systems_accepting_upload(
+            item["temp_path"], item["filename"]
+        ):
+            return json_error(
+                f"{systems[choice].name} does not accept {item['filename']}. "
+                "Choose another system or skip it."
+            )
 
     # Atomically claim the job; a concurrent request must not process it twice.
     # Dropping the finished worker task's ID marks the job as processed inline,
     # so the orphan sweep does not take this request for a dead worker.
+    # update() skips auto_now: without updated_at, the upload sweep would take
+    # a job that waited over INLINE_IMPORT_ABANDONED_AFTER (24 hours) for the
+    # user for a silent inline import and fail it. Each file's progress save
+    # below refreshes it again.
     if not UploadJob.objects.filter(
         pk=job.pk, status=UploadJob.STATUS_AWAITING_INPUT
-    ).update(status=UploadJob.STATUS_PROCESSING, task_id=""):
-        return JsonResponse({"error": "Job is already being processed"}, status=409)
+    ).update(status=UploadJob.STATUS_PROCESSING, task_id="", updated_at=timezone.now()):
+        return json_error("Job is already being processed", status=409)
+
     job.status = UploadJob.STATUS_PROCESSING
     job.task_id = ""
 
-    processed_count = 0
-    for item in job.unidentified_files:
-        temp_path = item.get("temp_path")
-        filename = item.get("filename")
-
-        if temp_path not in assignments:
-            continue
-
-        system_slug = assignments[temp_path]
-        if system_slug == "skip":
-            # Remove temp file and skip
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-            job.games_skipped += 1
-            processed_count += 1
-            continue
-
-        try:
-            system = System.objects.get(slug=system_slug)
-
-            # Check for duplicate
-            if check_duplicate(filename, system):
-                job.games_skipped += 1
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-                processed_count += 1
-                continue
-
-            # Ensure destination directory exists
-            dest_dir = ensure_destination_dir(system_slug)
-            dest_path = move_uploaded_file(temp_path, dest_dir, filename)
-
-            # Parse filename and compute hash
-            parsed = parse_rom_filename(filename, arcade=system.archive_as_rom)
-            file_size = os.path.getsize(dest_path)
-            crc32 = rom_file_crc32(system, dest_path)
-
-            # Create DB records using existing scanner logic
-            rom_set, followup_needed = get_or_create_rom_set(
-                name=parsed["name"],
-                system=system,
-                region=parsed["region"],
-                revision=parsed["revision"],
-                source_path=os.path.dirname(dest_path),
-                crc32=crc32,
-            )
-
-            ROM.objects.create(
-                rom_set=rom_set,
-                file_path=dest_path,
-                file_name=os.path.basename(dest_path),
-                file_size=file_size,
-                crc32=crc32,
-                tags=parsed.get("tags", []),
-                rom_number=parsed.get("rom_number", ""),
-                disc=parsed.get("disc"),
-            )
-
-            # Recalculate default ROMSet now that a ROM exists
-            from library.romset_scoring import recalculate_default_romset
-
-            recalculate_default_romset(rom_set.game)
-            if followup_needed:
-                from ..tasks import queue_game_followup
-
-                queue_game_followup(
-                    rom_set.game, use_hasheous=True, fetch_metadata=job.fetch_metadata
+    error = None
+    final_status = UploadJob.STATUS_FAILED
+    try:
+        for item in job.unidentified_files:
+            temp_path, filename = item["temp_path"], item["filename"]
+            choice = assignments[temp_path]
+            if choice == "skip":
+                result = {"success": True, "skipped": 1}
+            else:
+                result = import_resolved_upload_file(
+                    job, temp_path, filename, systems[choice]
                 )
+            _count_result(job, filename, result)
+        final_status = UploadJob.STATUS_COMPLETED
+    except Exception as e:
+        logger.exception("Resolving upload job %s failed", job.pk)
+        error = f"Import failed: {e}"
+        job.errors.append(error)
+    finally:
+        # The sweep would fail the job only 24 hours later, so whatever
+        # interrupts this request (the server stopping included) ends it now.
+        job.status = final_status
+        job.unidentified_files = []
+        job.completed_at = timezone.now()
+        job.save()
+        remove_upload_job_dir(job.pk)
 
-            job.games_added += 1
-            processed_count += 1
+    if job.games_added:
+        queue_system_icon_fetch()
 
-        except System.DoesNotExist:
-            job.games_failed += 1
-            job.errors.append(f"Unknown system: {system_slug}")
-            processed_count += 1
-        except Exception as e:
-            job.games_failed += 1
-            job.errors.append(f"Failed to process {filename}: {str(e)}")
-            processed_count += 1
+    if error:
+        return json_error(error, status=500)
+    return JsonResponse({"status": "completed", "processed": len(assignments)})
 
-    # Clear unidentified list and mark completed
-    job.unidentified_files = []
-    job.status = UploadJob.STATUS_COMPLETED
-    job.completed_at = timezone.now()
+
+def _count_result(job: UploadJob, filename: str, result: dict) -> None:
+    """Add one file's import result to the job and save its progress.
+
+    A failed archive may still have imported some of its ROMs: they count.
+    A result's warning (BIOS files an archive's split left out, counted as
+    skipped) is listed with the errors, also when part of the archive failed.
+    """
+    job.games_added += result.get("added", 0)
+    job.games_skipped += result.get("skipped", 0)
+    if not result["success"]:
+        job.games_failed += 1
+        job.errors.append(f"{filename}: {result['error']}")
+    if "warning" in result:
+        job.errors.append(f"{filename}: {result['warning']}")
     job.save()
-
-    remove_upload_job_dir(job.pk)
-
-    return JsonResponse({"status": "completed", "processed": processed_count})

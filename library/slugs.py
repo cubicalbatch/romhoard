@@ -1,11 +1,43 @@
-"""URL slugs derived from user-typed names (collections, devices, creators)."""
+"""URL slugs and filename sanitization helpers."""
 
+import re
 from collections.abc import Collection
 from functools import cache
 from importlib import import_module
 
 from django.db import models
 from django.utils.text import slugify
+
+_UNSAFE_FILENAME_CHARS = frozenset('<>:"/\\|?*')
+_EDGE_DOTS_AND_SPACE = re.compile(r"^[\s.]+|[\s.]+$")
+
+
+def sanitize_filename(name: str, fallback: str = "_") -> str:
+    """Sanitize ``name`` for safe use as a single filename or folder name.
+
+    Replaces filesystem-unsafe characters (``<>:"/\\|?*``) and ASCII control
+    characters (``< 0x20`` and ``0x7f``) with ``_``, strips leading and
+    trailing dots and whitespace, and returns ``fallback`` if nothing safe
+    remains (including empty strings, ``.``, or ``..``).
+
+    Args:
+        name: Unsanitized filename or folder name.
+        fallback: Replacement returned when sanitization yields an empty or
+            dot-only name.
+
+    Returns:
+        A single safe path component.
+    """
+    cleaned = "".join(
+        "_"
+        if char in _UNSAFE_FILENAME_CHARS or ord(char) < 0x20 or ord(char) == 0x7F
+        else char
+        for char in name
+    )
+    cleaned = _EDGE_DOTS_AND_SPACE.sub("", cleaned)
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 def fit_slug(text: str, max_length: int) -> str:
@@ -54,6 +86,7 @@ def unique_slug(
     fallback: str,
     *,
     reserved: Collection[str] = (),
+    exclude_pk: object = None,
     **scope: object,
 ) -> str:
     """Build a slug for ``name`` that is unused in ``model`` within ``scope``.
@@ -67,14 +100,21 @@ def unique_slug(
         name: User-typed name to derive the slug from.
         fallback: Slug base used when ``name`` has no ASCII letters or digits.
         reserved: Slugs that would collide with static URL routes.
+        exclude_pk: Optional primary key to exclude from uniqueness checks
+            (useful when regenerating a slug on an existing record).
         **scope: Field filters the slug must be unique within (e.g. ``creator``).
 
     Returns:
         A non-empty slug free within ``scope`` and not in ``reserved``.
     """
-    max_length = model._meta.get_field("slug").max_length
+    slug_field = model._meta.get_field("slug")
+    max_length = getattr(slug_field, "max_length", None)
+    if not isinstance(max_length, int) or max_length <= 0:
+        raise TypeError(f"{model.__name__}.slug must define a positive max_length")
     base = fit_slug(name, max_length) or fallback
     taken = model.objects.filter(**scope)
+    if exclude_pk is not None:
+        taken = taken.exclude(pk=exclude_pk)
     slug = base
     counter = 1
     while slug in reserved or taken.filter(slug=slug).exists():

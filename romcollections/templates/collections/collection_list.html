@@ -5,41 +5,7 @@
 
 
 {% block content %}
-<div x-data="{
-    filterType: 'all',
-    downloadSelected() {
-        if ($store.selection.size === 0) return;
-        $store.downloadManager.gameIds = [];
-        $store.downloadManager.collectionCreator = null;
-        $store.downloadManager.collectionSlug = null;
-        $store.downloadManager.matchedCount = 0;
-        $store.downloadManager.resetPreview();
-        $store.modals.open('device-picker');
-    },
-    sendSelected() {
-        if ($store.selection.size === 0) return;
-        $store.downloadManager.gameIds = [];
-        $store.downloadManager.collectionCreator = null;
-        $store.downloadManager.collectionSlug = null;
-        $store.downloadManager.matchedCount = 0;
-        $store.downloadManager.resetPreview();
-        $store.modals.open('send');
-    },
-    startDownloadWithDevice() {
-        if ($store.downloadManager.collectionSlug) {
-            $store.downloadManager.startDownload(`/collections/${$store.downloadManager.collectionCreator}/${$store.downloadManager.collectionSlug}/download/`, {});
-        } else {
-            $store.downloadManager.startDownload('{% url "romcollections:download_multi_collections" %}', { collection_ids: $store.selection.getIds() });
-        }
-    },
-    startSend() {
-        if ($store.downloadManager.collectionSlug) {
-            $store.downloadManager.startSend(`/collections/${$store.downloadManager.collectionCreator}/${$store.downloadManager.collectionSlug}/send/`, {});
-        } else {
-            $store.downloadManager.startSend('{% url "romcollections:send_multi_collections" %}', { collection_ids: $store.selection.getIds() });
-        }
-    }
-}">
+<div x-data="{ filterType: '{% if filter_type == 'personal' or filter_type == 'community' %}{{ filter_type }}{% else %}all{% endif %}' }">
 <!-- Header -->
 <div class="mb-8 flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
     <div>
@@ -76,7 +42,8 @@
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
                 </svg>
             </div>
-            <input type="text" name="q" id="collection-search"
+            <input type="text" name="q" id="collection-search" value="{{ query|default:'' }}"
+                aria-label="Search collections"
                 placeholder="Search games, systems, collections..."
                 class="retro-search-input"
                 hx-get="{% url 'romcollections:collection_search' %}"
@@ -85,7 +52,7 @@
                 hx-include="#filter-type"
                 hx-swap="innerHTML">
         </div>
-        <select id="filter-type" name="type"
+        <select id="filter-type" name="type" aria-label="Collection type"
                 class="retro-select w-auto shrink-0"
                 x-model="filterType"
                 hx-get="{% url 'romcollections:collection_search' %}"
@@ -97,7 +64,7 @@
             <option value="personal">Personal Only</option>
             <option value="community">Community Only</option>
         </select>
-        <button @click="document.getElementById('collection-search').value = ''; filterType = 'all'; htmx.ajax('GET', '{% url 'romcollections:collection_search' %}', {target: '#collection-grids-container', values: {q: '', type: 'all'}})"
+        <button @click="document.getElementById('collection-search').value = ''; filterType = 'all'; htmx.ajax('GET', '{% url 'romcollections:collection_search' %}?q=&type=all', {target: '#collection-grids-container'})"
                 class="retro-btn retro-btn-secondary shrink-0 py-2">
             Clear
         </button>
@@ -106,7 +73,7 @@
 
 <!-- Collection Grids Container -->
 <div id="collection-grids-container">
-    {% if total_personal == 0 and total_community == 0 %}
+    {% if total_personal == 0 and total_community == 0 and filter_type is None %}
     <!-- Enhanced Empty State -->
     <div class="retro-system-card">
         <div class="retro-empty-state">
@@ -140,22 +107,26 @@
             </div>
         </div>
     </div>
+    {% elif filter_type is None %}
+    {# /collections/: both sections #}
+    {% include "collections/_collection_search_results.html" with show_personal=True show_community=True %}
     {% else %}
-    {% with show_personal=True show_community=True %}
+    {# /collections/search/?...: the search view decides what shows #}
     {% include "collections/_collection_search_results.html" %}
-    {% endwith %}
     {% endif %}
 </div>
 
 <!-- Download/Send modals -->
-{% include "components/_download_modals.html" %}
 {% include "library/_send_modal.html" %}
+{% include "components/_download_modals.html" %}
 
 <!-- Multi-select toolbar (download/send bundles across collections) -->
 {% include "components/_selection_toolbar.html" with initial_count_text="0 collections selected" %}
 
 </div>
+{% endblock %}
 
+{% block extra_scripts %}
 <script>
 document.addEventListener('alpine:init', () => {
     Alpine.store('selection').configure({

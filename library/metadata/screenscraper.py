@@ -24,10 +24,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
+from django.db import transaction
 from django.utils import timezone
 
+from library.lookup.screenscraper import CONSOLE_TERMS, STOPWORDS, _clean_names
+from library.lookup.session import http_session
 from library.models import Setting
-from library.lookup.screenscraper import CONSOLE_TERMS, STOPWORDS
+from library.parser import VERSION_AUTHOR_PATTERN
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +40,24 @@ SCREENSCRAPER_API_BASE = "https://api.screenscraper.fr/api2/"
 # Rate limiting: Max requests per second (be conservative)
 RATE_LIMIT_DELAY = 0.0  # Seconds between requests
 
-# Allowed media types for download
-ALLOWED_MEDIA_TYPES = {"box-2D", "ss", "mixrbv1", "wheel", "sstitle"}
+# Media types to download, with the GameImage type each is stored as
+MEDIA_IMAGE_TYPES = {
+    "box-2D": "cover",
+    "ss": "screenshot",
+    "mixrbv1": "mix",
+    "wheel": "wheel",
+    "sstitle": "screenshot_title",
+}
+ALLOWED_MEDIA_TYPES = set(MEDIA_IMAGE_TYPES)
 
 # Region priority for media selection (lower index = higher priority)
 REGION_PRIORITY = ["wor", "us", "usa", "eu", "jp", "ss"]
+
+# Region priority for release dates, and for names without a ScreenScraper
+# title. Names prefer ScreenScraper's own title (region "ss"), which keeps
+# them stable across rematches.
+TEXT_REGION_PRIORITY = ["wor", "us", "usa", "eu", "uk", "ss", "jp"]
+NAME_REGION = "ss"
 
 # Throttling. ScreenScraper answers 429 when the per-minute/thread limit is
 # hit, 430 when the daily request quota is used up, 431 when the daily quota
@@ -79,11 +95,22 @@ IMAGE_CONTENT_TYPES = {
     "image/gif": ".gif",
     "image/webp": ".webp",
 }
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
 
 def _redact_credentials(value: str) -> str:
     """Remove credential query values from URLs in errors and logs."""
     return _CREDENTIAL_QUERY_PATTERN.sub(r"\1[REDACTED]", value)
+
+
+def _redact_log_record(record: logging.LogRecord) -> bool:
+    """Logging filter: urllib3 logs full request URLs (all of them at DEBUG)."""
+    record.msg = _redact_credentials(record.getMessage())
+    record.args = ()
+    return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(_redact_log_record)
 
 
 def _with_credentials(url: str, credentials: dict[str, str]) -> str:
@@ -111,6 +138,17 @@ def _is_screenscraper_url(url: str) -> bool:
     """Whether url points at ScreenScraper (and may be sent credentials)."""
     host = urlsplit(url).hostname or ""
     return host == "screenscraper.fr" or host.endswith(".screenscraper.fr")
+
+
+def _as_dicts(value: object) -> list[dict]:
+    """Normalize an API list: null, one bare object, or a list of objects."""
+    items = value if isinstance(value, list) else [value]
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _field_text(record: dict, key: str) -> str:
+    """Return the text of a {"text": ...} field that may be null or missing."""
+    return str((record.get(key) or {}).get("text") or "")
 
 
 def _normalize_search_name(name: str) -> str:
@@ -217,11 +255,6 @@ PATCH_SUFFIX_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-VERSION_AUTHOR_PATTERN = re.compile(
-    r"(?:\s*[-–—]\s*|\s+)(?:v?\d+(?:\.\d+)+[a-z]?|b\d+|1\.02\s+Final)(?:\s+.*)?$",
-    re.IGNORECASE,
-)
-
 HACK_SUFFIX_PATTERN = re.compile(
     r"(?:\s*[-–—]\s*|\s+)Hacks?\s*$",
     re.IGNORECASE,
@@ -268,6 +301,10 @@ DIGRAPH_DROP_PATTERN = re.compile(r"ae|oe|(?<!q)ue", re.IGNORECASE)
 # P2 #4: lone letter immediately before a dash separator ("... B - X").
 LONE_LETTER_DASH_PATTERN = re.compile(r"(?<=\s)([A-Za-z0-9])(?=\s+-\s+)")
 
+# Edition token inside a retail title ("Micro Machines V3 Turbo", "Kingdom
+# Hearts HD 1.5 ReMIX"); cutting the title right before it names another game.
+EDITION_TOKEN_PATTERN = re.compile(r"(?:[vb]\d|\d+\.\d)", re.IGNORECASE)
+
 # P2 #12: leading-acronym expansions.
 ACRONYM_EXPANSIONS = {"SMB": "Super Mario Bros"}
 
@@ -306,9 +343,10 @@ def _get_search_variants(name: str) -> list[str]:
 
     def _add_variant(v: str) -> None:
         v = re.sub(r"\s+", " ", v).strip()
-        if not v or (len(v) < 3 and not (len(v) == 1 and v.isalnum())):
+        # Short titles exist ("Ys", "D2", "N"); short fragments are noise.
+        if not v or (len(v) < 3 and not v.isalnum()):
             return
-        if v.lower() in CONSOLE_TERMS:
+        if v.lower() in CONSOLE_TERMS or (len(v) == 2 and v.lower() in STOPWORDS):
             return
         if v not in variants:
             variants.append(v)
@@ -435,20 +473,34 @@ def _get_search_variants(name: str) -> list[str]:
         for w in words
         if w.lower() not in skip_words and w.lower() not in CONSOLE_TERMS
     ]
+
+    def _cuts_edition(leading: list[str]) -> bool:
+        """Whether leading words stop right before the title's edition token."""
+        rest = words[len(leading) :]
+        return words[: len(leading)] == leading and bool(
+            rest and EDITION_TOKEN_PATTERN.match(rest[0])
+        )
+
     if len(words) >= 4:
         # Take first 3 words
         f3 = list(words[:3])
         while len(f3) > 2 and f3[-1].lower() in skip_words:
             f3.pop()
-        _add_variant(" ".join(f3))
+        if not _cuts_edition(f3):
+            _add_variant(" ".join(f3))
 
         # Take first 2 words (if 2nd word is not a stopword)
-        if words[1].lower() not in skip_words:
+        if words[1].lower() not in skip_words and not _cuts_edition(words[:2]):
             _add_variant(" ".join(words[:2]))
 
     # P2 #3: single leading significant token ("Ristar the Shooting Star"
     # -> "Ristar"; "Jeopardy! Sports Edition" -> "Jeopardy!").
-    if len(words) >= 3 and significant and len(significant[0]) >= 5:
+    if (
+        len(words) >= 3
+        and significant
+        and len(significant[0]) >= 5
+        and not _cuts_edition(significant[:1])
+    ):
         _add_variant(significant[0])
 
     # P2 #2: leading 1-2 significant tokens for dash-heavy 4+ word titles
@@ -635,9 +687,8 @@ def next_quota_reset(now: datetime | None = None) -> datetime:
     return midnight + QUOTA_RESET_GRACE
 
 
-def get_pause() -> ScreenScraperPause | None:
-    """Return the active pause, or None when ScreenScraper calls may proceed."""
-    value = Setting.get(PAUSE_SETTING_KEY)
+def _active_pause(value: object) -> ScreenScraperPause | None:
+    """Parse a stored pause, or return None if it is malformed or over."""
     if not isinstance(value, dict):
         return None
     try:
@@ -647,6 +698,11 @@ def get_pause() -> ScreenScraperPause | None:
     if until <= timezone.now():
         return None
     return ScreenScraperPause(until=until, reason=value.get("reason", "rate_limit"))
+
+
+def get_pause() -> ScreenScraperPause | None:
+    """Return the active pause, or None when ScreenScraper calls may proceed."""
+    return _active_pause(Setting.get(PAUSE_SETTING_KEY))
 
 
 def get_pause_until() -> datetime | None:
@@ -659,6 +715,8 @@ def set_pause(reason: str) -> datetime:
     """Pause ScreenScraper calls for a throttling reason.
 
     Quota pauses last until the daily reset; other reasons use a fixed delay.
+    An active pause that ends later is kept: a request still in flight when the
+    quota ran out must not shorten the quota pause with its own 429.
 
     Args:
         reason: One of "rate_limit", "daily_quota", "failed_quota", "unavailable"
@@ -670,10 +728,17 @@ def set_pause(reason: str) -> datetime:
         until = timezone.now() + PAUSE_DURATIONS[reason]
     else:
         until = next_quota_reset()
-    Setting.objects.update_or_create(
-        key=PAUSE_SETTING_KEY,
-        defaults={"value": {"until": until.isoformat(), "reason": reason}},
-    )
+    value = {"until": until.isoformat(), "reason": reason}
+    with transaction.atomic():
+        setting, created = Setting.objects.select_for_update().get_or_create(
+            key=PAUSE_SETTING_KEY, defaults={"value": value}
+        )
+        if not created:
+            active = _active_pause(setting.value)
+            if active and active.until >= until:
+                return active.until
+            setting.value = value
+            setting.save(update_fields=["value"])
     logger.warning("ScreenScraper paused until %s (%s)", until, reason)
     return until
 
@@ -764,37 +829,41 @@ def screenscraper_available() -> bool:
 CREDENTIALS_VALID_KEY = "screenscraper_credentials_valid"
 
 
-def validate_credentials() -> tuple[bool, str | None]:
+def validate_credentials() -> tuple[bool | None, str | None]:
     """Validate ScreenScraper credentials by making a test API call.
 
     Uses the ssuserInfos endpoint to verify credentials work.
 
     Returns:
-        Tuple of (is_valid, error_message)
+        Tuple of (is_valid, message): (True, None) when accepted, (False,
+        message) when missing or rejected, and (None, message) when
+        ScreenScraper is paused or did not answer, so nothing was learned.
+        Messages are short and never quote the request (it carries the
+        credentials).
     """
     if not screenscraper_available():
         return False, "No credentials configured"
 
     try:
-        client = ScreenScraperClient()
-        data = client._make_request("ssuserInfos", {})
-
-        if "response" in data and "ssuser" in data["response"]:
-            return True, None
-        return False, "Unexpected API response"
-
-    except ScreenScraperRateLimited:
-        # Don't mark as invalid on rate limit - assume valid
-        return True, None
-    except Exception as e:
-        error_str = str(e).lower()
-        if (
-            "login" in error_str
-            or "identifiant" in error_str
-            or "credentials" in error_str
-        ):
+        data = ScreenScraperClient()._make_request("ssuserInfos", {})
+    except ScreenScraperRateLimited as e:
+        resumes = timezone.localtime(e.retry_after)
+        return None, f"ScreenScraper is paused until {resumes:%Y-%m-%d %H:%M}"
+    except (requests.ConnectionError, requests.Timeout):
+        return None, "ScreenScraper could not be reached"
+    except requests.RequestException as e:
+        error = str(e).lower()
+        # Wrong logins are answered with HTTP 403 or an "Erreur de login" body
+        if error.startswith("403") or "login" in error or "identifiant" in error:
             return False, "Invalid credentials"
-        return False, str(e)
+        status = re.match(r"\d{3}\b", error)
+        return None, "ScreenScraper could not check the credentials" + (
+            f" (HTTP {status.group()})" if status else ""
+        )
+
+    if isinstance(data["response"].get("ssuser"), dict):
+        return True, None
+    return None, "ScreenScraper sent an unexpected answer"
 
 
 def get_credentials_valid() -> bool | None:
@@ -920,7 +989,7 @@ class ScreenScraperClient:
 
         Args:
             url: Full URL, including credentials
-            **kwargs: Extra arguments for requests.get (e.g. stream=True)
+            **kwargs: Extra arguments for Session.get (e.g. stream=True)
 
         Returns:
             The response for any non-throttling status.
@@ -934,90 +1003,110 @@ class ScreenScraperClient:
             raise ScreenScraperRateLimited(pause_until)
 
         self._rate_limit()
-        response = requests.get(url, timeout=DEFAULT_TIMEOUT, **kwargs)
+        response = http_session().get(url, timeout=DEFAULT_TIMEOUT, **kwargs)
 
         reason = THROTTLE_STATUS_REASONS.get(response.status_code)
         if reason:
+            response.close()
             raise ScreenScraperRateLimited(set_pause(reason))
         return response
 
     def _make_request(self, endpoint: str, params: dict[str, Any]) -> dict:
-        """Make API request with rate limiting and error handling."""
+        """Make an API request, keeping the credentials out of any error.
+
+        Returns:
+            The decoded answer with a `response` dict, or {} for a documented
+            no-match answer.
+
+        Raises:
+            ScreenScraperRateLimited: While paused or throttled.
+            requests.RequestException: On any other failure.
+        """
+        try:
+            return self._request_json(endpoint, params)
+        except requests.exceptions.RequestException as e:
+            # The original error holds the credentials in its message, request
+            # and chained causes. Raise a clean copy outside this block, where
+            # it gets no __context__ pointing back to the original.
+            error = type(e)(_redact_credentials(str(e)))
+        logger.error("ScreenScraper %s request failed: %s", endpoint, error)
+        raise error
+
+    def _request_json(self, endpoint: str, params: dict[str, Any]) -> dict:
+        """Request an endpoint and return its checked JSON answer.
+
+        Errors may contain the credentials; only _make_request may call this.
+        """
         url = self._build_url(endpoint, params)
         logger.debug("ScreenScraper request: %s with params %s", endpoint, params)
+        response = self._get(url)
+
+        # A missing game is a documented no-match response. ScreenScraper
+        # also answers 400 for values it has no entry for (e.g. unknown
+        # CRC); treat those as no-match so the lookup chain can fall
+        # through to romnom/name search instead of aborting.
+        if response.status_code in (400, 404) and endpoint in {
+            "jeuInfos",
+            "jeuRecherche",
+        }:
+            return {}
+
+        response.raise_for_status()
 
         try:
-            response = self._get(url)
+            data = response.json()
+        except ValueError as e:
+            raise requests.RequestException(
+                "ScreenScraper returned invalid JSON"
+            ) from e
 
-            # A missing game is a documented no-match response. ScreenScraper
-            # also answers 400 for values it has no entry for (e.g. unknown
-            # CRC); treat those as no-match so the lookup chain can fall
-            # through to romnom/name search instead of aborting.
-            if response.status_code in (400, 404) and endpoint in {
-                "jeuInfos",
-                "jeuRecherche",
-            }:
-                return {}
+        if not isinstance(data, dict) or not isinstance(data.get("response"), dict):
+            raise requests.RequestException("ScreenScraper returned an invalid response")
 
-            response.raise_for_status()
+        if isinstance(data["response"].get("ssuser"), dict):
+            record_quota_usage(data["response"]["ssuser"])
 
-            try:
-                data = response.json()
-            except ValueError as e:
-                raise requests.RequestException(
-                    "ScreenScraper returned invalid JSON"
-                ) from e
+        if "erreur" in data["response"]:
+            raise requests.exceptions.HTTPError(
+                f"ScreenScraper API error: {data['response']['erreur']}"
+            )
 
-            if not isinstance(data, dict) or not isinstance(data.get("response"), dict):
-                raise requests.RequestException(
-                    "ScreenScraper returned an invalid response"
-                )
-
-            if isinstance(data["response"].get("ssuser"), dict):
-                record_quota_usage(data["response"]["ssuser"])
-
-            if "response" in data and "erreur" in data["response"]:
-                error_msg = _redact_credentials(str(data["response"]["erreur"]))
-                raise requests.exceptions.HTTPError(
-                    f"ScreenScraper API error: {error_msg}"
-                )
-
-            return data
-
-        except requests.exceptions.RequestException as e:
-            safe_error = _redact_credentials(str(e))
-            if safe_error != str(e):
-                e.args = (safe_error,)
-            logger.error("ScreenScraper %s request failed: %s", endpoint, safe_error)
-            raise
+        return data
 
     def _extract_text(
-        self, items: list[dict], language: str = "en", fallback: bool = True
+        self, items: list[dict] | None, language: str = "en", fallback: bool = True
     ) -> str:
-        """Extract text from multilingual API response.
+        """Extract text from a multilingual or multi-region API list.
 
         Args:
             items: List of {langue/region: X, text: Y} dicts
-            language: Preferred language code (e.g., 'en', 'fr')
-            fallback: If True, return first available if preferred not found
+            language: Preferred language or region code (e.g. 'en', 'fr', or
+                NAME_REGION for names)
+            fallback: If True, fall back to the best region, then the first entry
 
         Returns:
-            Extracted text or empty string
+            Extracted text or empty string. Placeholder names ("ZZZ(notgame)")
+            are used only when there is no other.
         """
-        if not items:
+        texts = [
+            (item.get("langue") or item.get("region") or "", item["text"])
+            for item in _as_dicts(items)
+            if item.get("text")
+        ]
+        clean = set(_clean_names([text for _, text in texts]))
+        texts = [entry for entry in texts if entry[1] in clean] or texts
+        if not fallback:
+            texts = [entry for entry in texts if entry[0] == language]
+        if not texts:
             return ""
 
-        # Try to find preferred language
-        for item in items:
-            lang_code = item.get("langue") or item.get("region", "")
-            if lang_code == language:
-                return item.get("text", "")
-
-        # Fallback to first available
-        if fallback and items:
-            return items[0].get("text", "")
-
-        return ""
+        priority = [language, *TEXT_REGION_PRIORITY]
+        return min(
+            texts,
+            key=lambda entry: (
+                priority.index(entry[0]) if entry[0] in priority else len(priority)
+            ),
+        )[1]
 
     def _select_best_media(
         self,
@@ -1043,7 +1132,7 @@ class ScreenScraperClient:
         priority = region_priority if region_priority is not None else REGION_PRIORITY
 
         def region_score(m: dict) -> int:
-            region = m.get("region", "").lower()
+            region = (m.get("region") or "").lower()
             try:
                 return priority.index(region)
             except ValueError:
@@ -1073,22 +1162,30 @@ class ScreenScraperClient:
             "systemeid": system_id,
         }
 
-        data = self._make_request("jeuInfos", params)
-
-        if "response" not in data or "jeu" not in data["response"]:
+        games = self._request_games("jeuInfos", "jeu", params)
+        if not games:
             logger.debug("No CRC32 match for %s on system %s", crc32, system_id)
             return None
 
-        game = data["response"]["jeu"]
-        logger.info("Found game by CRC32 %s: %s", crc32, game.get("id"))
+        logger.info("Found game by CRC32 %s: %s", crc32, games[0]["id"])
+        return self._summarize(games[0], system_id)
 
+    def _request_games(
+        self, endpoint: str, key: str, params: dict[str, Any]
+    ) -> list[dict]:
+        """Return the games listed under response[key] that have an ID."""
+        response = self._make_request(endpoint, params).get("response") or {}
+        return [game for game in _as_dicts(response.get(key)) if game.get("id")]
+
+    def _summarize(self, game: dict, requested_system_id: int | None) -> dict:
+        """Reduce an API game to the fields the matching code compares."""
         return {
-            "id": game.get("id"),
-            "name": self._extract_text(game.get("noms", [])),
+            "id": game["id"],
+            "name": self._extract_text(game.get("noms"), language=NAME_REGION),
             "all_names": [
-                n.get("text", "") for n in game.get("noms", []) if n.get("text")
+                name["text"] for name in _as_dicts(game.get("noms")) if name.get("text")
             ],
-            "system_id": self._game_system_id(game, system_id),
+            "system_id": self._game_system_id(game, requested_system_id),
         }
 
     def has_credentials(self) -> bool:
@@ -1111,7 +1208,8 @@ class ScreenScraperClient:
             system_id: ScreenScraper system ID (75 for MAME/Arcade)
 
         Returns:
-            Dict with 'id', 'name', 'system_id' if found, None otherwise
+            Dict with 'id', 'name', 'all_names', 'system_id' if found, None
+            otherwise
         """
         if not romnom:
             return None
@@ -1121,28 +1219,19 @@ class ScreenScraperClient:
             "systemeid": system_id,
         }
 
-        data = self._make_request("jeuInfos", params)
-
-        if "response" not in data or "jeu" not in data["response"]:
+        games = self._request_games("jeuInfos", "jeu", params)
+        if not games:
             logger.debug("No romnom match for %r on system %s", romnom, system_id)
             return None
 
-        game = data["response"]["jeu"]
-        game_id = game.get("id")
-        game_name = self._extract_text(game.get("noms", []))
-
+        result = self._summarize(games[0], system_id)
         logger.info(
-            "Found arcade game by romnom %r: ID=%s, Name=%r",
+            "Found game by romnom %r: ID=%s, Name=%r",
             romnom,
-            game_id,
-            game_name,
+            result["id"],
+            result["name"],
         )
-
-        return {
-            "id": game_id,
-            "name": game_name,
-            "system_id": self._game_system_id(game, system_id),
-        }
+        return result
 
     def search_game(self, name: str, system_id: int | None = None) -> list[dict]:
         """Search for games by name and, optionally, system.
@@ -1155,41 +1244,19 @@ class ScreenScraperClient:
         Returns:
             List of matching game dicts with basic info
         """
-        params = {"recherche": name}
+        params: dict[str, Any] = {"recherche": name}
         if system_id is not None:
             params["systemeid"] = system_id
 
-        data = self._make_request("jeuRecherche", params)
-
-        if "response" not in data or "jeux" not in data["response"]:
-            return []
-
-        games = data["response"]["jeux"]
-        if not isinstance(games, list):
-            games = [games]
-
-        results = []
-        for game in games:
-            game_id = game.get("id")
-            if not game_id:
-                continue
-            results.append(
-                {
-                    "id": game_id,
-                    "name": self._extract_text(game.get("noms", [])),
-                    "all_names": [
-                        n.get("text", "") for n in game.get("noms", []) if n.get("text")
-                    ],
-                    "system_id": self._game_system_id(game, system_id),
-                }
-            )
-
-        return results
+        return [
+            self._summarize(game, system_id)
+            for game in self._request_games("jeuRecherche", "jeux", params)
+        ]
 
     @staticmethod
-    def _game_system_id(game: dict, requested_system_id: int) -> int:
+    def _game_system_id(game: dict, requested_system_id: int | None) -> int | None:
         """Return the system the game belongs to, not the system we queried."""
-        system = game.get("systeme", {})
+        system = game.get("systeme") or {}
         try:
             return int(system.get("id", requested_system_id))
         except (TypeError, ValueError):
@@ -1221,12 +1288,10 @@ class ScreenScraperClient:
             media_types = ALLOWED_MEDIA_TYPES
 
         game = None
-        params = {"gameid": game_id}
 
         try:
-            data = self._make_request("jeuInfos", params)
-            if "response" in data and "jeu" in data["response"]:
-                game = data["response"]["jeu"]
+            games = self._request_games("jeuInfos", "jeu", {"gameid": game_id})
+            game = games[0] if games else None
 
         except requests.exceptions.RequestException as e:
             # If no fallback info, re-raise
@@ -1247,21 +1312,14 @@ class ScreenScraperClient:
             }
 
             try:
-                search_data = self._make_request("jeuRecherche", search_params)
-                if "response" in search_data and "jeux" in search_data["response"]:
-                    games_list = search_data["response"]["jeux"]
-                    if not isinstance(games_list, list):
-                        games_list = [games_list]
-
-                    # Find the game with matching ID
-                    for g in games_list:
-                        # IDs are strings in JSON, but ensure comparison works
-                        if str(g.get("id")) == str(game_id):
-                            game = g
-                            logger.info(
-                                f"Successfully retrieved metadata via fallback search for ID {game_id}"
-                            )
-                            break
+                for g in self._request_games("jeuRecherche", "jeux", search_params):
+                    # IDs are strings in JSON, but ensure comparison works
+                    if str(g["id"]) == str(game_id):
+                        game = g
+                        logger.info(
+                            f"Successfully retrieved metadata via fallback search for ID {game_id}"
+                        )
+                        break
             except ScreenScraperRateLimited:
                 raise
             except Exception as search_e:
@@ -1279,44 +1337,31 @@ class ScreenScraperClient:
 
         # Extract metadata (common logic for both endpoints)
         info = {
-            "id": game.get("id"),
-            "name": self._extract_text(game.get("noms", [])),
-            "description": self._extract_text(game.get("synopsis", [])),
-            "release_date": self._extract_text(game.get("dates", [])),
-            "developer": game.get("developpeur", {}).get("text", ""),
-            "publisher": game.get("editeur", {}).get("text", ""),
-            "players": game.get("joueurs", {}).get("text", ""),
+            "id": game["id"],
+            "name": self._extract_text(game.get("noms"), language=NAME_REGION),
+            "description": self._extract_text(game.get("synopsis")),
+            "release_date": self._extract_text(game.get("dates")),
+            "developer": _field_text(game, "developpeur"),
+            "publisher": _field_text(game, "editeur"),
+            "players": _field_text(game, "joueurs"),
             "genres": [],
             "media": [],
+            "rating": None,
+            "rating_source": None,
         }
 
-        # Extract genres
-        genres_list = game.get("genres", [])
-        if not isinstance(genres_list, list):
-            genres_list = [genres_list]
-
-        for genre in genres_list:
-            genre_names = genre.get("noms", [])
-            genre_text = self._extract_text(genre_names)
+        for genre in _as_dicts(game.get("genres")):
+            genre_text = self._extract_text(genre.get("noms"))
             if genre_text:
                 info["genres"].append(genre_text)
 
-        # Extract rating (note field in French API response, scale 0-20 to 0-100)
-        note_text = game.get("note", {}).get("text", "")
-        if note_text and note_text.isdigit():
-            rating_20 = int(note_text)
-            # Convert 0-20 scale to 0-100 scale
-            rating_100 = (rating_20 / 20) * 100
-            info["rating"] = int(rating_100)
+        # The note field is a 0-20 scale; ratings are stored as 0-100
+        note = _field_text(game, "note")
+        if note.isdigit():
+            info["rating"] = int(int(note) / 20 * 100)
             info["rating_source"] = "screenscraper"
-        else:
-            info["rating"] = None
-            info["rating_source"] = None
 
-        # Extract media URLs (filtered by allowed types, best region for each type)
-        medias = game.get("medias", [])
-        if not isinstance(medias, list):
-            medias = [medias]
+        medias = _as_dicts(game.get("medias"))
 
         # Select best media for each allowed type by region priority
         for media_type in media_types:
@@ -1333,8 +1378,9 @@ class ScreenScraperClient:
 
         Media URLs are API calls: the current credentials are added at request
         time (and redacted from logs), and they are throttled like any other
-        request. A failed download, including a non-image body such as
-        ScreenScraper's "NOMEDIA" text, leaves nothing at save_path.
+        request. A failed download, including an empty or oversized body or a
+        non-image one such as ScreenScraper's "NOMEDIA" text, leaves nothing at
+        save_path.
 
         Args:
             url: Media URL from a ScreenScraper response
@@ -1359,9 +1405,19 @@ class ScreenScraperClient:
                 if not ext:
                     raise ValueError(f"not an image (Content-Type {content_type!r})")
 
+                length = str(response.headers.get("Content-Length") or "")
+                if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
+                    raise ValueError(f"image too large ({length} bytes)")
+
+                written = 0
                 with open(save_path, "wb") as f:
                     for chunk in response.iter_content(chunk_size=8192):
+                        written += len(chunk)
+                        if written > MAX_IMAGE_BYTES:
+                            raise ValueError("image too large")
                         f.write(chunk)
+                if not written:
+                    raise ValueError("empty response body")
         except ScreenScraperRateLimited:
             raise
         except Exception as e:
@@ -1383,22 +1439,21 @@ class ScreenScraperClient:
             List of system dicts with id, name, release_year, icon_url
         """
         data = self._make_request("systemesListe", {})
-        systems_raw = data.get("response", {}).get("systemes", [])
-
         results = []
-        for sys in systems_raw:
-            # Find icon URL from medias
-            icon_url = None
-            for media in sys.get("medias", []):
-                if media.get("type") == "icon" and media.get("url"):
-                    icon_url = strip_credentials(media["url"])
-                    break
-
+        for system in _as_dicts((data.get("response") or {}).get("systemes")):
+            icon_url = next(
+                (
+                    strip_credentials(media["url"])
+                    for media in _as_dicts(system.get("medias"))
+                    if media.get("type") == "icon" and media.get("url")
+                ),
+                None,
+            )
             results.append(
                 {
-                    "id": sys.get("id"),
-                    "name": sys.get("noms", {}).get("nom_eu", ""),
-                    "release_year": sys.get("datedebut", ""),
+                    "id": system.get("id"),
+                    "name": (system.get("noms") or {}).get("nom_eu") or "",
+                    "release_year": system.get("datedebut") or "",
                     "icon_url": icon_url,
                 }
             )

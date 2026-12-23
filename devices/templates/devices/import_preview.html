@@ -3,7 +3,7 @@
 {% block title %}Preview Import - RomHoard{% endblock %}
 
 {% block content %}
-<div>
+<div x-data="{ willOverwrite: {{ overwrite|yesno:'true,false' }} }">
     <!-- Header -->
     <div class="mb-8 flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
         <div>
@@ -13,7 +13,7 @@
     </div>
 
     {% if existing_device and not overwrite %}
-    <div class="retro-system-card retro-system-card-static mb-6" x-data="{ willOverwrite: false }">
+    <div class="retro-system-card retro-system-card-static mb-6">
         <div class="retro-system-card-header retro-header-red flex items-center gap-2 !text-left" x-show="!willOverwrite">
             <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
@@ -33,7 +33,7 @@
             <p class="text-[var(--color-warning)] mb-3" x-show="willOverwrite" x-cloak>
                 The existing device <strong>{{ existing_device.name }}</strong> will be replaced.
             </p>
-            <label class="retro-checkbox-container flex items-start gap-3 cursor-pointer">
+            <label class="flex items-start gap-3 cursor-pointer">
                 <input type="checkbox" name="overwrite" value="1" class="retro-checkbox" x-model="willOverwrite"
                        form="confirm-form">
                 <div>
@@ -88,7 +88,7 @@
                 <div>
                     <dt class="text-base text-[var(--color-text-muted)] uppercase tracking-wider mb-1">WiFi Support</dt>
                     <dd>
-                        {% if device_data.has_wifi %}
+                        {% if device_data.has_wifi|default_if_none:True %}
                         <span class="text-[var(--color-success)]">Yes</span>
                         {% else %}
                         <span class="text-[var(--color-text-muted)]">No</span>
@@ -135,6 +135,7 @@
             Cancel
         </button>
         <button type="submit" name="action" value="confirm"
+                {% if existing_device %}:disabled="!willOverwrite" :class="{ 'opacity-50 cursor-not-allowed': !willOverwrite }"{% endif %}
                 class="retro-btn retro-btn-primary flex items-center justify-center gap-2">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>

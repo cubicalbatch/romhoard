@@ -86,7 +86,7 @@ class TestCollection:
     def test_get_latest_export(self, collection):
         """Test get_latest_export returns most recent completed export."""
         # Create multiple export jobs
-        old_job = ExportJob.objects.create(
+        ExportJob.objects.create(
             collection=collection,
             task_id="old-task",
             status=ExportJob.STATUS_COMPLETED,
@@ -98,7 +98,7 @@ class TestCollection:
             status=ExportJob.STATUS_COMPLETED,
             completed_at=timezone.now() - timezone.timedelta(hours=1),
         )
-        pending_job = ExportJob.objects.create(
+        ExportJob.objects.create(
             collection=collection,
             task_id="pending-task",
             status=ExportJob.STATUS_PENDING,

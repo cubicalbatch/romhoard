@@ -441,8 +441,9 @@ class TestFetchZipFromUrl:
         assert dest_path.exists()
         assert dest_path.read_bytes() == zip_content
 
-    def test_rejects_oversized_zip_by_header(self, tmp_path):
+    def test_rejects_oversized_zip_by_header(self, tmp_path, settings):
         """Test that oversized ZIP is rejected via content-length header."""
+        settings.COLLECTION_IMPORT_MAX_SIZE = MAX_ZIP_SIZE_BYTES
         dest_path = tmp_path / "test.zip"
 
         mock_response = MagicMock()
@@ -459,8 +460,9 @@ class TestFetchZipFromUrl:
             with pytest.raises(URLFetchError, match="too large"):
                 fetch_zip_from_url("https://example.com/large.zip", str(dest_path))
 
-    def test_rejects_oversized_zip_during_streaming(self, tmp_path):
+    def test_rejects_oversized_zip_during_streaming(self, tmp_path, settings):
         """Test that oversized ZIP is rejected during download."""
+        settings.COLLECTION_IMPORT_MAX_SIZE = MAX_ZIP_SIZE_BYTES
         dest_path = tmp_path / "test.zip"
 
         # Simulate streaming chunks that exceed max size
@@ -532,3 +534,39 @@ class TestFetchZipFromUrl:
         if existing:
             assert destination.read_bytes() == b"original"
         assert list(tmp_path.iterdir()) == ([destination] if existing else [])
+
+    def test_respects_collection_import_max_size_setting(self, tmp_path, settings):
+        """fetch_zip_from_url uses settings.COLLECTION_IMPORT_MAX_SIZE."""
+        settings.COLLECTION_IMPORT_MAX_SIZE = 1024
+        dest_path = tmp_path / "small-limit.zip"
+
+        mock_response = MagicMock()
+        mock_response.headers = {"content-length": "2048"}
+        mock_response.iter_bytes = MagicMock(return_value=[b"x" * 2048])
+        mock_response.raise_for_status = MagicMock()
+
+        with patch("romhoard.url_fetch.httpx.Client") as mock_client:
+            mock_client.return_value.__enter__.return_value.stream.return_value.__enter__.return_value = mock_response
+            with pytest.raises(URLFetchError, match="too large"):
+                fetch_zip_from_url("https://example.com/small.zip", str(dest_path))
+
+    def test_wraps_local_oserror_into_url_fetch_error_and_cleans_temp(self, tmp_path):
+        """Local write/replace OSError raises URLFetchError and removes temp file."""
+        dest_path = tmp_path / "dest.zip"
+        dest_path.write_bytes(b"original")
+
+        mock_response = MagicMock()
+        mock_response.headers = {}
+        mock_response.iter_bytes = MagicMock(return_value=[b"new-zip"])
+        mock_response.raise_for_status = MagicMock()
+
+        with (
+            patch("romhoard.url_fetch.httpx.Client") as mock_client,
+            patch("romhoard.url_fetch.os.replace", side_effect=OSError("disk full")),
+        ):
+            mock_client.return_value.__enter__.return_value.stream.return_value.__enter__.return_value = mock_response
+            with pytest.raises(URLFetchError, match="disk full"):
+                fetch_zip_from_url("https://example.com/ok.zip", str(dest_path))
+
+        assert dest_path.read_bytes() == b"original"
+        assert list(tmp_path.iterdir()) == [dest_path]

@@ -1,4 +1,5 @@
-{# Uses Alpine.js: x-show bound to parent editMode, $dispatch for events #}
+{# Uses Alpine.js: x-show bound to parent editMode, $dispatch for notes, $store.downloadManager for sends #}
+{# Desktop and mobile each render a checkbox; the selection store keeps them in step. #}
 <div x-data="{ notesExpanded: false, needsMore: false }"
      x-init="$nextTick(() => { if ($refs.notesContent) needsMore = $refs.notesContent.scrollHeight > $refs.notesContent.clientHeight })"
      data-entry-id="{{ entry.pk }}" class="entry-card retro-system-card relative hover:border-[var(--color-primary)]">
@@ -23,7 +24,7 @@
                 {% endif %}
                 {% if has_roms %}
                 <div class="hidden sm:flex items-center gap-1 mt-2">
-                    <button @click="$dispatch('open-send-for-game', { gameId: {{ matched_game.pk }}, systemSlug: '{{ entry.system_slug }}' })"
+                    <button @click="$store.downloadManager.openSend({ systemSlug: '{{ entry.system_slug|escapejs }}', gameIds: [{{ matched_game.pk }}] })"
                             class="retro-btn retro-btn-sm retro-btn-purple"
                             title="Send to device">
                         <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -60,7 +61,7 @@
                     {% include "components/_rating_badge.html" with rating=matched_game.rating opacity="/60" sm=True %}
                     {% endif %}
                     <button hx-post="{% url 'romcollections:remove_entry' collection.creator collection.slug entry.pk %}"
-                            hx-target="closest [data-entry-id]"
+                            hx-target="closest .entry-card"
                             hx-swap="outerHTML"
                             hx-confirm="Remove this entry?"
                             x-show="editMode" x-cloak
@@ -69,7 +70,7 @@
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
                         </svg>
                     </button>
-                    <input type="checkbox" class="entry-checkbox retro-checkbox"
+                    <input type="checkbox" class="entry-checkbox retro-checkbox" aria-label="Select {{ entry.game_name }}"
                            data-entry-id="{{ entry.pk }}"
                            data-game-id="{% if matched_game %}{{ matched_game.pk }}{% endif %}"
                            data-is-matched="{% if has_roms %}true{% else %}false{% endif %}">
@@ -114,7 +115,7 @@
                         {% endif %}
 
                         <button hx-post="{% url 'romcollections:remove_entry' collection.creator collection.slug entry.pk %}"
-                                hx-target="closest [data-entry-id]"
+                                hx-target="closest .entry-card"
                                 hx-swap="outerHTML"
                                 hx-confirm="Remove this entry?"
                                 x-show="editMode" x-cloak
@@ -124,13 +125,13 @@
                             </svg>
                         </button>
 
-                        <span x-show="editMode && !$store.searchFilters.hasActiveFilters()" x-cloak class="drag-handle cursor-move text-[var(--color-text-muted)] hover:text-[var(--color-text)] p-1" title="Drag to reorder">
+                        <span x-show="editMode && $store.searchFilters.canReorder" x-cloak class="drag-handle cursor-move text-[var(--color-text-muted)] hover:text-[var(--color-text)] p-1" title="Drag to reorder">
                             <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8h16M4 16h16"/>
                             </svg>
                         </span>
 
-                        <input type="checkbox" class="entry-checkbox retro-checkbox"
+                        <input type="checkbox" class="entry-checkbox retro-checkbox" aria-label="Select {{ entry.game_name }}"
                                data-entry-id="{{ entry.pk }}"
                                data-game-id="{% if matched_game %}{{ matched_game.pk }}{% endif %}"
                                data-is-matched="{% if has_roms %}true{% else %}false{% endif %}">

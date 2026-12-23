@@ -4,14 +4,7 @@
 {% block title %}{{ creator }}'s Collections - RomHoard{% endblock %}
 
 {% block content %}
-<div x-data="{
-    startDownloadWithDevice() {
-        $store.downloadManager.startDownload(`/collections/${$store.downloadManager.collectionCreator}/${$store.downloadManager.collectionSlug}/download/`, {});
-    },
-    startSend() {
-        $store.downloadManager.startSend(`/collections/${$store.downloadManager.collectionCreator}/${$store.downloadManager.collectionSlug}/send/`, {});
-    }
-}">
+<div>
 <!-- Page Header -->
 <div class="mb-8">
     <nav class="text-base text-[var(--color-text-muted)] mb-2">
@@ -31,8 +24,8 @@
 {% endif %}
 
 <!-- Download/Send modals -->
-{% include "components/_download_modals.html" %}
 {% include "library/_send_modal.html" %}
+{% include "components/_download_modals.html" %}
 
 </div>
 {% endblock %}

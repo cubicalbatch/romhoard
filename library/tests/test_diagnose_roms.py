@@ -6,8 +6,11 @@ from zipfile import ZipFile
 
 import pytest
 from django.core.management import call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from library.models import Game, ROM, ROMSet, ScanJob, ScanPath, Setting, System
+from library.scanner import scan_directory
 from library.system_loader import sync_systems
 
 
@@ -215,3 +218,138 @@ def test_diagnose_roms_flags_archive_as_rom_zip_without_game_data(tmp_path):
     assert junk["reason"] == "no_game_content"
     assert junk["predicted_system"] is None
     assert files["SNK - Neo Geo/garou.zip"]["predicted_system"] == "neogeo"
+
+
+@pytest.fixture
+def mixed_library(tmp_path):
+    """A library covering the scanner's detection and archive rules."""
+    sync_systems()
+    root = tmp_path / "roms"
+
+    def add(path: str, *members: str, data: bytes = b"rom") -> None:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not members:
+            target.write_bytes(data)
+            return
+        with ZipFile(target, "w") as archive:
+            for index, member in enumerate(members):
+                archive.writestr(member, b"rom%d" % index)
+
+    add("GBA/Loose (USA).gba")
+    add("GBA/gba_bios.bin")
+    add("GBA/BioShock Advance (USA).gba")
+    add("bios/Looks Like A Game.gba")
+    add("GBA/notes.txt")
+    add("unsorted/Sonic.md", data=b"# Notes about Sonic")
+    add("unsorted/Streets.md", data=b"SEGA\0\0rom")
+    # One game next to the BIOS it needs: the BIOS is never the import.
+    add("GBA/Boot Pack.zip", "[BIOS] Boot.gba", "bios/boot.gba", "Game (USA).gba")
+    # Same title for two systems, and two regions of one title.
+    add("unsorted/Both.zip", "Tetris.gba", "Tetris.nes")
+    add("GBA/Regions.zip", "Game Two (USA).gba", "Game Two (Japan).gba")
+    # One game in several discs stays a single import.
+    add("PSP/Discs.zip", "Saga (USA) (Disc 1).iso", "Saga (USA) (Disc 2).iso")
+    add("PS1/Wild Arms (USA).zip", "Wild Arms (USA).cue", "Wild Arms.bin")
+    # A GoodMerge pack imports one preferred dump per release.
+    add(
+        "NES/Contra.zip",
+        "Contra (J).nes",
+        "Contra (U) [b1].nes",
+        "Contra (U) [!].nes",
+        "Contra (U) [h1].nes",
+    )
+    # Tags that mention a BIOS describe a game.
+    add("Satellaview/BS Zelda [req BS-X bios].zip", "BS Zelda (Japan).bs")
+    add("NeoGeo/garou.zip", "253d-p1.rom", "253d-c1.rom")
+    add("NeoGeo/config.zip", "WinKawaks.ini")
+    return root
+
+
+def diagnose(root) -> list[dict]:
+    """Return the detailed report rows for a directory."""
+    out = StringIO()
+    call_command("diagnose_roms", "--details", str(root), stdout=out, stderr=StringIO())
+    return json.loads(out.getvalue())["scan_paths"][0]["files"]
+
+
+@pytest.mark.django_db
+def test_diagnose_roms_predicts_exactly_what_the_scanner_imports(mixed_library):
+    """The report explains scans only while both apply the same rules."""
+    predicted = {
+        (row["relative_path"], row["predicted_system"])
+        for row in diagnose(mixed_library)
+        if row["status"] == "not_imported"
+    }
+
+    result = scan_directory(str(mixed_library), fetch_metadata=False)
+
+    assert result["errors"] == []
+    imported = {
+        (rom.file_path.removeprefix(f"{mixed_library}/"), rom.game.system.slug)
+        for rom in ROM.objects.select_related("rom_set__game__system")
+    }
+    assert predicted == imported
+    assert ("GBA/Boot Pack.zip!Game (USA).gba", "gba") in imported
+    assert {system for path, system in imported if path.startswith("unsorted/Both")} == {
+        "gba",
+        "nes",
+    }
+
+    rows = diagnose(mixed_library)
+    assert {row["status"] for row in rows if "stored_system" in row} == {"stored"}
+    assert not any(row.get("system_mismatch") for row in rows)
+    assert not any(row["status"] == "not_imported" for row in rows)
+
+
+@pytest.mark.django_db
+def test_diagnose_roms_reports_bios_members(mixed_library):
+    """BIOS files inside archives are named as the reason, as on disk."""
+    rows = {row["relative_path"]: row for row in diagnose(mixed_library)}
+    for member in ("[BIOS] Boot.gba", "bios/boot.gba"):
+        row = rows[f"GBA/Boot Pack.zip!{member}"]
+        assert (row["reason"], row["predicted_system"]) == ("bios", None)
+        assert row["status"] == "skipped"
+
+
+@pytest.mark.django_db
+def test_diagnose_roms_reports_skipped_dumps_as_collapsed(mixed_library):
+    """A dump left out for a better one is reported, never silently lost."""
+    rows = {row["relative_path"]: row for row in diagnose(mixed_library)}
+    statuses = {
+        member: rows[f"NES/Contra.zip!{member}"]["status"]
+        for member in (
+            "Contra (J).nes",
+            "Contra (U) [b1].nes",
+            "Contra (U) [!].nes",
+            "Contra (U) [h1].nes",
+        )
+    }
+    assert statuses == {
+        "Contra (J).nes": "not_imported",
+        "Contra (U) [b1].nes": "collapsed",
+        "Contra (U) [!].nes": "not_imported",
+        "Contra (U) [h1].nes": "collapsed",
+    }
+    assert rows["PS1/Wild Arms (USA).zip!Wild Arms.bin"]["status"] == "collapsed"
+
+
+@pytest.mark.django_db
+def test_diagnose_roms_only_reads(mixed_library):
+    """Safe to run on a live library: no writes to the database or the files."""
+    scan_directory(str(mixed_library), fetch_metadata=False)
+    files = {
+        path: (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in mixed_library.rglob("*")
+    }
+
+    with CaptureQueriesContext(connection) as queries:
+        diagnose(mixed_library)
+
+    assert queries.captured_queries
+    for query in queries.captured_queries:
+        assert query["sql"].lstrip().upper().startswith(("SELECT", "DECLARE")), query
+    assert files == {
+        path: (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in mixed_library.rglob("*")
+    }

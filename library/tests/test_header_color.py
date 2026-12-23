@@ -16,6 +16,21 @@ class TestHeaderColorFilter(SimpleTestCase):
         color2 = header_color(slug)
         self.assertEqual(color1, color2)
 
+    def test_color_does_not_depend_on_the_process(self):
+        """Each Gunicorn worker must pick the same color for a slug.
+
+        The expected values come from CRC32, which the Collection Hub's own
+        header_color uses too, so a collection looks the same on both sites.
+        """
+        expected = {
+            "snes": "coral",
+            "gba": "green",
+            "my-collection": "purple",
+            "pokémon": "purple",
+        }
+        for slug, color in expected.items():
+            self.assertEqual(header_color(slug), f"retro-header-{color}")
+
     def test_returns_different_colors_for_different_slugs(self):
         """Different slugs should generally return different colors.
 

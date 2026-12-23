@@ -1,6 +1,9 @@
 """Shared fixtures for romcollections tests."""
 
+import io
+
 import pytest
+from PIL import Image
 
 from library.models import Game, ROMSet, System
 
@@ -17,6 +20,14 @@ def system(db):
         },
     )
     return system
+
+
+@pytest.fixture
+def png_bytes():
+    """A small, valid PNG image."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 @pytest.fixture

@@ -1,7 +1,12 @@
-<!-- Hidden element for Alpine.js to track active system metadata jobs -->
-<div id="system-metadata-data" class="hidden"
-     data-active-job-ids="{% for job in active_jobs %}{{ job.pk }}{% if not forloop.last %},{% endif %}{% endfor %}">
-</div>
+{% load duration %}
+{# Polls only while a job is active #}
+<div id="system-metadata-status"
+     data-active-ids="{% for job in active_jobs %}{{ job.pk }}{% if not forloop.last %},{% endif %}{% endfor %}"
+     {% if active_jobs %}
+     hx-get="{% url 'library:system_metadata_status' %}"
+     hx-trigger="every 3s"
+     hx-swap="outerHTML"
+     {% endif %}>
 {% if active_jobs %}
 <div class="retro-system-card mb-4">
     <div class="retro-system-card-header retro-header-teal">
@@ -16,7 +21,7 @@
                         <div class="text-base text-[var(--color-text-muted)]">
                             Started: {{ job.created_at|timesince }} ago
                             {% if job.running_duration %}
-                            - Running for {{ job.running_duration }}
+                            - Running for {{ job.running_duration|format_duration }}
                             {% endif %}
                         </div>
                         {% if job.current_system %}
@@ -75,7 +80,7 @@
                     {% endif %}
                     <span class="text-base opacity-70">({{ job.completed_at|timesince }} ago)</span>
                 </div>
-                <span class="retro-badge {% if job.status == 'completed' %}retro-badge-success{% elif job.status == 'cancelled' %}retro-badge-primary{% elif job.status == 'failed' %}retro-badge{% else %}retro-badge-primary{% endif %}">
+                <span class="retro-badge {% if job.status == 'completed' %}retro-badge-success{% elif job.status == 'cancelled' %}retro-badge-primary{% elif job.status == 'failed' %}retro-badge-danger{% else %}retro-badge-primary{% endif %}">
                     {{ job.get_status_display }}
                 </span>
             </div>
@@ -84,3 +89,4 @@
     {% endfor %}
 </div>
 {% endif %}
+</div>

@@ -9,6 +9,7 @@ from library.merge import (
     merge_duplicate_group,
     select_canonical_game,
 )
+from library.models import Game
 
 
 class Command(BaseCommand):
@@ -129,9 +130,21 @@ class Command(BaseCommand):
         self.stdout.write(f"\n{method_name}: Found {len(groups)} duplicate groups")
         self.stdout.write("-" * 60)
 
+        group_count = 0
         merged_count = 0
 
-        for group in groups:
+        for stale_group in groups:
+            # An earlier merge or a running worker may have deleted or changed
+            # these games since the groups were built.
+            group = list(
+                Game.objects.filter(pk__in=[game.pk for game in stale_group])
+                .select_related("system")
+                .order_by("pk")
+            )
+            if len(group) < 2:
+                continue
+            group_count += 1
+
             canonical = select_canonical_game(group)
             duplicates = [g for g in group if g.pk != canonical.pk]
 
@@ -165,4 +178,4 @@ class Command(BaseCommand):
             else:
                 merged_count += len(duplicates)
 
-        return len(groups), merged_count
+        return group_count, merged_count

@@ -26,7 +26,7 @@
     {% if error %}
     <div class="retro-system-card retro-system-card-static mb-6">
         <div class="retro-system-card-header retro-header-red flex items-center gap-2 !text-left">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
             </svg>
             <h3>Error</h3>
@@ -39,7 +39,7 @@
 
     <div class="retro-system-card retro-system-card-static">
         <div class="retro-system-card-header retro-header-teal flex items-center gap-2 !text-left">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
             </svg>
             <h3>Collection Details</h3>
@@ -53,7 +53,7 @@
                         Name *
                     </label>
                     <input type="text" name="name" id="name" required maxlength="255"
-                           value="{% if collection %}{{ collection.name }}{% endif %}"
+                           value="{% if collection %}{{ collection.name }}{% else %}{{ request.POST.name }}{% endif %}"
                            class="retro-input w-full">
                 </div>
 
@@ -73,11 +73,18 @@
 
                 <div>
                     <label for="creator" class="block text-base font-medium mb-1">
-                        Creator
+                        Creator{% if is_create %} *{% endif %}
                     </label>
-                    <input type="text" name="creator" id="creator" maxlength="255"
-                           value="{% if collection %}{{ collection.creator }}{% endif %}"
+                    {% if is_create %}
+                    <input type="text" name="creator" id="creator" maxlength="255" required
+                           value="{{ request.POST.creator }}"
                            class="retro-input w-full">
+                    {% else %}
+                    {# Part of the collection's URL, so it cannot change #}
+                    <input type="text" name="creator" id="creator" readonly
+                           value="{{ collection.creator }}"
+                           class="retro-input w-full opacity-60 cursor-not-allowed">
+                    {% endif %}
                 </div>
 
                 <div>

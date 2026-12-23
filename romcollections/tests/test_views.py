@@ -1803,7 +1803,9 @@ class TestImportCollectionView:
         content = response.content.decode()
         assert "not a valid ZIP" in content or "Invalid ZIP" in content
 
-    def test_import_zip_with_images(self, client, db, tmp_path, settings):
+    def test_import_zip_with_images(
+        self, client, db, tmp_path, settings, png_bytes
+    ):
         """Test importing a ZIP with images."""
         import zipfile
         from io import BytesIO
@@ -1834,20 +1836,12 @@ class TestImportCollectionView:
             "entries": [{"game_name": "Test Game", "system_slug": "snes"}],
         }
 
-        # Minimal PNG data
-        png_data = (
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
-            b"\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00"
-            b"\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00"
-            b"\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
-        )
-
         zip_path = tmp_path / "with_images.zip"
         with zipfile.ZipFile(zip_path, "w") as zipf:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("images/Test Game_snes/cover.png", png_data)
+            zipf.writestr("images/Test Game_snes/cover.png", png_bytes)
 
         with open(zip_path, "rb") as f:
             file = BytesIO(f.read())
@@ -1999,6 +1993,7 @@ class TestResolveMatchedGamesForCollections:
         )
         # Plus a distinct second game
         game2 = Game.objects.create(name="Donkey Kong Country", system=system)
+        ROMSet.objects.create(game=game2, region="USA")
         CollectionEntry.objects.create(
             collection=other,
             game_name="Donkey Kong Country",
@@ -2068,6 +2063,7 @@ class TestDownloadMultiCollectionsView:
         )
         # Distinct second game
         game2 = Game.objects.create(name="Donkey Kong Country", system=system)
+        ROMSet.objects.create(game=game2, region="USA")
         CollectionEntry.objects.create(
             collection=other,
             game_name="Donkey Kong Country",

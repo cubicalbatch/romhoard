@@ -40,7 +40,7 @@ function initNavHighlight() {
         const href = link.getAttribute('href');
         if (href === '/' && currentPath === '/') {
             link.classList.add('active');
-        } else if (href === '/' && (currentPath.startsWith('/library/') || currentPath.startsWith('/games/'))) {
+        } else if (href === '/' && ['/library/', '/games/', '/search/'].some(prefix => currentPath.startsWith(prefix))) {
             link.classList.add('active');
         } else if (href !== '/' && currentPath.startsWith(href)) {
             link.classList.add('active');
@@ -59,42 +59,78 @@ function initBase(csrfToken) {
 }
 
 /**
- * Initialize global search functionality
- * - On library page: enhance nav search with HTMX for live search
- * - Handle browser back/forward with popstate
+ * Back/Forward on a filtered list (library search, a system's games, a
+ * collection) restore the filters and results of the URL arrived at. The nav
+ * search box searches in place through Alpine (see base.html). Entries that
+ * hx-push-url added are HTMX's: it reloads those pages.
  */
 function initGlobalSearch() {
-    const searchInput = document.getElementById('nav-search');
-    const container = document.getElementById('system-grid-container');
-
-    // Only enhance if on library page (where search results container exists)
-    if (searchInput && container && window.location.pathname === '/library/') {
-        // Add HTMX attributes for live search on library page
-        searchInput.setAttribute('hx-get', '/library/search/');
-        searchInput.setAttribute('hx-trigger', 'input changed delay:300ms, search');
-        searchInput.setAttribute('hx-target', '#system-grid-container');
-        searchInput.setAttribute('hx-push-url', 'true');
-        htmx.process(searchInput);
-    }
-
-    // Handle browser back/forward
-    window.addEventListener('popstate', function() {
-        const query = new URLSearchParams(window.location.search).get('q') || '';
-        const navSearchInput = document.getElementById('nav-search');
-
-        // Update search input value and trigger Alpine reactivity
-        if (navSearchInput) {
-            navSearchInput.value = query;
-            // Dispatch input event to sync Alpine's x-model binding
-            navSearchInput.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-
-        // Reload content if on library page
-        const gridContainer = document.getElementById('system-grid-container');
-        if (gridContainer && window.location.pathname === '/library/') {
-            htmx.ajax('GET', window.location.href, { target: '#system-grid-container' });
-        }
+    window.addEventListener('popstate', (event) => {
+        if (event.state?.htmx) return;
+        window.Alpine?.store('searchFilters')?.restoreFromUrl();
     });
+}
+
+/** Short plain-text body of a failed reply, else a generic message. */
+async function errorMessage(response) {
+    const text = (await response.text()).trim();
+    if (text && text.length <= 200 && !text.includes('<')) return text;
+    return `Unexpected server response (HTTP ${response.status})`;
+}
+
+/**
+ * Decode a JSON endpoint's reply, or throw an Error whose message can be shown.
+ * Endpoints answer errors as {"error": ...}; proxies, CSRF failures and
+ * crashes answer with HTML, which must not surface as a JSON syntax error.
+ */
+async function readJson(response) {
+    if (response.headers.get('content-type')?.includes('application/json')) {
+        const data = await response.json();
+        if (response.ok) return data;
+        throw new Error(data?.error || data?.message || `Unexpected server response (HTTP ${response.status})`);
+    }
+    throw new Error(await errorMessage(response));
+}
+
+/** POST a JSON body with the CSRF token and decode the JSON reply (see readJson). */
+async function postJson(url, body = {}) {
+    return readJson(await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() },
+        body: JSON.stringify(body)
+    }));
+}
+
+/**
+ * Drag-and-drop ordering of a collection's entries (SortableJS). HTMX
+ * replaces the list on every filter, sort and page change, so the Sortable is
+ * rebuilt after each swap, enabled only while reordering makes sense.
+ */
+function initEntryReordering(url) {
+    const bind = () => {
+        const list = document.getElementById('entries-list');
+        if (!list || Sortable.get(list)) return;
+        new Sortable(list, {
+            handle: '.drag-handle',
+            draggable: '.entry-card',
+            animation: 150,
+            disabled: !Alpine.store('searchFilters').canReorder,
+            onEnd: async () => {
+                // Checkboxes carry data-entry-id too; count each card once.
+                const order = Array.from(
+                    list.querySelectorAll('.entry-card[data-entry-id]'),
+                    card => parseInt(card.dataset.entryId, 10)
+                );
+                try {
+                    await postJson(url, { order });
+                } catch (error) {
+                    Alpine.store('toast').show(`Order not saved: ${error.message}`, 'error', 5000);
+                }
+            }
+        });
+    };
+    bind();
+    document.addEventListener('htmx:afterSwap', bind);
 }
 
 function autoTriggerDownload(linkId) {
@@ -179,6 +215,9 @@ Theme.init();
 window.getCsrfToken = getCsrfToken;
 window.spinnerHtml = spinnerHtml;
 window.showModalError = showModalError;
+window.readJson = readJson;
+window.postJson = postJson;
+window.errorMessage = errorMessage;
 window.formatBytes = formatBytes;
 window.Theme = Theme;
 
@@ -187,6 +226,9 @@ window.RomHoard = {
     initBase,
     autoTriggerDownload,
     getCsrfToken,
+    readJson,
+    postJson,
+    initEntryReordering,
     formatBytes,
     theme: Theme
 };

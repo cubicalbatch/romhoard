@@ -8,6 +8,44 @@ from library.metadata.normalize import GENRE_NORMALIZATION_MAP
 from library.models import Genre
 
 
+def find_canonical_genre(name: str) -> Genre | None:
+    """Find the genre holding a canonical name, or another spelling of it.
+
+    A shared slug means the names differ only in case or punctuation
+    ("Board game" and "Board Game"), so that row is the canonical genre too.
+    """
+    return (
+        Genre.objects.filter(name=name).first()
+        or Genre.objects.filter(slug=slugify(name)).first()
+    )
+
+
+@transaction.atomic
+def consolidate_genre(old: Genre, new_name: str) -> None:
+    """Make `new_name` the genre of everything filed under `old`.
+
+    Renames `old` in place when it is the canonical genre under another
+    spelling. Otherwise its games and subgenres move to the canonical genre
+    (created if missing) and `old` is deleted.
+
+    Args:
+        old: Genre carrying a non-canonical name
+        new_name: Canonical name
+    """
+    canonical = find_canonical_genre(new_name)
+    if canonical is None:
+        canonical = Genre.objects.create(name=new_name, slug=slugify(new_name))
+    elif canonical.name != new_name:
+        canonical.name = new_name
+        canonical.save(update_fields=["name"])
+
+    if canonical.pk == old.pk:
+        return
+    canonical.games.add(*old.games.all())
+    old.children.exclude(pk=canonical.pk).update(parent=canonical)
+    old.delete()
+
+
 class Command(BaseCommand):
     help = "Normalize existing genres to canonical names"
 
@@ -18,32 +56,9 @@ class Command(BaseCommand):
             help="Show what would be normalized without making changes",
         )
 
-    def _get_or_create_genre(self, name: str) -> Genre:
-        """Get or create a genre, handling slug collisions."""
-        target_slug = slugify(name)
-
-        # First try exact name match
-        try:
-            return Genre.objects.get(name=name)
-        except Genre.DoesNotExist:
-            pass
-
-        # Try slug match (handles casing differences like "Board game" vs "Board Game")
-        try:
-            existing = Genre.objects.get(slug=target_slug)
-            # Update name to canonical form if different
-            if existing.name != name:
-                existing.name = name
-                existing.save(update_fields=["name"])
-            return existing
-        except Genre.DoesNotExist:
-            pass
-
-        # Create new genre
-        return Genre.objects.create(name=name, slug=target_slug)
-
     def handle(self, *args, **options):
         dry_run = options["dry_run"]
+        prefix = "[DRY RUN] " if dry_run else ""
 
         if dry_run:
             self.stdout.write(self.style.WARNING("DRY RUN - no changes will be made\n"))
@@ -52,37 +67,25 @@ class Command(BaseCommand):
         deleted_count = 0
 
         for old_name, new_name in GENRE_NORMALIZATION_MAP.items():
-            try:
-                old_genre = Genre.objects.get(name=old_name)
-            except Genre.DoesNotExist:
+            old_genre = Genre.objects.filter(name=old_name).first()
+            if old_genre is None:
                 continue
 
-            games = list(old_genre.games.all())
-            if not games:
-                # No games, just delete empty genre
+            game_count = old_genre.games.count()
+            if not game_count and not old_genre.children.exists():
                 if not dry_run:
                     old_genre.delete()
-                self.stdout.write(f"Deleted empty genre: {old_name}")
+                self.stdout.write(f"{prefix}Deleted empty genre: {old_name}")
                 deleted_count += 1
                 continue
 
-            prefix = "[DRY RUN] " if dry_run else ""
-            self.stdout.write(f"{prefix}{old_name} -> {new_name} ({len(games)} games)")
-
-            if not dry_run:
-                with transaction.atomic():
-                    new_genre = self._get_or_create_genre(new_name)
-                    for game in games:
-                        game.genres.remove(old_genre)
-                        game.genres.add(new_genre)
-                    old_genre.delete()
-
+            self.stdout.write(f"{prefix}{old_name} -> {new_name} ({game_count} games)")
             normalized_count += 1
-            deleted_count += 1
+            if find_canonical_genre(new_name) != old_genre:
+                deleted_count += 1
+            if not dry_run:
+                consolidate_genre(old_genre, new_name)
 
-        # Report final count
-        final_count = Genre.objects.count()
-        prefix = "[DRY RUN] " if dry_run else ""
         self.stdout.write("")
         self.stdout.write(
             self.style.SUCCESS(
@@ -91,5 +94,5 @@ class Command(BaseCommand):
             )
         )
         self.stdout.write(
-            self.style.SUCCESS(f"{prefix}Final genre count: {final_count}")
+            self.style.SUCCESS(f"{prefix}Final genre count: {Genre.objects.count()}")
         )

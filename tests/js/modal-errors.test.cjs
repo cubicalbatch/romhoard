@@ -1,68 +1,122 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
 const { test } = require('node:test');
+const { loadApp, modalError, reply } = require('./app_harness.cjs');
 
-const root = path.resolve(__dirname, '../..');
-
-function loadApp(errorMessage) {
-    const events = new Map();
-    const elements = new Map();
-    const stores = new Map();
-    const element = () => ({
-        dataset: {}, children: [], style: {},
-        classList: { add() {}, remove() {} },
-        append(...children) { this.children.push(...children); },
-        replaceChildren(...children) { this.children = children; },
-        set innerHTML(value) {
-            assert.ok(!value.includes(errorMessage), 'Untrusted error was inserted as HTML');
+// How each progress modal is started, and where it shows its result.
+const ACTIONS = {
+    download: {
+        modal: 'download-progress', content: 'download-modal-content',
+        start: (app) => {
+            app.store('downloadManager').openDownload({ systemSlug: 'nes', gameIds: [1, 2] });
+            return app.store('downloadManager').startDownload();
         },
-    });
-    const context = {
-        document: {
-            cookie: '', body: { style: {} }, documentElement: { dataset: {} },
-            createElement: element,
-            addEventListener(name, callback) { events.set(name, callback); },
-            dispatchEvent() {},
-            getElementById(id) {
-                if (!elements.has(id)) elements.set(id, element());
-                return elements.get(id);
-            },
+    },
+    send: {
+        modal: 'send-progress', content: 'send-progress-content',
+        start: (app) => {
+            app.store('downloadManager').deviceIds.send = '1';
+            app.store('downloadManager').openSend({ systemSlug: 'nes', gameIds: [1] });
+            return app.store('downloadManager').startSend();
         },
-        localStorage: { getItem() { return null; } },
-        matchMedia() { return { matches: false, addEventListener() {} }; },
-        addEventListener() {},
-        CustomEvent: class {},
-        console, setTimeout, clearTimeout,
-        fetch: async () => { throw new Error(errorMessage); },
-        Alpine: { store(name, value) {
-            if (value !== undefined) stores.set(name, value);
-            return stores.get(name);
-        } },
-    };
-    context.window = context;
-    vm.createContext(context);
-    for (const file of ['romhoard-utils.js', 'alpine-app.js']) {
-        vm.runInContext(fs.readFileSync(path.join(root, 'static/js', file), 'utf8'), context);
-    }
-    events.get('alpine:init')();
-    return { stores, elements };
-}
+    },
+    romset: {
+        modal: 'download-progress', content: 'download-modal-content',
+        start: (app) => {
+            app.store('romsetPicker').open(7);
+            return app.store('romsetPicker').start();
+        },
+    },
+};
 
-for (const action of ['download', 'send', 'romset']) {
-    test(`${action} renders untrusted errors as text and keeps the close action`, async () => {
+for (const [name, { modal, content, start }] of Object.entries(ACTIONS)) {
+    test(`${name} renders untrusted errors as text and keeps the close action`, async () => {
         const message = '<img src=x onerror="alert(1)"> & "bad file"';
-        const { stores, elements } = loadApp(message);
-        const manager = stores.get('downloadManager');
-        manager.deviceId = 1;
-        if (action === 'download') await manager.startDownload('/download/', {});
-        if (action === 'send') await manager.startSend('/send/', {});
-        if (action === 'romset') await stores.get('romsetPicker').start('csrf');
-        const container = elements.get(action === 'send' ? 'send-progress-content' : 'download-modal-content');
-        const [text, close] = container.children[0].children;
-        assert.equal(text.textContent, `Error: ${message}`);
-        assert.equal(close.dataset.modalClose, action === 'send' ? 'send-progress' : 'download-progress');
+        const app = loadApp({ fetch: async () => { throw new Error(message); } });
+        await start(app);
+
+        const { text, close } = modalError(app.element(content));
+        assert.equal(text, `Error: ${message}`);
+        assert.ok(!app.element(content).innerHTML.includes(message), 'untrusted error was inserted as HTML');
+        assert.equal(close.dataset.modalClose, modal);
         assert.equal(close.textContent, 'Close');
     });
+
+    test(`${name} shows the server's JSON error and unlocks the modal`, async () => {
+        const app = loadApp({ fetch: async () => reply({ error: 'No ROM files' }, { status: 400 }) });
+        await start(app);
+
+        assert.equal(modalError(app.element(content)).text, 'Error: No ROM files');
+        assert.ok(app.store('modals').isOpen(modal));
+        assert.ok(!app.store('modals').isLocked(modal), 'Escape must close the failed modal');
+    });
+
+    test(`${name} copes with an HTML error page`, async () => {
+        const app = loadApp({ fetch: async () => reply('<!doctype html><h1>Forbidden</h1>', { status: 403 }) });
+        await start(app);
+
+        const { text } = modalError(app.element(content));
+        assert.equal(text, 'Error: Unexpected server response (HTTP 403)');
+    });
+
+    test(`${name} shows a plain-text error body`, async () => {
+        const app = loadApp({ fetch: async () => reply('No available ROMs', { status: 404 }) });
+        await start(app);
+
+        assert.equal(modalError(app.element(content)).text, 'Error: No available ROMs');
+    });
+
+    test(`${name} treats a successful HTML page as an error`, async () => {
+        const app = loadApp({ fetch: async () => reply('<!doctype html><title>Login</title>') });
+        await start(app);
+
+        assert.match(modalError(app.element(content)).text, /Unexpected server response/);
+    });
+
+    test(`${name} hands a queued job to its status partial`, async () => {
+        const app = loadApp({ fetch: async () => reply({ job_id: 12 }) });
+        await start(app);
+
+        assert.deepEqual(app.calls.ajax.at(-1), {
+            verb: 'GET', url: `/${name === 'send' ? 'send' : 'download'}/status/12/`, target: `#${content}`,
+        });
+        assert.ok(app.store('modals').isLocked(modal), 'the modal stays locked while the job runs');
+    });
 }
+
+test('a single-file download navigates and closes the progress modal', async () => {
+    const app = loadApp({ fetch: async () => reply({ redirect_url: '/download/game/1/' }) });
+    await ACTIONS.download.start(app);
+
+    assert.equal(app.location.assigned, '/download/game/1/');
+    assert.deepEqual([...app.store('modals').active], []);
+});
+
+test('a game without ROMs reports why instead of navigating to an error page', async () => {
+    const app = loadApp({ fetch: async () => reply('No available ROMs', { status: 404 }) });
+    await app.store('gameDownload').handle(3);
+
+    assert.equal(app.location.assigned, undefined);
+    assert.equal(app.store('toast').message, 'No available ROMs');
+    assert.equal(app.store('toast').type, 'error');
+});
+
+test('the connection test shows a readable message for an HTML error page', async () => {
+    const app = loadApp({ fetch: async () => reply('<h1>Server Error</h1>', { status: 500 }) });
+    await app.store('transferConfig').testConnection('new');
+
+    assert.equal(app.store('transferConfig').testStatus, 'error');
+    assert.equal(app.store('transferConfig').testMessage, 'Unexpected server response (HTTP 500)');
+});
+
+test('the connection test sends the edited ROM folder only when the form has one', async () => {
+    const app = loadApp({ fetch: async () => reply({ success: true }) });
+    const config = app.store('transferConfig');
+
+    await config.testConnection('5');
+    assert.ok(!app.calls.fetch[0].options.body.has('root_path'), 'the send modal must keep the saved folder');
+
+    app.context.document.querySelector = (selector) => (selector === '[name=root_path]' ? { value: 'Games/' } : null);
+    await config.testConnection('5');
+    assert.equal(app.calls.fetch[1].options.body.get('root_path'), 'Games/');
+    assert.equal(config.testStatus, 'success');
+});

@@ -9,6 +9,9 @@ import logging
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 
+from library.job_cleanup import mark_orphaned_jobs
+from library.tasks import complete_finished_batches
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +45,7 @@ class Command(BaseCommand):
         call_command("procrastinate", *worker_args)
 
     def cleanup_orphaned_jobs(self) -> int:
-        """Mark RUNNING jobs whose worker is gone as FAILED."""
-        from library.job_cleanup import mark_orphaned_jobs
-
-        return mark_orphaned_jobs()
+        """Fail jobs whose worker is gone and complete the batches they held up."""
+        failed = mark_orphaned_jobs()
+        complete_finished_batches()
+        return failed

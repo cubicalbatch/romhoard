@@ -88,7 +88,6 @@ urlpatterns = [
     path(
         "<slug:creator>/<slug:slug>/download/", views.download_collection, name="download_collection"
     ),
-    path("<slug:creator>/<slug:slug>/download/status/", views.download_status, name="download_status"),
     path("<slug:creator>/<slug:slug>/send/", views.send_collection, name="send_collection"),
     # Cover image endpoints
     path("<slug:creator>/<slug:slug>/cover/", views.serve_cover, name="serve_cover"),

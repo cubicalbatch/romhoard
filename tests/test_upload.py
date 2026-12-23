@@ -135,6 +135,18 @@ class TestGetLibraryRoot:
         assert result == "/path/to/library"
 
 
+    @pytest.mark.django_db
+    def test_blank_setting_falls_back_to_environment_path(self, settings):
+        """Clearing the field in the settings form stores an empty string."""
+        from library.models import Setting
+        from library.upload import get_library_root
+
+        settings.ROM_LIBRARY_ROOT = "/roms"
+        Setting.objects.create(key="library_root", value="")
+
+        assert get_library_root() == "/roms"
+
+
 class TestBuildExtensionMapForFrontend:
     """Tests for build_extension_map_for_frontend function."""
 
@@ -209,6 +221,16 @@ class TestGetUniquePath:
 
         result = get_unique_filepath(str(tmp_path), "test.gba")
         assert result == str(tmp_path / "test_3.gba")
+
+
+    def test_counter_goes_before_a_compound_extension(self, tmp_path):
+        """Cart.p8_1.png would no longer be recognized as a PICO-8 cartridge."""
+        from library.upload import get_unique_filepath
+
+        (tmp_path / "Cart.P8.PNG").touch()
+
+        result = get_unique_filepath(str(tmp_path), "Cart.P8.PNG")
+        assert result == str(tmp_path / "Cart_1.P8.PNG")
 
 
 class TestUploadJob:
@@ -302,10 +324,10 @@ class TestDetectSystemsFromArchive:
         result = detect_systems_from_archive(str(archive_path))
 
         assert len(result) == 1
-        path_in_archive, detected_system, crc32 = result[0]
-        assert path_in_archive == "Pokemon.gba"
-        assert detected_system.slug == "gba"
-        assert crc32  # Should have a CRC32 value
+        [member] = result
+        assert member.item.name == "Pokemon.gba"
+        assert member.system is not None and member.system.slug == "gba"
+        assert member.item.crc32  # Should have a CRC32 value
 
     @pytest.mark.django_db
     def test_skips_non_rom_files(self, tmp_path):
@@ -378,7 +400,7 @@ class TestDetectSystemsFromArchive:
         result = detect_systems_from_archive(str(archive_path))
 
         assert len(result) == 2
-        systems = {r[1].slug for r in result}
+        systems = {member.system.slug for member in result if member.system}
         assert systems == {"gba", "nes"}
 
     @pytest.mark.django_db
@@ -409,7 +431,7 @@ class TestDetectSystemsFromArchive:
         with patch("library.upload.identify_system_by_hash", return_value=None):
             result = detect_systems_from_archive(str(archive_path))
 
-        assert [(name, system) for name, system, _ in result] == [
+        assert [(member.item.name, member.system) for member in result] == [
             ("Alpha.gba", gba_system),
             ("Hacks/Beta (Hack).bin", None),
         ]
@@ -601,8 +623,8 @@ class TestIdentifySystemByHash:
         assert result is None
 
 
-class TestProcessSingleGameArchive:
-    """Tests for _process_single_game_archive task function."""
+class TestImportWholeArchive:
+    """Tests for the _import_whole_archive task function."""
 
     @pytest.mark.django_db
     def test_stores_member_crc_not_archive_crc(self, tmp_path, gba_system, monkeypatch):
@@ -613,7 +635,7 @@ class TestProcessSingleGameArchive:
         from library.archive import list_archive_contents
         from library.models import ROM, Setting
         from library.scanner import filter_rom_files_in_archive
-        from library.tasks import _process_single_game_archive
+        from library.tasks import _import_whole_archive
 
         library = tmp_path / "library"
         Setting.objects.create(key="library_root", value=str(library))
@@ -636,29 +658,31 @@ class TestProcessSingleGameArchive:
         outer_crc = format(zlib.crc32(archive_path.read_bytes()) & 0xFFFFFFFF, "08x")
         assert outer_crc != member_crc
 
-        result = _process_single_game_archive(
+        result = _import_whole_archive(
             str(archive_path),
             "Pokemon - Red.zip",
             gba_system,
-            rom_files,
             fetch_metadata=False,
+            member=rom_files[0],
         )
 
         assert result["success"] is True
         rom = ROM.objects.get(file_name="Pokemon - Red.zip")
         assert rom.crc32 == member_crc
+        assert rom.archive_path == str(library / gba_system.slug / "Pokemon - Red.zip")
+        assert rom.path_in_archive == "Pokemon - Red.gba"
 
 
-class TestProcessUploadedFile:
-    """Tests for _process_uploaded_file task function."""
+class TestImportRomFile:
+    """Tests for the _import_rom_file task function."""
 
     @pytest.mark.django_db
     def test_chd_upload_stores_header_sha1(self, tmp_path, ps1_system, monkeypatch):
         """Uploaded CHD files identify by the internal header SHA1, not the container CRC."""
         import struct
 
-        from library.models import ROM, Setting, UploadJob
-        from library.tasks import _process_uploaded_file
+        from library.models import ROM, Setting
+        from library.tasks import _import_rom_file
 
         library = tmp_path / "library"
         Setting.objects.create(key="library_root", value=str(library))
@@ -676,14 +700,8 @@ class TestProcessUploadedFile:
         chd_path = tmp_path / "Game.chd"
         chd_path.write_bytes(bytes(header))
 
-        job = UploadJob.objects.create()
-        result = _process_uploaded_file(
-            str(chd_path),
-            "Game.chd",
-            ps1_system,
-            str(library),
-            job,
-            fetch_metadata=False,
+        result = _import_rom_file(
+            str(chd_path), "Game.chd", ps1_system, fetch_metadata=False
         )
 
         assert result["success"] is True
@@ -695,8 +713,8 @@ class TestProcessUploadedFile:
     def test_regular_upload_stores_crc32(self, tmp_path, gba_system, monkeypatch):
         """Non-CHD uploads still store the whole-file CRC32."""
         from library.archive import compute_file_crc32
-        from library.models import ROM, Setting, UploadJob
-        from library.tasks import _process_uploaded_file
+        from library.models import ROM, Setting
+        from library.tasks import _import_rom_file
 
         library = tmp_path / "library"
         Setting.objects.create(key="library_root", value=str(library))
@@ -708,14 +726,8 @@ class TestProcessUploadedFile:
         rom_path = tmp_path / "Pokemon - Red.gba"
         rom_path.write_bytes(b"fake gba rom data")
 
-        job = UploadJob.objects.create()
-        result = _process_uploaded_file(
-            str(rom_path),
-            "Pokemon - Red.gba",
-            gba_system,
-            str(library),
-            job,
-            fetch_metadata=False,
+        result = _import_rom_file(
+            str(rom_path), "Pokemon - Red.gba", gba_system, fetch_metadata=False
         )
 
         assert result["success"] is True
@@ -925,6 +937,51 @@ class TestMoveUploadedFile:
 
         assert Path(result).read_bytes() == b"ROM contents"
         assert not source.exists()
+
+    def test_file_appears_under_its_name_only_when_complete(
+        self, tmp_path, monkeypatch
+    ):
+        """A scan running during a slow copy must not import a partial ROM."""
+        from library import upload
+        from library.extensions import get_full_extension
+
+        source = tmp_path / "source.tmp"
+        source.write_bytes(b"ROM contents")
+        destination = tmp_path / "library"
+        destination.mkdir()
+        during_copy: list[str] = []
+        move = upload.shutil.move
+
+        def slow_copy(source_path, destination_path):
+            during_copy.extend(path.name for path in destination.iterdir())
+            return move(source_path, destination_path)
+
+        monkeypatch.setattr(upload.shutil, "move", slow_copy)
+        result = upload.move_uploaded_file(str(source), str(destination), "game.gba")
+
+        assert all(
+            name.startswith(".") and get_full_extension(name) != ".gba"
+            for name in during_copy
+        )
+        assert Path(result).read_bytes() == b"ROM contents"
+        assert [path.name for path in destination.iterdir()] == ["game.gba"]
+
+    def test_private_temp_file_becomes_readable_in_the_library(self, tmp_path):
+        """Files extracted from archives start as 0600 temp files."""
+        import os
+
+        from library.upload import move_uploaded_file
+
+        source = tmp_path / "source.tmp"
+        source.write_bytes(b"ROM contents")
+        source.chmod(0o600)
+        umask = os.umask(0o022)
+        try:
+            result = move_uploaded_file(str(source), str(tmp_path), "game.gba")
+        finally:
+            os.umask(umask)
+
+        assert Path(result).stat().st_mode & 0o777 == 0o644
 
     def test_dangling_symlink_does_not_get_overwritten(self, tmp_path):
         from library.upload import move_uploaded_file

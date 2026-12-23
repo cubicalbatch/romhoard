@@ -1,30 +1,41 @@
 import json
 import os
+import tempfile
 import uuid
+import zipfile
+from collections import defaultdict
+from collections.abc import Mapping
+from pathlib import Path
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import (
     Case,
     Count,
-    Exists,
-    F,
     IntegerField,
     Max,
-    OuterRef,
     Q,
     Value,
     When,
 )
-from django.http import FileResponse, HttpResponse, JsonResponse
+from django.db.models.functions import Lower
+from django.http import (
+    FileResponse,
+    HttpResponse,
+    JsonResponse,
+    RawPostDataException,
+)
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_GET, require_POST
 
-from django.conf import settings
+from devices.models import Device
+from library.extensions import IMAGE_EXTENSIONS
 from library.models import DownloadJob, Game, SendJob, System
 from library.queues import enqueue_job
 from library.send import SendRequestError, get_send_files, prepare_send_device
@@ -34,11 +45,11 @@ from library.views.filters import rating_filter_q
 
 from .models import Collection, CollectionEntry, CoverJob, ExportJob
 from .search import (
-    WEIGHT_GAME,
     _annotate_collection_counts,
-    _attach_sample_covers_bulk,
-    _build_relevance_annotations,
     _compute_matched_counts_bulk,
+    apply_collection_search,
+    build_collection_search_parts,
+    prefetch_matched_games_for_entries,
 )
 from .serializers import (
     ImportError as SerializerImportError,
@@ -50,19 +61,161 @@ from .serializers import (
 from .tasks import (
     create_collection_export,
     generate_collection_cover,
+    get_cover_upload_dir,
     maybe_generate_cover,
-)  # noqa: F401
+    process_cover_upload,
+)
 
 # Character limits for text fields
+MAX_NAME_LENGTH = 255
 MAX_DESCRIPTION_LENGTH = 1000
 MAX_NOTES_LENGTH = 1000
+MAX_GAME_NAME_LENGTH = 255
+MAX_SYSTEM_SLUG_LENGTH = 50
+MAX_PG_BIGINT = 9223372036854775807
 
+FORM_CONTENT_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded")
 
 COLLECTION_PAGE_SIZE = 12
 
 
+def _parse_json_object(request) -> dict:
+    """Decode request body as a JSON object (dict).
+
+    Args:
+        request: Django HttpRequest.
+
+    Returns:
+        Decoded dictionary.
+
+    Raises:
+        ValueError: If body is malformed JSON or not a JSON object.
+    """
+    try:
+        data = json.loads(request.body)
+    except (ValueError, RawPostDataException) as exc:
+        # A multipart form's body is gone once the CSRF check has read the form.
+        raise ValueError("Invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object")
+    return data
+
+
+def _parse_options(request) -> Mapping:
+    """Return the optional parameters of a POST sent as a form or as JSON.
+
+    Raises:
+        ValueError: If a JSON body is malformed or not an object.
+    """
+    if request.content_type in FORM_CONTENT_TYPES:
+        return request.POST
+    return _parse_json_object(request) if request.body else {}
+
+
+def _parse_int_id(value, field_name: str) -> int:
+    """Validate and parse a positive 64-bit integer ID."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.strip().isdecimal():
+        parsed = int(value.strip())
+    else:
+        raise ValueError(f"Invalid {field_name}")
+    if not 1 <= parsed <= MAX_PG_BIGINT:
+        raise ValueError(f"Invalid {field_name}")
+    return parsed
+
+
+def _parse_download_device(data: Mapping) -> int | None:
+    """Return the ID of the device to format a download for, if one is given.
+
+    Raises:
+        ValueError: If the ID is malformed or the device no longer exists.
+    """
+    if data.get("device_id") in (None, ""):
+        return None
+    device_id = _parse_int_id(data["device_id"], "device ID")
+    if not Device.objects.filter(pk=device_id).exists():
+        raise ValueError("Device not found")
+    return device_id
+
+
+def _parse_int_id_list(value, field_name: str) -> list[int]:
+    """Validate and parse a JSON list of positive integer IDs."""
+    if not isinstance(value, list):
+        raise ValueError(f"'{field_name}' must be a list of integers")
+    return [_parse_int_id(item, field_name) for item in value]
+
+
+def _build_entries_with_match(entries) -> list[dict]:
+    """Resolve matched games, systems, and ROM availability in bulk."""
+    entries_list = list(entries)
+    system_map = {s.slug: s for s in System.objects.all()}
+    matched_games = prefetch_matched_games_for_entries(
+        entries_list,
+        annotate_has_roms=True,
+        prefetch_images=True,
+        prefetch_genres=True,
+    )
+
+    entries_with_match = []
+    for entry in entries_list:
+        matched_game = matched_games.get((entry.game_name.lower(), entry.system_slug))
+        system = system_map.get(entry.system_slug)
+        has_roms = bool(matched_game.has_roms_annotated) if matched_game else False
+        entries_with_match.append(
+            {
+                "entry": entry,
+                "matched_game": matched_game,
+                "is_matched": matched_game is not None,
+                "has_roms": has_roms,
+                "system": system,
+            }
+        )
+    return entries_with_match
+
+
+def _sort_collection_entries(
+    entries_with_match: list[dict], sort: str, order: str
+) -> None:
+    """Sort resolved collection entry dicts in place.
+
+    Treats ``rating is None`` (not falsy ``0``) as unrated and keeps unrated
+    entries last in both ascending and descending rating sorts.
+    """
+    descending = order == "desc"
+    if sort == "name":
+        entries_with_match.sort(
+            key=lambda x: x["entry"].game_name.lower(), reverse=descending
+        )
+    elif sort == "system":
+        entries_with_match.sort(
+            key=lambda x: x["entry"].system_slug.lower(), reverse=descending
+        )
+    elif sort == "rating":
+
+        def _rating_key(item: dict) -> tuple[int, int]:
+            rating = (
+                item["matched_game"].rating
+                if item["matched_game"] is not None
+                else None
+            )
+            if rating is None:
+                return (1, 0)
+            return (0, -rating if descending else rating)
+
+        entries_with_match.sort(key=_rating_key)
+    elif sort == "status":
+        entries_with_match.sort(key=lambda x: x["has_roms"], reverse=descending)
+    else:  # position (default)
+        entries_with_match.sort(
+            key=lambda x: x["entry"].position, reverse=descending
+        )
+
+
 def _paginate_collections(queryset, page_number, page_size=COLLECTION_PAGE_SIZE):
-    """Paginate collections and attach sample covers efficiently.
+    """Paginate collections and attach entry and matched counts efficiently.
 
     Key optimization: Paginate FIRST, then process only the displayed page.
     """
@@ -79,10 +232,9 @@ def _paginate_collections(queryset, page_number, page_size=COLLECTION_PAGE_SIZE)
     paginator = Paginator(queryset, page_size)
     page = paginator.get_page(page_number)
 
-    # Bulk compute matched counts and sample covers only for items on this page
+    # Bulk compute matched counts only for items on this page
     page_collections = list(page.object_list)
     _compute_matched_counts_bulk(page_collections)
-    _attach_sample_covers_bulk(page_collections, limit=5)
 
     return page
 
@@ -111,10 +263,6 @@ def _paginate_collections_by_matched_count(
     # Manual pagination
     paginator = Paginator(collections, page_size)
     page = paginator.get_page(page_number)
-
-    # Attach sample covers only for current page
-    page_collections = list(page.object_list)
-    _attach_sample_covers_bulk(page_collections, limit=5)
 
     return page
 
@@ -197,71 +345,9 @@ def collection_search(request):
     community = Collection.objects.filter(is_community=True)
 
     if query:
-        # Basic collection field search
-        search_filter = (
-            Q(name__icontains=query)
-            | Q(description__icontains=query)
-            | Q(tags__icontains=query)
-            | Q(creator__icontains=query)
-        )
-
-        # Search game names within collection entries
-        entry_game_match = CollectionEntry.objects.filter(
-            collection=OuterRef("pk"), game_name__icontains=query
-        )
-        search_filter |= Exists(entry_game_match)
-
-        # Search by system - match slug, name, or folder_names
-        matching_system_slugs = list(
-            System.objects.filter(
-                Q(slug__iexact=query)
-                | Q(name__icontains=query)
-                | Q(folder_names__icontains=query)
-            ).values_list("slug", flat=True)
-        )
-
-        if matching_system_slugs:
-            entry_system_match = CollectionEntry.objects.filter(
-                collection=OuterRef("pk"), system_slug__in=matching_system_slugs
-            )
-            search_filter |= Exists(entry_system_match)
-
-        # Build relevance scoring annotations
-        relevance_annotations = _build_relevance_annotations(
-            query, matching_system_slugs
-        )
-
-        # Apply filter, annotations, and order by relevance
-        personal = (
-            personal.filter(search_filter)
-            .annotate(
-                **relevance_annotations,
-                relevance=(
-                    F("score_name")
-                    + F("score_tags")
-                    + F("score_description")
-                    + F("score_creator")
-                    + F("score_system")
-                    + (F("game_match_count") * WEIGHT_GAME)
-                ),
-            )
-            .order_by("-relevance", "name")
-        )
-        community = (
-            community.filter(search_filter)
-            .annotate(
-                **relevance_annotations,
-                relevance=(
-                    F("score_name")
-                    + F("score_tags")
-                    + F("score_description")
-                    + F("score_creator")
-                    + F("score_system")
-                    + (F("game_match_count") * WEIGHT_GAME)
-                ),
-            )
-            .order_by("-relevance", "name")
-        )
+        search_parts = build_collection_search_parts(query)
+        personal = apply_collection_search(personal, query, search_parts=search_parts)
+        community = apply_collection_search(community, query, search_parts=search_parts)
 
     personal_page = request.GET.get("personal_page", 1)
     community_page = request.GET.get("community_page", 1)
@@ -324,6 +410,10 @@ def unadopt_collection(request, creator, slug):
     collection = get_object_or_404(
         Collection, creator=creator, slug=slug, is_community=False
     )
+    if collection.is_favorites:
+        return HttpResponse(
+            "Cannot move the Favorites collection to community", status=400
+        )
     collection.is_community = True
     collection.save(update_fields=["is_community"])
     next_url = request.POST.get("next") or request.GET.get("next")
@@ -393,7 +483,7 @@ def collection_game_detail(request, creator, slug, game_pk):
     # Get collections this game is in
     collection_entries = (
         CollectionEntry.objects.filter(
-            game_name=game.name, system_slug=game.system.slug
+            game_name__iexact=game.name, system_slug=game.system.slug
         )
         .select_related("collection")
         .order_by("collection__name")
@@ -459,51 +549,10 @@ def collection_detail(request, creator, slug):
     sort = request.GET.get("sort", "position")
     order = request.GET.get("order", "asc")
 
-    entries = collection.entries.all()
-
-    # Prefetch systems for efficiency
-    system_map = {s.slug: s for s in System.objects.all()}
-
-    entries_with_match = []
-    for entry in entries:
-        matched_game = entry.get_matched_game()
-        system = system_map.get(entry.system_slug)
-        has_roms = matched_game.rom_sets.exists() if matched_game else False
-        entries_with_match.append(
-            {
-                "entry": entry,
-                "matched_game": matched_game,
-                "is_matched": matched_game is not None,
-                "has_roms": has_roms,
-                "system": system,
-            }
-        )
-
+    entries_with_match = _build_entries_with_match(collection.entries.all())
     matched_count = sum(1 for e in entries_with_match if e["has_roms"])
 
-    # Sort the list based on parameters
-    if sort == "name":
-        entries_with_match.sort(
-            key=lambda x: x["entry"].game_name.lower(), reverse=(order == "desc")
-        )
-    elif sort == "system":
-        entries_with_match.sort(
-            key=lambda x: x["entry"].system_slug.lower(), reverse=(order == "desc")
-        )
-    elif sort == "rating":
-        # Nulls last for rating (use -1 for missing ratings so they sort to end in DESC)
-        entries_with_match.sort(
-            key=lambda x: (
-                x["matched_game"].rating
-                if x["matched_game"] and x["matched_game"].rating
-                else -1
-            ),
-            reverse=(order == "desc"),
-        )
-    elif sort == "status":
-        entries_with_match.sort(key=lambda x: x["has_roms"], reverse=(order == "desc"))
-    else:  # position (default)
-        entries_with_match.sort(key=lambda x: x["entry"].position)
+    _sort_collection_entries(entries_with_match, sort, order)
 
     # Pagination
     page_size = request.GET.get(
@@ -562,27 +611,7 @@ def collection_entry_search(request, creator, slug):
     sort = request.GET.get("sort", "position")
     order = request.GET.get("order", "asc")
 
-    # Get all entries
-    entries = collection.entries.all()
-
-    # Prefetch systems for efficiency
-    system_map = {s.slug: s for s in System.objects.all()}
-
-    # Build entries with match info
-    entries_with_match = []
-    for entry in entries:
-        matched_game = entry.get_matched_game()
-        system = system_map.get(entry.system_slug)
-        has_roms = matched_game.rom_sets.exists() if matched_game else False
-        entries_with_match.append(
-            {
-                "entry": entry,
-                "matched_game": matched_game,
-                "is_matched": matched_game is not None,
-                "has_roms": has_roms,
-                "system": system,
-            }
-        )
+    entries_with_match = _build_entries_with_match(collection.entries.all())
 
     # Apply text search filter (game name)
     if query:
@@ -634,27 +663,7 @@ def collection_entry_search(request, creator, slug):
     matched_count = sum(1 for e in entries_with_match if e["has_roms"])
 
     # Sort the list
-    if sort == "name":
-        entries_with_match.sort(
-            key=lambda x: x["entry"].game_name.lower(), reverse=(order == "desc")
-        )
-    elif sort == "system":
-        entries_with_match.sort(
-            key=lambda x: x["entry"].system_slug.lower(), reverse=(order == "desc")
-        )
-    elif sort == "rating":
-        entries_with_match.sort(
-            key=lambda x: (
-                x["matched_game"].rating
-                if x["matched_game"] and x["matched_game"].rating
-                else -1
-            ),
-            reverse=(order == "desc"),
-        )
-    elif sort == "status":
-        entries_with_match.sort(key=lambda x: x["has_roms"], reverse=(order == "desc"))
-    else:  # position (default)
-        entries_with_match.sort(key=lambda x: x["entry"].position)
+    _sort_collection_entries(entries_with_match, sort, order)
 
     # Pagination
     page_size = request.GET.get(
@@ -754,16 +763,13 @@ def collection_filter_genres(request, creator, slug):
     query = request.GET.get("q", "").strip()
     system_slugs = [s for s in request.GET.get("system", "").split(",") if s]
 
-    # Get matched games for entries in this collection
+    # Get matched games for entries in this collection in bulk
     entries = collection.entries.all()
     if system_slugs:
         entries = entries.filter(system_slug__in=system_slugs)
 
-    matched_game_ids = []
-    for entry in entries:
-        matched_game = entry.get_matched_game()
-        if matched_game:
-            matched_game_ids.append(matched_game.pk)
+    matched_games = prefetch_matched_games_for_entries(list(entries))
+    matched_game_ids = [game.pk for game in matched_games.values()]
 
     # Get genres from matched games with counts
     genres = (
@@ -823,6 +829,13 @@ def collection_create(request):
 
         if not name:
             context = {"error": "Name is required", "is_create": True}
+            return render(request, "collections/collection_form.html", context)
+
+        if len(name) > MAX_NAME_LENGTH:
+            context = {
+                "error": f"Name must be {MAX_NAME_LENGTH} characters or less",
+                "is_create": True,
+            }
             return render(request, "collections/collection_form.html", context)
 
         if not creator_input:
@@ -887,6 +900,14 @@ def collection_edit(request, creator, slug):
             context = {"collection": collection, "error": "Name is required"}
             return render(request, "collections/collection_form.html", context)
 
+        if len(name) > MAX_NAME_LENGTH:
+            context = {
+                "collection": collection,
+                "error": f"Name must be {MAX_NAME_LENGTH} characters or less",
+                "tags_str": tags_str,
+            }
+            return render(request, "collections/collection_form.html", context)
+
         if len(description) > MAX_DESCRIPTION_LENGTH:
             context = {
                 "collection": collection,
@@ -946,17 +967,36 @@ def add_entry(request, creator, slug):
     notes = request.POST.get("notes", "").replace("\r\n", "\n").strip()
 
     if not game_name or not system_slug:
-        return HttpResponse("Game name and system are required", status=400)
+        return JsonResponse(
+            {"error": "Game name and system are required"}, status=400
+        )
+
+    if len(game_name) > MAX_GAME_NAME_LENGTH:
+        return JsonResponse(
+            {"error": f"Game name must be {MAX_GAME_NAME_LENGTH} characters or less"},
+            status=400,
+        )
+
+    if len(system_slug) > MAX_SYSTEM_SLUG_LENGTH:
+        return JsonResponse(
+            {
+                "error": f"System slug must be {MAX_SYSTEM_SLUG_LENGTH} characters or less"
+            },
+            status=400,
+        )
 
     if len(notes) > MAX_NOTES_LENGTH:
-        return HttpResponse(
-            f"Notes must be {MAX_NOTES_LENGTH} characters or less", status=400
+        return JsonResponse(
+            {"error": f"Notes must be {MAX_NOTES_LENGTH} characters or less"},
+            status=400,
         )
 
     if CollectionEntry.objects.filter(
         collection=collection, game_name__iexact=game_name, system_slug=system_slug
     ).exists():
-        return HttpResponse("Entry already exists in collection", status=400)
+        return JsonResponse(
+            {"error": "Entry already exists in collection"}, status=400
+        )
 
     max_position = collection.entries.aggregate(Max("position"))["position__max"]
     position = (max_position or 0) + 1
@@ -990,10 +1030,10 @@ def bulk_remove_entries(request, creator, slug):
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
     try:
-        data = json.loads(request.body)
-        entry_ids = data.get("entry_ids", [])
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
+        data = _parse_json_object(request)
+        entry_ids = _parse_int_id_list(data.get("entry_ids", []), "entry_ids")
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
     if not entry_ids:
         return JsonResponse({"error": "No entries specified"}, status=400)
@@ -1007,19 +1047,54 @@ def bulk_remove_entries(request, creator, slug):
 
 @require_POST
 def reorder_entries(request, creator, slug):
-    """Reorder entries in a collection (JSON)."""
+    """Reorder entries in a collection while preserving pagination slot ranges."""
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
     try:
-        data = json.loads(request.body)
-        order = data.get("order", [])
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
+        data = _parse_json_object(request)
+        raw_order = _parse_int_id_list(data.get("order", []), "order")
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
-    for position, entry_id in enumerate(order):
-        CollectionEntry.objects.filter(pk=entry_id, collection=collection).update(
-            position=position
-        )
+    deduped_ids = list(dict.fromkeys(raw_order))
+    if not deduped_ids:
+        return JsonResponse({"success": True})
+
+    with transaction.atomic():
+        entries_by_id = {
+            entry.pk: entry
+            for entry in CollectionEntry.objects.select_for_update().filter(
+                collection=collection, pk__in=deduped_ids
+            )
+        }
+        ordered_entries = [
+            entries_by_id[eid] for eid in deduped_ids if eid in entries_by_id
+        ]
+        if not ordered_entries:
+            return JsonResponse({"success": True})
+
+        slots = sorted(entry.position for entry in ordered_entries)
+        if len(set(slots)) < len(slots):
+            # Resolve tied positions across the collection into sequential slots
+            all_entries = list(
+                CollectionEntry.objects.select_for_update()
+                .filter(collection=collection)
+                .order_by("position", "pk")
+            )
+            all_by_id = {entry.pk: entry for entry in all_entries}
+            for idx, entry in enumerate(all_entries):
+                entry.position = idx
+
+            ordered_entries = [all_by_id[entry.pk] for entry in ordered_entries]
+            slots = sorted(entry.position for entry in ordered_entries)
+            for entry, slot in zip(ordered_entries, slots):
+                entry.position = slot
+
+            CollectionEntry.objects.bulk_update(all_entries, ["position"])
+        else:
+            for entry, slot in zip(ordered_entries, slots):
+                entry.position = slot
+            CollectionEntry.objects.bulk_update(ordered_entries, ["position"])
 
     return JsonResponse({"success": True})
 
@@ -1061,9 +1136,12 @@ def update_entry_notes(request, creator, slug, pk):
 
 def collection_picker(request):
     """HTMX partial for collection picker dropdown."""
-    # Get collections sorted by name, split into personal and community
-    # Include Favorites - it's the most common collection to add games to
-    all_collections = Collection.objects.all().order_by("-is_favorites", "name")
+    # Annotate entry counts upfront so rendering avoids N+1 COUNT queries
+    all_collections = list(
+        Collection.objects.annotate(entry_count_annotated=Count("entries")).order_by(
+            "-is_favorites", "name"
+        )
+    )
     personal_collections = [c for c in all_collections if not c.is_community]
     community_collections = [c for c in all_collections if c.is_community]
 
@@ -1074,37 +1152,60 @@ def collection_picker(request):
     # Check for bulk games (JSON in query param)
     games_json = request.GET.get("games")
 
-    existing_slugs = set()
+    existing_ids: set[int] = set()
 
     if game_name and system_slug:
-        # Single game mode - find collections containing this game
-        existing_slugs = set(
+        # Single game mode - find collection IDs containing this game
+        existing_ids = set(
             CollectionEntry.objects.filter(
                 game_name__iexact=game_name, system_slug=system_slug
-            ).values_list("collection__slug", flat=True)
+            ).values_list("collection_id", flat=True)
         )
     elif games_json:
-        # Bulk mode - find collections containing ALL selected games
+        # Bulk mode - find collections containing ALL selected games in a single query
         try:
             games = json.loads(games_json)
-            if games:
-                # Start with all collection slugs
-                all_slugs = set(Collection.objects.values_list("slug", flat=True))
-                # For each game, get collections it's in, then intersect
+            if isinstance(games, list) and games:
+                requested_pairs: set[tuple[str, str]] = set()
+                names_by_system: dict[str, set[str]] = defaultdict(set)
                 for game in games:
-                    game_collections = set(
-                        CollectionEntry.objects.filter(
-                            game_name__iexact=game.get("game_name", ""),
-                            system_slug=game.get("system_slug", ""),
-                        ).values_list("collection__slug", flat=True)
+                    if not isinstance(game, dict):
+                        continue
+                    g_name = game.get("game_name")
+                    s_slug = game.get("system_slug")
+                    if isinstance(g_name, str) and isinstance(s_slug, str):
+                        pair = (g_name.lower(), s_slug)
+                        requested_pairs.add(pair)
+                        names_by_system[s_slug].add(g_name.lower())
+
+                if requested_pairs:
+                    filters = Q()
+                    for s_slug, lower_names in names_by_system.items():
+                        filters |= Q(system_slug=s_slug, _name_lower__in=lower_names)
+
+                    matching_rows = (
+                        CollectionEntry.objects.annotate(
+                            _name_lower=Lower("game_name")
+                        )
+                        .filter(filters)
+                        .values_list("collection_id", "_name_lower", "system_slug")
                     )
-                    all_slugs &= game_collections
-                existing_slugs = all_slugs
-        except json.JSONDecodeError:
+                    collections_by_pair: dict[tuple[str, str], set[int]] = defaultdict(
+                        set
+                    )
+                    for col_id, name_lower, s_slug in matching_rows:
+                        collections_by_pair[(name_lower, s_slug)].add(col_id)
+
+                    intersected = {c.pk for c in all_collections}
+                    for pair in requested_pairs:
+                        intersected &= collections_by_pair.get(pair, set())
+                    existing_ids = intersected
+        except (json.JSONDecodeError, ValueError):
             pass
 
-    # Get favorites collection for default selection
-    favorites_collection = Collection.objects.filter(is_favorites=True).first()
+    favorites_collection = next(
+        (c for c in personal_collections if c.is_favorites), None
+    )
 
     return render(
         request,
@@ -1112,7 +1213,7 @@ def collection_picker(request):
         {
             "personal_collections": personal_collections,
             "community_collections": community_collections,
-            "existing_collection_slugs": existing_slugs,
+            "existing_collection_ids": existing_ids,
             "favorites_collection": favorites_collection,
         },
     )
@@ -1124,12 +1225,12 @@ def bulk_add_entries(request, creator, slug):
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
     try:
-        data = json.loads(request.body)
-        games = data.get("games", [])
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
+        data = _parse_json_object(request)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
-    if not games:
+    games = data.get("games", [])
+    if not isinstance(games, list) or not games:
         return JsonResponse({"error": "No games specified"}, status=400)
 
     added_count = 0
@@ -1138,10 +1239,22 @@ def bulk_add_entries(request, creator, slug):
     max_position = collection.entries.aggregate(Max("position"))["position__max"] or 0
 
     for game_data in games:
-        game_name = game_data.get("game_name", "").strip()
-        system_slug = game_data.get("system_slug", "").strip()
+        if not isinstance(game_data, dict):
+            continue
+        raw_name = game_data.get("game_name", "")
+        raw_slug = game_data.get("system_slug", "")
+        if not isinstance(raw_name, str) or not isinstance(raw_slug, str):
+            continue
 
-        if not game_name or not system_slug:
+        game_name = raw_name.strip()
+        system_slug = raw_slug.strip()
+
+        if (
+            not game_name
+            or not system_slug
+            or len(game_name) > MAX_GAME_NAME_LENGTH
+            or len(system_slug) > MAX_SYSTEM_SLUG_LENGTH
+        ):
             continue
 
         # Skip if already exists
@@ -1187,27 +1300,29 @@ def start_export_with_images(request, creator, slug):
 
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
-    # Create export job
-    job = ExportJob.objects.create(
-        collection=collection,
-        task_id=f"pending-{uuid.uuid4().hex}",
-    )
-
-    # Queue background task
-    enqueue_job(
-        job,
-        create_collection_export.configure(priority=PRIORITY_CRITICAL),
-        export_job_id=job.pk,
-    )
+    with transaction.atomic():
+        job = ExportJob.objects.create(
+            collection=collection,
+            task_id=None,
+        )
+        enqueue_job(
+            job,
+            create_collection_export.configure(priority=PRIORITY_CRITICAL),
+            export_job_id=job.pk,
+        )
 
     return JsonResponse({"job_id": job.pk})
 
 
 def export_status(request, creator, slug):
     """HTMX endpoint to poll export status."""
-    job_id = request.GET.get("job_id")
-    if not job_id:
+    raw_job_id = request.GET.get("job_id")
+    if not raw_job_id:
         return HttpResponse("Missing job_id", status=400)
+    try:
+        job_id = _parse_int_id(raw_job_id, "job_id")
+    except ValueError:
+        return HttpResponse("Invalid job_id", status=400)
 
     job = get_object_or_404(
         ExportJob, pk=job_id, collection__creator=creator, collection__slug=slug
@@ -1219,8 +1334,6 @@ def export_status(request, creator, slug):
 
 def download_export(request, creator, slug, job_id):
     """Serve completed export file."""
-    from django.http import FileResponse
-
     job = get_object_or_404(
         ExportJob, pk=job_id, collection__creator=creator, collection__slug=slug
     )
@@ -1245,7 +1358,54 @@ def _is_collection_zip_url(url: str) -> bool:
         path = urlsplit(url).path.lower()
     except ValueError:
         return False  # The fetch helper reports malformed URLs to the user.
+    if path.endswith(".json"):
+        return False
     return path.endswith(".zip") or "/download" in path
+
+
+def _import_collection_zip(
+    request, zip_path: str, overwrite: bool, source_url: str | None = None
+) -> Collection:
+    """Validate and import a collection ZIP, then report the outcome as messages.
+
+    Args:
+        request: Request the messages are attached to.
+        zip_path: Path to the ZIP file.
+        overwrite: Replace an existing collection with the same identity.
+        source_url: URL the ZIP came from, if any.
+
+    Returns:
+        The imported collection.
+
+    Raises:
+        SerializerImportError: If the ZIP is not a valid collection.
+    """
+    validation = validate_collection_zip(zip_path)
+    if not validation.is_valid:
+        raise SerializerImportError("Import failed: " + "; ".join(validation.errors))
+
+    result = import_collection_with_images(
+        zip_path, overwrite=overwrite, source_url=source_url
+    )
+    collection = result["collection"]
+
+    for warning in result["warnings"]:
+        messages.warning(request, warning)
+
+    summary = [f"{result['entries_imported']} entries"]
+    if result["games_created"]:
+        summary.append(f"{result['games_created']} new game(s)")
+    if result["images_imported"]:
+        summary.append(f"{result['images_imported']} image(s)")
+    if result["metadata_jobs_queued"]:
+        summary.append(f"{result['metadata_jobs_queued']} metadata lookup(s) queued")
+    messages.success(
+        request, f"Imported collection '{collection.name}': {', '.join(summary)}."
+    )
+
+    if not collection.has_cover:
+        maybe_generate_cover(collection)
+    return collection
 
 
 def import_collection(request):
@@ -1254,9 +1414,6 @@ def import_collection(request):
     For URL imports, redirects to a preview page before committing.
     For file uploads, imports directly (existing behavior).
     """
-    import tempfile
-    import zipfile
-
     from romhoard.url_fetch import (
         URLFetchError,
         fetch_json_from_url,
@@ -1286,44 +1443,9 @@ def import_collection(request):
                     try:
                         fetch_zip_from_url(url, tmp_path)
 
-                        # Validate ZIP before importing
-                        validation = validate_collection_zip(tmp_path)
-                        if not validation.is_valid:
-                            error_msg = "Import failed: " + "; ".join(validation.errors)
-                            context = {"error": error_msg}
-                            return render(request, "collections/import.html", context)
-
-                        # Show warnings from validation
-                        for warning in validation.warnings:
-                            messages.warning(request, warning)
-
-                        # Show info about what's being imported
-                        for info in validation.info:
-                            messages.info(request, info)
-
-                        result = import_collection_with_images(
-                            tmp_path, overwrite=overwrite, source_url=url
+                        collection = _import_collection_zip(
+                            request, tmp_path, overwrite, source_url=url
                         )
-                        collection = result["collection"]
-
-                        # Show info about imports
-                        entries_imported = result.get("entries_imported", 0)
-                        images_imported = result.get("images_imported", 0)
-
-                        info_parts = [f"Imported {entries_imported} entries"]
-                        if images_imported > 0:
-                            info_parts.append(f"imported {images_imported} image(s)")
-
-                        messages.success(
-                            request,
-                            f"Successfully imported collection '{collection.name}'. "
-                            + ", ".join(info_parts),
-                        )
-
-                        # Trigger cover generation if no cover was imported
-                        if not collection.has_cover:
-                            maybe_generate_cover(collection)
-
                         return redirect(collection)
                     finally:
                         # Clean up temp file
@@ -1393,56 +1515,8 @@ def import_collection(request):
                     tmp_path = tmp.name
 
                 try:
-                    # Validate ZIP before importing
-                    validation = validate_collection_zip(tmp_path)
-                    if not validation.is_valid:
-                        error_msg = "Import failed: " + "; ".join(validation.errors)
-                        context = {"error": error_msg}
-                        return render(request, "collections/import.html", context)
-
-                    # Show warnings from validation
-                    for warning in validation.warnings:
-                        messages.warning(request, warning)
-
-                    # Show info about what's being imported
-                    for info in validation.info:
-                        messages.info(request, info)
-
-                    result = import_collection_with_images(
-                        tmp_path, overwrite=overwrite
-                    )
-                    collection = result["collection"]
-
-                    # Show warnings
-                    for warning in result.get("warnings", []):
-                        messages.warning(request, warning)
-
-                    # Show info about imports
-                    games_created = result.get("games_created", 0)
-                    images_imported = result.get("images_imported", 0)
-                    metadata_jobs = result.get("metadata_jobs_queued", 0)
-
-                    info_parts = []
-                    if games_created > 0:
-                        info_parts.append(f"Created {games_created} new game(s)")
-                    if images_imported > 0:
-                        info_parts.append(f"imported {images_imported} image(s)")
-                    if metadata_jobs > 0:
-                        info_parts.append(f"queued {metadata_jobs} metadata lookup(s)")
-
-                    if info_parts:
-                        messages.info(request, ". ".join(info_parts) + ".")
-
-                    # Auto-generate cover if collection has matched games with images
-                    # and no cover was imported
-                    if not collection.has_cover:
-                        maybe_generate_cover(collection)
-
-                    return redirect(
-                        "romcollections:collection_detail",
-                        creator=collection.creator,
-                        slug=collection.slug,
-                    )
+                    collection = _import_collection_zip(request, tmp_path, overwrite)
+                    return redirect(collection)
                 finally:
                     # Clean up temp file
                     if os.path.exists(tmp_path):
@@ -1457,8 +1531,20 @@ def import_collection(request):
 
         # Handle JSON files
         else:
+            from romhoard.url_fetch import MAX_JSON_SIZE_BYTES
+
+            max_mb = MAX_JSON_SIZE_BYTES // (1024 * 1024)
+            if uploaded_file.size is not None and uploaded_file.size > MAX_JSON_SIZE_BYTES:
+                context = {"error": f"File too large (max {max_mb}MB)"}
+                return render(request, "collections/import.html", context)
+
+            raw_bytes = uploaded_file.read(MAX_JSON_SIZE_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_SIZE_BYTES:
+                context = {"error": f"File too large (max {max_mb}MB)"}
+                return render(request, "collections/import.html", context)
+
             try:
-                content = uploaded_file.read().decode("utf-8")
+                content = raw_bytes.decode("utf-8")
                 data = json.loads(content)
             except (UnicodeDecodeError, json.JSONDecodeError) as e:
                 context = {"error": f"Invalid JSON file: {e}"}
@@ -1592,10 +1678,6 @@ def import_collection_preview(request, token):
 @require_POST
 def sync_collection_from_source(request, creator, slug):
     """Re-fetch collection from its source URL and update."""
-    import tempfile
-    import zipfile
-    from pathlib import Path
-
     from romhoard.url_fetch import (
         URLFetchError,
         fetch_json_from_url,
@@ -1631,7 +1713,10 @@ def sync_collection_from_source(request, creator, slug):
                 with zipfile.ZipFile(zip_path) as archive:
                     validate_source(json.loads(archive.read("collection.json")))
                 result = import_collection_with_images(
-                    zip_path, overwrite=True, source_url=collection.source_url
+                    zip_path,
+                    overwrite=True,
+                    source_url=collection.source_url,
+                    preserve_community=True,
                 )
         else:
             data = fetch_json_from_url(collection.source_url)
@@ -1640,6 +1725,7 @@ def sync_collection_from_source(request, creator, slug):
                 data,
                 overwrite=True,
                 source_url=collection.source_url,
+                preserve_community=True,
             )
 
         # Show warnings for invalid systems
@@ -1672,152 +1758,154 @@ def sync_collection_from_source(request, creator, slug):
     return redirect("romcollections:collection_detail", creator=creator, slug=slug)
 
 
-@require_POST
-def download_collection(request, creator, slug):
-    """Start downloading all matched games in a collection."""
-    collection = get_object_or_404(Collection, creator=creator, slug=slug)
+def _resolve_matched_games_for_entries(entries) -> list[Game]:
+    """Resolve entries to deduplicated library Games that have at least one ROMSet."""
+    entries_list = list(entries)
+    if not entries_list:
+        return []
 
-    # Get device_id from request if provided
-    device_id = None
-    try:
-        data = json.loads(request.body)
-        device_id = data.get("device_id")
-    except (json.JSONDecodeError, ValueError):
-        pass  # If no valid JSON body, device_id stays None
-
-    matched_games = []
-    for entry in collection.entries.all():
-        game = entry.get_matched_game()
-        if game:
+    matched_map = prefetch_matched_games_for_entries(entries_list, require_roms=True)
+    seen_pk: set[int] = set()
+    matched_games: list[Game] = []
+    for entry in entries_list:
+        game = matched_map.get((entry.game_name.lower(), entry.system_slug))
+        if game and game.pk not in seen_pk:
+            seen_pk.add(game.pk)
             matched_games.append(game)
+    return matched_games
 
-    if not matched_games:
-        return HttpResponse("No matched games to download", status=400)
 
-    if len(matched_games) == 1:
-        return JsonResponse(
-            {
-                "redirect_url": reverse(
-                    "library:download_game", args=[matched_games[0].pk]
-                )
-            }
-        )
-
-    game_ids = [g.pk for g in matched_games]
-    job = DownloadJob.objects.create(
-        game_ids=game_ids,
-        system_slug=collection.slug,
-        games_total=len(game_ids),
-        task_id=None,
-        device_id=device_id,
-    )
-
-    # Enqueue background task with high priority (user is waiting)
+def _start_download(
+    games: list[Game], system_slug: str, device_id: int | None
+) -> JsonResponse:
+    """Queue a download bundle, or point at the game itself if there is only one."""
     from library.queues import PRIORITY_CRITICAL
 
-    enqueue_job(
-        job,
-        create_download_bundle.configure(priority=PRIORITY_CRITICAL),
-        download_job_id=job.pk,
-    )
+    if len(games) == 1:
+        return JsonResponse(
+            {"redirect_url": reverse("library:download_game", args=[games[0].pk])}
+        )
 
+    with transaction.atomic():
+        job = DownloadJob.objects.create(
+            game_ids=[game.pk for game in games],
+            system_slug=system_slug,
+            games_total=len(games),
+            task_id=None,
+            device_id=device_id,
+        )
+        enqueue_job(
+            job,
+            create_download_bundle.configure(priority=PRIORITY_CRITICAL),
+            download_job_id=job.pk,
+        )
     return JsonResponse({"job_id": job.pk})
 
 
-def download_status(request, creator, slug):
-    """HTMX endpoint to poll download status for collection."""
-    job_id = request.GET.get("job_id")
-    if not job_id:
-        return HttpResponse("Missing job_id", status=400)
+def _start_send(games: list[Game], device: Device) -> JsonResponse:
+    """Queue the upload of ``games`` to ``device``."""
+    from library.queues import PRIORITY_CRITICAL
 
-    job = get_object_or_404(DownloadJob, pk=job_id)
-    context = {"job": job}
-    return render(request, "library/_download_status.html", context)
+    send_items = get_send_files(
+        games=games, include_images=device.include_images, device=device
+    )
+    files_total = len(send_items)
+    if device.include_images:
+        files_total += sum(1 for _game, _rom, image in send_items if image)
+    if files_total == 0:
+        return JsonResponse({"error": "No ROM files to upload"}, status=400)
+
+    with transaction.atomic():
+        job = SendJob.objects.create(
+            game_ids=[game.pk for game in games],
+            device=device,
+            files_total=files_total,
+            task_id=None,
+        )
+        enqueue_job(
+            job,
+            run_send_upload.configure(priority=PRIORITY_CRITICAL),
+            send_job_id=job.pk,
+        )
+    return JsonResponse({"job_id": job.pk})
+
+
+@require_POST
+def download_collection(request, creator, slug):
+    """Start downloading matched games (all or selected ``entry_ids``) in a collection."""
+    collection = get_object_or_404(Collection, creator=creator, slug=slug)
+
+    try:
+        data = _parse_options(request)
+        device_id = _parse_download_device(data)
+        raw_entry_ids = data.get("entry_ids")
+        entry_ids = (
+            _parse_int_id_list(raw_entry_ids, "entry_ids")
+            if raw_entry_ids is not None
+            else None
+        )
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+    entries_qs = (
+        collection.entries.filter(pk__in=entry_ids)
+        if entry_ids is not None
+        else collection.entries.all()
+    )
+    matched_games = _resolve_matched_games_for_entries(entries_qs)
+
+    if not matched_games:
+        return JsonResponse({"error": "No matched games to download"}, status=400)
+
+    return _start_download(matched_games, collection.slug, device_id)
 
 
 @require_POST
 def send_collection(request, creator, slug):
-    """Start sending all matched games in a collection to a device."""
+    """Start sending matched games (all or selected ``entry_ids``) to a device."""
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
     try:
-        data = json.loads(request.body)
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
+        data = _parse_json_object(request)
+        raw_entry_ids = data.get("entry_ids")
+        entry_ids = (
+            _parse_int_id_list(raw_entry_ids, "entry_ids")
+            if raw_entry_ids is not None
+            else None
+        )
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
     try:
         device = prepare_send_device(data)
     except SendRequestError as e:
         return JsonResponse({"error": str(e)}, status=400)
 
-    # Get matched games
-    matched_games = []
-    for entry in collection.entries.all():
-        game = entry.get_matched_game()
-        if game:
-            matched_games.append(game)
+    entries_qs = (
+        collection.entries.filter(pk__in=entry_ids)
+        if entry_ids is not None
+        else collection.entries.all()
+    )
+    matched_games = _resolve_matched_games_for_entries(entries_qs)
 
     if not matched_games:
         return JsonResponse({"error": "No matched games to send"}, status=400)
 
-    # Use the utility to collect all files (ROMs + optionally images) to count total
-    all_send_items = get_send_files(
-        games=matched_games,
-        include_images=device.include_images,
-        device=device,
-    )
-
-    files_total = len(all_send_items)
-    if device.include_images:
-        # Each item in all_send_items is (game, rom, image_path)
-        # We count the ROM itself, and if image_path is set, we count the image too
-        files_total = len(all_send_items) + sum(
-            1 for g, r, img in all_send_items if img
-        )
-
-    if files_total == 0:
-        return JsonResponse({"error": "No ROM files to upload"}, status=400)
-
-    game_ids = [g.pk for g in matched_games]
-
-    job = SendJob.objects.create(
-        game_ids=game_ids,
-        device=device,
-        files_total=files_total,
-        task_id=None,
-    )
-
-    # Enqueue with high priority
-    from library.queues import PRIORITY_CRITICAL
-
-    enqueue_job(
-        job,
-        run_send_upload.configure(priority=PRIORITY_CRITICAL),
-        send_job_id=job.pk,
-    )
-
-    return JsonResponse({"job_id": job.pk})
+    return _start_send(matched_games, device)
 
 
 def _resolve_matched_games_for_collections(collection_ids):
-    """Resolve and deduplicate matched games across multiple collections.
+    """Resolve and deduplicate playable matched games across multiple collections.
 
-    Iterates every entry of the given collections, resolves each to a library
-    Game via ``CollectionEntry.get_matched_game()``, and returns the games
-    deduplicated by primary key (preserving first-seen order).
+    Returns games that have at least one ROMSet, deduplicated by primary key
+    (preserving collection/entry order).
     """
-    seen_pk = set()
-    matched_games = []
-    collections = Collection.objects.filter(pk__in=collection_ids).prefetch_related(
-        "entries"
-    )
-    for collection in collections:
-        for entry in collection.entries.all():
-            game = entry.get_matched_game()
-            if game and game.pk not in seen_pk:
-                seen_pk.add(game.pk)
-                matched_games.append(game)
-    return matched_games
+    if not collection_ids:
+        return []
+    entries = CollectionEntry.objects.filter(
+        collection_id__in=collection_ids
+    ).order_by("collection_id", "position")
+    return _resolve_matched_games_for_entries(entries)
 
 
 def _matched_game_ids_raw(filter_column: str, ids: list[int]) -> list[int]:
@@ -1861,44 +1949,19 @@ def download_multi_collections(request):
     Games shared between collections are included only once (deduped by PK).
     """
     try:
-        data = json.loads(request.body)
-    except (json.JSONDecodeError, ValueError):
-        return HttpResponse("Invalid JSON", status=400)
-
-    collection_ids = data.get("collection_ids", [])
-    device_id = data.get("device_id")
+        data = _parse_json_object(request)
+        collection_ids = _parse_int_id_list(
+            data.get("collection_ids", []), "collection_ids"
+        )
+        device_id = _parse_download_device(data)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
     matched_games = _resolve_matched_games_for_collections(collection_ids)
     if not matched_games:
-        return HttpResponse("No matched games to download", status=400)
+        return JsonResponse({"error": "No matched games to download"}, status=400)
 
-    if len(matched_games) == 1:
-        return JsonResponse(
-            {
-                "redirect_url": reverse(
-                    "library:download_game", args=[matched_games[0].pk]
-                )
-            }
-        )
-
-    game_ids = [g.pk for g in matched_games]
-    job = DownloadJob.objects.create(
-        game_ids=game_ids,
-        system_slug="collections",
-        games_total=len(game_ids),
-        task_id=None,
-        device_id=device_id,
-    )
-
-    from library.queues import PRIORITY_CRITICAL
-
-    enqueue_job(
-        job,
-        create_download_bundle.configure(priority=PRIORITY_CRITICAL),
-        download_job_id=job.pk,
-    )
-
-    return JsonResponse({"job_id": job.pk})
+    return _start_download(matched_games, "collections", device_id)
 
 
 @require_POST
@@ -1909,53 +1972,23 @@ def send_multi_collections(request):
     Games shared between collections are sent only once (deduped by PK).
     """
     try:
-        data = json.loads(request.body)
-    except ValueError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
+        data = _parse_json_object(request)
+        collection_ids = _parse_int_id_list(
+            data.get("collection_ids", []), "collection_ids"
+        )
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
     try:
         device = prepare_send_device(data)
     except SendRequestError as e:
         return JsonResponse({"error": str(e)}, status=400)
 
-    matched_games = _resolve_matched_games_for_collections(
-        data.get("collection_ids", [])
-    )
+    matched_games = _resolve_matched_games_for_collections(collection_ids)
     if not matched_games:
         return JsonResponse({"error": "No matched games to send"}, status=400)
 
-    all_send_items = get_send_files(
-        games=matched_games,
-        include_images=device.include_images,
-        device=device,
-    )
-
-    files_total = len(all_send_items)
-    if device.include_images:
-        files_total = len(all_send_items) + sum(
-            1 for g, r, img in all_send_items if img
-        )
-
-    if files_total == 0:
-        return JsonResponse({"error": "No ROM files to upload"}, status=400)
-
-    game_ids = [g.pk for g in matched_games]
-    job = SendJob.objects.create(
-        game_ids=game_ids,
-        device=device,
-        files_total=files_total,
-        task_id=None,
-    )
-
-    from library.queues import PRIORITY_CRITICAL
-
-    enqueue_job(
-        job,
-        run_send_upload.configure(priority=PRIORITY_CRITICAL),
-        send_job_id=job.pk,
-    )
-
-    return JsonResponse({"job_id": job.pk})
+    return _start_send(matched_games, device)
 
 
 @require_POST
@@ -1968,12 +2001,12 @@ def estimate_selection_size(request):
     Games shared between selected collections (or entries) are counted once.
     """
     try:
-        data = json.loads(request.body)
-    except (json.JSONDecodeError, ValueError):
-        return HttpResponse("Invalid JSON", status=400)
+        data = _parse_json_object(request)
+        ids = _parse_int_id_list(data.get("ids", []), "ids")
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
 
     item_type = data.get("item_type")
-    ids = data.get("ids", [])
 
     from library.selection import estimate_games_size
 
@@ -1982,7 +2015,7 @@ def estimate_selection_size(request):
     elif item_type == "entry":
         game_ids = _matched_game_ids_raw("id", ids)
     else:
-        return HttpResponse("Unknown item_type", status=400)
+        return JsonResponse({"error": "Unknown item_type"}, status=400)
 
     return JsonResponse({"total_bytes": estimate_games_size(game_ids)})
 
@@ -2006,23 +2039,24 @@ def serve_cover(request, creator, slug):
             content_type="image/png",
         )
     except FileNotFoundError:
-        # File was deleted between has_cover check and open
-        # Update the DB to reflect reality
         collection.has_cover = False
         collection.cover_image_path = ""
         collection.cover_source = Collection.COVER_SOURCE_NONE
-        collection.save(update_fields=["has_cover", "cover_image_path", "cover_source"])
+        collection.save(
+            update_fields=[
+                "has_cover",
+                "cover_image_path",
+                "cover_source",
+                "updated_at",
+            ]
+        )
         return HttpResponse("Cover image not found", status=404)
 
 
 @require_POST
 def upload_cover(request, creator, slug):
-    """Handle cover image upload, start processing job."""
-    import tempfile
-
+    """Handle cover image upload and atomically enqueue processing."""
     from library.queues import PRIORITY_CRITICAL
-
-    from .tasks import process_cover_upload
 
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
@@ -2040,65 +2074,96 @@ def upload_cover(request, creator, slug):
     if not content_type or not content_type.startswith("image/"):
         return JsonResponse({"error": "File must be an image"}, status=400)
 
-    # Save to temp file
-    suffix = (
-        "." + uploaded_file.name.rsplit(".", 1)[-1]
-        if "." in uploaded_file.name
-        else ".png"
-    )
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        for chunk in uploaded_file.chunks():
-            tmp.write(chunk)
-        tmp_path = tmp.name
+    # Only names the temp file: the worker detects the format from the content
+    # and re-encodes the cover as PNG.
+    extension = Path(uploaded_file.name or "").suffix.lower()
+    safe_ext = extension if extension in IMAGE_EXTENSIONS else ""
 
-    # Check for existing pending/running cover job
-    existing_job = collection.cover_jobs.filter(
-        status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
-    ).first()
-    if existing_job:
-        # Cancel existing job
-        existing_job.status = CoverJob.STATUS_FAILED
-        existing_job.error = "Cancelled by new upload"
-        existing_job.save()
+    upload_dir = get_cover_upload_dir()
+    staging_path: Path | None = None
+    final_upload_path: Path | None = None
 
-    # Create cover job
-    job = CoverJob.objects.create(
-        collection=collection,
-        task_id=f"pending-{uuid.uuid4().hex}",
-        job_type=CoverJob.JOB_TYPE_UPLOAD,
-        upload_path=tmp_path,
-    )
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=upload_dir,
+            prefix=".staging-",
+            suffix=safe_ext,
+            delete=False,
+        ) as tmp:
+            staging_path = Path(tmp.name)
+            for chunk in uploaded_file.chunks():
+                tmp.write(chunk)
 
-    # Queue background task
-    enqueue_job(
-        job,
-        process_cover_upload.configure(priority=PRIORITY_CRITICAL),
-        cover_job_id=job.pk,
-    )
+        with transaction.atomic():
+            locked_collection = Collection.objects.select_for_update().get(
+                pk=collection.pk
+            )
+
+            # Cancel any active cover jobs and queue cleanup for pending uploads
+            pending_paths = list(
+                locked_collection.cover_jobs.filter(status=CoverJob.STATUS_PENDING)
+                .exclude(upload_path="")
+                .values_list("upload_path", flat=True)
+            )
+            locked_collection.cover_jobs.filter(
+                status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
+            ).update(
+                status=CoverJob.STATUS_FAILED,
+                error="Cancelled by new upload",
+                completed_at=timezone.now(),
+            )
+
+            job = CoverJob.objects.create(
+                collection=locked_collection,
+                task_id=None,
+                job_type=CoverJob.JOB_TYPE_UPLOAD,
+                upload_path="",
+            )
+            final_upload_path = upload_dir / f"{job.pk}{safe_ext}"
+            os.replace(staging_path, final_upload_path)
+            staging_path = None
+
+            CoverJob.objects.filter(pk=job.pk).update(
+                upload_path=str(final_upload_path)
+            )
+            job.upload_path = str(final_upload_path)
+
+            enqueue_job(
+                job,
+                process_cover_upload.configure(priority=PRIORITY_CRITICAL),
+                cover_job_id=job.pk,
+            )
+
+            if pending_paths:
+                transaction.on_commit(
+                    lambda paths=pending_paths: [
+                        Path(p).unlink(missing_ok=True) for p in paths
+                    ]
+                )
+
+    except Exception:
+        if staging_path is not None:
+            staging_path.unlink(missing_ok=True)
+        if final_upload_path is not None:
+            final_upload_path.unlink(missing_ok=True)
+        raise
 
     return JsonResponse({"job_id": job.pk})
 
 
 @require_POST
 def generate_cover(request, creator, slug):
-    """Start cover generation job."""
+    """Start cover generation job atomically."""
     from library.queues import PRIORITY_NORMAL
 
     collection = get_object_or_404(Collection, creator=creator, slug=slug)
 
-    # Get image type from request
     try:
-        data = json.loads(request.body) if request.body else {}
-    except json.JSONDecodeError:
-        data = {}
+        data = _parse_options(request)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    image_type = data.get("image_type") or Collection.COVER_TYPE_COVER
 
-    image_type = (
-        data.get("image_type")
-        or request.POST.get("image_type")
-        or Collection.COVER_TYPE_COVER
-    )
-
-    # Validate image type
     valid_types = [choice[0] for choice in Collection.COVER_TYPE_CHOICES]
     if image_type not in valid_types:
         return JsonResponse(
@@ -2106,30 +2171,29 @@ def generate_cover(request, creator, slug):
             status=400,
         )
 
-    # Check for existing pending/running cover job
-    existing_job = collection.cover_jobs.filter(
-        status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
-    ).first()
-    if existing_job:
-        return JsonResponse(
-            {"error": "Cover job already in progress", "job_id": existing_job.pk},
-            status=409,
+    with transaction.atomic():
+        locked_collection = Collection.objects.select_for_update().get(pk=collection.pk)
+
+        existing_job = locked_collection.cover_jobs.filter(
+            status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
+        ).first()
+        if existing_job:
+            return JsonResponse(
+                {"error": "Cover job already in progress", "job_id": existing_job.pk},
+                status=409,
+            )
+
+        job = CoverJob.objects.create(
+            collection=locked_collection,
+            task_id=None,
+            job_type=CoverJob.JOB_TYPE_GENERATE,
+            image_type=image_type,
         )
-
-    # Create cover job
-    job = CoverJob.objects.create(
-        collection=collection,
-        task_id=f"pending-{uuid.uuid4().hex}",
-        job_type=CoverJob.JOB_TYPE_GENERATE,
-        image_type=image_type,
-    )
-
-    # Queue background task
-    enqueue_job(
-        job,
-        generate_collection_cover.configure(priority=PRIORITY_NORMAL),
-        cover_job_id=job.pk,
-    )
+        enqueue_job(
+            job,
+            generate_collection_cover.configure(priority=PRIORITY_NORMAL),
+            cover_job_id=job.pk,
+        )
 
     return JsonResponse({"job_id": job.pk})
 
@@ -2157,9 +2221,13 @@ def remove_cover(request, creator, slug):
 @require_GET
 def cover_status(request, creator, slug):
     """HTMX endpoint to poll cover job status."""
-    job_id = request.GET.get("job_id")
-    if not job_id:
+    raw_job_id = request.GET.get("job_id")
+    if not raw_job_id:
         return HttpResponse("Missing job_id", status=400)
+    try:
+        job_id = _parse_int_id(raw_job_id, "job_id")
+    except ValueError:
+        return HttpResponse("Invalid job_id", status=400)
 
     job = get_object_or_404(
         CoverJob, pk=job_id, collection__creator=creator, collection__slug=slug

@@ -75,6 +75,54 @@ class TestSystemsConfig:
         }
         assert shared == {}
 
+    def test_no_exclusive_extension_shared_by_two_systems(self):
+        """No exclusive_extensions entry may be claimed by two systems."""
+        owners = defaultdict(list)
+        for system in get_systems_config():
+            for ext in system.get("exclusive_extensions", []):
+                owners[ext.lower()].append(system["slug"])
+
+        shared = {ext: slugs for ext, slugs in owners.items() if len(slugs) > 1}
+        assert shared == {}
+
+    def test_commodore_exclusive_claims_survive_dedup(self):
+        """Each formerly shared claim keeps the system that won it by name order.
+
+        Files outside a matching folder classify only by these claims; losing
+        one would make a rescan delete every such game.
+        """
+        owners = {
+            ext.lower(): system["slug"]
+            for system in get_systems_config()
+            for ext in system.get("exclusive_extensions", [])
+        }
+        assert {ext: owners.get(ext) for ext in (".d71", ".d80", ".d81", ".d82", ".20")} == {
+            ".d71": "c128",
+            ".d80": "c128",
+            ".d81": "c128",
+            ".d82": "c128",
+            ".20": "pet",
+        }
+
+    def test_no_case_duplicate_folder_names_or_extensions_within_system(self):
+        """Within each system, folder_names and extensions must have no case-only duplicates."""
+        dups = []
+        for system in get_systems_config():
+            for field in ("folder_names", "extensions", "exclusive_extensions"):
+                values = system.get(field, [])
+                seen = set()
+                for val in values:
+                    low = val.lower()
+                    if low in seen:
+                        dups.append((system["slug"], field, val))
+                    seen.add(low)
+        assert dups == []
+
+    def test_c64_has_no_dead_cmd_extension(self):
+        """c64 extensions must not list non-ROM .cmd launch scripts."""
+        systems_by_slug = {s["slug"]: s for s in get_systems_config()}
+        assert ".cmd" not in [e.lower() for e in systems_by_slug["c64"]["extensions"]]
+
 
 @pytest.mark.django_db
 class TestSyncSystems:

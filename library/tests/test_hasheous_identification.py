@@ -51,7 +51,7 @@ def _hasheous_state(monkeypatch):
 
 @pytest.fixture
 def post():
-    with patch("library.lookup.hasheous.requests.post") as mock_post:
+    with patch("library.lookup.hasheous.requests.Session.post") as mock_post:
         yield mock_post
 
 
@@ -620,12 +620,12 @@ class TestScanQueuesIdentification:
 class TestUploadQueuesIdentification:
     def test_uploaded_rom_gets_hasheous_followup(self, tmp_path, nes, settings):
         from library.models import UploadJob
-        from library.tasks import _process_uploaded_file
+        from library.upload import import_resolved_upload_file
 
         temp = tmp_path / "upload.nes"
         temp.write_bytes(b"\x00rom")
         settings.ROM_LIBRARY_ROOT = str(tmp_path / "library")
-        job = UploadJob.objects.create(task_id="t")
+        job = UploadJob.objects.create(task_id="t", fetch_metadata=False)
 
         with (
             patch(
@@ -633,14 +633,7 @@ class TestUploadQueuesIdentification:
             ),
             patch("library.tasks.queue_game_followup") as followup,
         ):
-            result = _process_uploaded_file(
-                str(temp),
-                "Game C (USA).nes",
-                nes,
-                str(tmp_path / "lib"),
-                job,
-                fetch_metadata=False,
-            )
+            result = import_resolved_upload_file(job, str(temp), "Game C (USA).nes", nes)
 
         assert result["success"], result
         followup.assert_called_once()
@@ -731,7 +724,7 @@ def test_icon_auto_fetch_skips_without_credentials(nes):
     ],
 )
 def test_hasheous_names_put_articles_first_like_filenames(raw, expected):
-    assert HasheousLookupService()._clean_name(raw) == expected
+    assert hasheous._clean_name(raw) == expected
 
 
 @pytest.mark.django_db
@@ -788,3 +781,122 @@ class TestScreenScraperNamePrecedence:
         assert game.name == "The Grinch"
         assert game.name_source == "NoIntros"
         assert game.screenscraper_id == 4242
+
+
+@pytest.mark.django_db
+class TestStage3AHasheousRegressions:
+    """Test-first regressions for Stage 3A Hasheous cache & parsing fixes."""
+
+    def test_cache_hit_preserves_region_revision_and_tags(self, post, nes):
+        """Second lookup (cache hit) must keep region/revision/tags intact in result & DB."""
+        body = {
+            "name": "Super Mario Bros.",
+            "platform": {"name": "Nintendo Entertainment System"},
+            "signature": {
+                "rom": {
+                    "name": "Super Mario Bros. (USA) (Rev 1) (Beta).nes",
+                    "signatureSource": "NoIntros",
+                }
+            },
+        }
+        post.return_value = _response(200, body)
+
+        first = HasheousLookupService().lookup(system=nes, crc32="aaaa1111")
+        assert first is not None
+        assert first.region == "USA"
+        assert first.revision == "Rev 1"
+        assert first.tags == ["Beta"]
+
+        post.reset_mock()
+        second = HasheousLookupService().lookup(system=nes, crc32="aaaa1111")
+        post.assert_not_called()
+
+        assert second is not None
+        assert second.name == "Super Mario Bros."
+        assert second.region == "USA"
+        assert second.revision == "Rev 1"
+        assert second.tags == ["Beta"]
+
+        entry = HasheousCache.objects.get(hash_type="crc32", hash_value="aaaa1111")
+        assert entry.region == "USA"
+        assert entry.revision == "Rev 1"
+        assert entry.tags == ["Beta"]
+
+    def test_lookup_hasheous_cache_validates_platform(self, nes):
+        """lookup_hasheous_cache must reject cached hits belonging to a different platform."""
+        from library.lookup.base import LookupResult
+        from library.lookup.hasheous import _save_to_cache, lookup_hasheous_cache
+
+        _save_to_cache(
+            "crc32",
+            "dead1234",
+            {
+                "name": "Tetris",
+                "platform": {"name": "Nintendo Game Boy"},
+                "signature": {"rom": {"signatureSource": "NoIntros"}},
+            },
+            LookupResult(
+                name="Tetris",
+                region="World",
+                revision="",
+                tags=[],
+                source="NoIntros",
+                confidence=0.9,
+                raw_name="Tetris",
+            ),
+        )
+        assert lookup_hasheous_cache(nes, crc32="dead1234") is None
+
+    def test_parse_response_handles_json_null_nested_dicts(self, nes):
+        """JSON null for platform/signature/rom/game must not raise AttributeError."""
+        response = {
+            "name": "Null Safe Game",
+            "platform": None,
+            "signature": {"rom": None, "game": None},
+        }
+        result = HasheousLookupService()._parse_response(response, nes)
+        assert result is not None
+        assert result.name == "Null Safe Game"
+        assert result.source == "hasheous"
+
+        response2 = {"name": None, "platform": None, "signature": None}
+        assert HasheousLookupService()._parse_response(response2, nes) is None
+
+    def test_arcade_platform_does_not_bypass_validation_on_console(self, nes):
+        """Arcade platform result must be rejected when queried for a console system."""
+        response = _hasheous_body("Pac-Man", platform="Arcade")
+        assert HasheousLookupService()._parse_response(response, nes) is None
+
+    def test_miss_cache_expires_after_30_days(self, post, nes):
+        """Hasheous no-match cache rows expire after 30 days so new hashes can match."""
+        from datetime import timedelta
+        from django.utils import timezone
+
+        stale = HasheousCache.objects.create(
+            hash_type="crc32", hash_value="beef9999", matched=False
+        )
+        HasheousCache.objects.filter(pk=stale.pk).update(
+            created_at=timezone.now() - timedelta(days=31)
+        )
+        post.return_value = _response(200, _hasheous_body("Newly Indexed"))
+
+        result = HasheousLookupService().lookup(system=nes, crc32="beef9999")
+        assert result is not None
+        assert result.name == "Newly Indexed"
+        assert post.call_count == 1
+
+
+@pytest.mark.django_db
+def test_match_cached_for_another_system_still_names_the_right_one(post, nes):
+    """A hit first seen from another system was cached unparsed; its raw name serves."""
+    from library.lookup.hasheous import lookup_hasheous_cache
+
+    post.return_value = _response(200, _hasheous_body("0042 - Kirby, The"))
+    gb = System.objects.create(name="GB", slug="gb-h", extensions=[".gb"], folder_names=[])
+    assert HasheousLookupService().lookup(system=gb, crc32="cccc0001") is None
+
+    result = lookup_hasheous_cache(nes, crc32="cccc0001")
+    assert result is not None
+    assert result.name == "The Kirby"
+    assert HasheousLookupService().lookup(system=nes, crc32="cccc0001") == result
+    assert post.call_count == 1

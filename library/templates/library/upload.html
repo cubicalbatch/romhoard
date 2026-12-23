@@ -13,7 +13,7 @@
 {% if not library_root %}
 <div class="retro-system-card retro-system-card-static mb-8">
     <div class="retro-system-card-header retro-header-orange flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
         </svg>
         <h3>Configuration Required</h3>
@@ -30,11 +30,12 @@
 </div>
 {% else %}
 
-<div x-data="uploadManager()" class="space-y-6">
+<div x-data="uploadManager()">
+<div class="space-y-6">
     <!-- Drop Zone -->
     <div class="retro-system-card retro-system-card-static">
         <div class="retro-system-card-header retro-header-purple flex items-center gap-2 !text-left">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
             </svg>
             <h3>Select Files</h3>
@@ -78,7 +79,7 @@
     <!-- Library Settings -->
     <div class="retro-system-card retro-system-card-static">
         <div class="retro-system-card-header retro-header-blue flex items-center gap-2 !text-left">
-            <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 19a2 2 0 01-2-2V7a2 2 0 012-2h4l2 2h4a2 2 0 012 2v1M5 19h14a2 2 0 002-2v-5a2 2 0 00-2-2H9a2 2 0 00-2 2v5a2 2 0 01-2 2z"/>
             </svg>
             <h3>Library Settings</h3>
@@ -114,14 +115,14 @@
     <div x-show="files.length > 0" x-cloak class="retro-system-card retro-system-card-static">
         <div class="retro-system-card-header retro-header-blue flex items-center justify-between !text-left">
             <div class="flex items-center gap-2">
-                <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/>
                 </svg>
                 <h3>Selected Files</h3>
             </div>
-            <span class="text-lg font-medium">
+            <span class="text-lg font-medium text-[var(--color-white)]">
                 <span x-text="`${uploadableFiles.length} file${uploadableFiles.length !== 1 ? 's' : ''} (${formatBytes(uploadableSize)})`"></span>
-                <span x-show="duplicateCount > 0" class="text-[var(--color-warning)]" x-text="` - ${duplicateCount} already in library`"></span>
+                <span x-show="duplicateCount > 0" x-text="` - ${duplicateCount} already in library`"></span>
             </span>
         </div>
         <div class="retro-system-card-body !items-start !text-left max-h-64 overflow-y-auto">
@@ -133,13 +134,13 @@
                     <div class="flex items-center gap-3 min-w-0">
                         <span
                             class="text-base px-2 py-0.5 rounded font-mono shrink-0"
-                            :class="file.detectedSystem ? 'bg-[var(--color-success)]/20 text-[var(--color-success)]' : 'bg-[var(--color-warning)]/20 text-[var(--color-warning)]'"
+                            :class="file.detectedSystem ? 'bg-[var(--color-success)]/20 text-[var(--color-success)]' : 'bg-[var(--color-warning-bg)] text-[var(--color-warning)]'"
                             x-text="file.detectedSystem || '?'"
                         ></span>
                         <template x-if="file.duplicateOf">
                             <a
                                 :href="`/games/${file.duplicateOf.game_id}/`"
-                                class="inline-flex items-center gap-1.5 text-base px-2 py-0.5 rounded font-mono bg-[var(--color-danger)]/20 text-[var(--color-danger)] hover:bg-[var(--color-danger)]/30 shrink-0"
+                                class="inline-flex items-center gap-1.5 text-base px-2 py-0.5 rounded font-mono bg-[var(--color-danger-bg)] text-[var(--color-danger)] hover:bg-[var(--color-danger)]/30 shrink-0"
                                 target="_blank"
                                 @click.stop
                             >
@@ -193,19 +194,49 @@
 
 </div>
 
-<!-- Upload Progress Modal -->
+<!-- Upload Progress Modal: Alpine renders the transfer (file names as text), then the
+     server's status partial replaces it in #upload-progress-content -->
 {% retro_modal id="upload-progress" title="Upload Progress" close_btn=False size="lg" %}
 <div class="retro-modal-body">
-    <div id="upload-progress-content">
-        {% include "components/_loading_spinner.html" with message="Preparing upload..." %}
+    <div x-show="uploadPhase !== 'uploading' && uploadPhase !== 'polling'" class="flex flex-col items-center justify-center py-4">
+        <div class="animate-spin h-8 w-8 border-4 border-[var(--color-primary)] border-t-transparent rounded-full"></div>
+        <p class="mt-4 text-[var(--color-text-muted)]" x-text="uploadPhase === 'finalizing' ? 'Finishing upload...' : 'Preparing upload...'"></p>
     </div>
+    <div x-show="uploadPhase === 'uploading'" x-cloak>
+        <h3 class="text-lg font-semibold text-[var(--color-text)] mb-4">
+            Uploading files...
+        </h3>
+        <div class="mb-4">
+            <div class="flex justify-between text-base text-[var(--color-text-muted)] mb-1">
+                <span x-text="`${filesUploaded} of ${filesToUpload.length} files uploaded`"></span>
+                <span x-text="`${progress.percent}%`"></span>
+            </div>
+            <div class="retro-progress">
+                <div class="retro-progress-bar retro-progress-animated" :style="{ width: `${progress.percent}%` }"></div>
+            </div>
+        </div>
+        <p class="text-base text-[var(--color-text-muted)] truncate">
+            <span class="text-[var(--color-text)]">Current:</span> <span x-text="currentFileName"></span>
+        </p>
+        <div class="flex justify-between text-base text-[var(--color-text-muted)] mt-2">
+            <span x-text="`${formatBytes(progress.bytes)} of ${formatBytes(bytesTotal)}`"></span>
+            <span x-text="`${formatBytes(speedBytesPerSec)}/s • ETA: ${formatETA(progress.eta)}`"></span>
+        </div>
+        <div class="mt-4 text-center">
+            <button type="button" @click="cancelUpload()" class="retro-btn retro-btn-secondary text-base">
+                Cancel Upload
+            </button>
+        </div>
+    </div>
+    <div id="upload-progress-content"></div>
 </div>
 {% endretro_modal %}
+</div>
 
 <!-- Tips -->
 <div class="retro-system-card retro-system-card-static mt-8">
     <div class="retro-system-card-header retro-header-teal flex items-center gap-2 !text-left">
-        <svg class="w-5 h-5 text-white flex-shrink-0" style="filter: drop-shadow(1px 1px 0 rgba(0,0,0,0.4));" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg class="w-5 h-5 text-white flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
         </svg>
         <h3>Tips</h3>
@@ -238,7 +269,7 @@ function uploadManager() {
         fetchMetadata: true,
 
         // Upload progress tracking
-        uploadPhase: 'idle',  // idle | uploading | finalizing | polling
+        uploadPhase: 'idle',  // idle | preparing | uploading | finalizing | polling
         filesToUpload: [],
         currentFileIndex: 0,
         currentFileName: '',
@@ -408,7 +439,6 @@ function uploadManager() {
                             this.lastBytesUploaded = effectiveBytes;
                         }
 
-                        this.updateProgressUI();
                     }
                 };
 
@@ -448,50 +478,26 @@ function uploadManager() {
             });
         },
 
-        updateProgressUI() {
-            const content = document.getElementById('upload-progress-content');
-            if (!content) return;
-
-            // Calculate combined progress: completed files + current file progress
+        get progress() {
+            // Completed files plus the share of the current one
             const currentFileSize = this.filesToUpload[this.currentFileIndex]?.size || 0;
-            const currentBytes = (this.currentFileProgress / 100) * currentFileSize;
-            const effectiveBytes = this.bytesUploaded + currentBytes;
-            const effectivePercent = this.bytesTotal > 0
-                ? Math.round((effectiveBytes / this.bytesTotal) * 100)
-                : 0;
+            const bytes = this.bytesUploaded + (this.currentFileProgress / 100) * currentFileSize;
+            const percent = this.bytesTotal > 0 ? Math.round((bytes / this.bytesTotal) * 100) : 0;
+            const eta = this.speedBytesPerSec > 0 ? (this.bytesTotal - bytes) / this.speedBytesPerSec : 0;
+            return { bytes, percent, eta };
+        },
 
-            // Calculate ETA
-            const remainingBytes = this.bytesTotal - effectiveBytes;
-            const etaSeconds = this.speedBytesPerSec > 0 ? remainingBytes / this.speedBytesPerSec : 0;
-
-            content.innerHTML = `
-                <h3 class="text-lg font-semibold text-[var(--color-text)] mb-4">
-                    Uploading files...
-                </h3>
-                <div class="mb-4">
-                    <div class="flex justify-between text-base text-[var(--color-text-muted)] mb-1">
-                        <span>${this.filesUploaded} of ${this.filesToUpload.length} files uploaded</span>
-                        <span>${effectivePercent}%</span>
-                    </div>
-                    <div class="retro-progress">
-                        <div class="retro-progress-bar retro-progress-animated"
-                             style="width: ${effectivePercent}%"></div>
-                    </div>
-                </div>
-                <p class="text-base text-[var(--color-text-muted)] truncate">
-                    <span class="text-[var(--color-text)]">Current:</span> ${this.currentFileName}
-                </p>
-                <div class="flex justify-between text-base text-[var(--color-text-muted)] mt-2">
-                    <span>${this.formatBytes(effectiveBytes)} of ${this.formatBytes(this.bytesTotal)}</span>
-                    <span>${this.formatBytes(this.speedBytesPerSec)}/s • ETA: ${this.formatETA(etaSeconds)}</span>
-                </div>
-                <div class="mt-4 text-center">
-                    <button onclick="window._uploadManager?.cancelUpload()"
-                            class="retro-btn retro-btn-secondary text-base">
-                        Cancel Upload
-                    </button>
-                </div>
-            `;
+        async post(url, options = {}) {
+            const response = await fetch(url, {
+                method: 'POST',
+                ...options,
+                headers: { 'X-CSRFToken': RomHoard.getCsrfToken(), ...options.headers },
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || data.error) {
+                throw new Error(data.error || `Server error (${response.status})`);
+            }
+            return data;
         },
 
         cancelUpload() {
@@ -499,7 +505,9 @@ function uploadManager() {
             if (this.currentXhr) {
                 this.currentXhr.abort();
             }
-            window._uploadManager = null;
+            // Ends the job on the server now and deletes the files it received
+            this.post(`/upload/${this.jobId}/cancel/`)
+                .catch(error => console.warn('Could not cancel the upload:', error.message));
             Alpine.store('modals').close('upload-progress');
         },
 
@@ -509,18 +517,18 @@ function uploadManager() {
 
             // Initialize progress tracking state
             this.uploading = true;
-            this.uploadPhase = 'uploading';
+            this.uploadPhase = 'preparing';
             this.cancelled = false;
             this.filesToUpload = [...filesToUploadNow];
             this.bytesTotal = this.filesToUpload.reduce((sum, f) => sum + f.size, 0);
             this.filesUploaded = 0;
             this.bytesUploaded = 0;
             this.currentFileIndex = 0;
+            this.currentFileName = '';
             this.currentFileProgress = 0;
             this.uploadErrors = [];
 
             // Initialize speed/ETA tracking
-            window._uploadManager = this;
             this.uploadStartTime = Date.now();
             this.lastProgressTime = Date.now();
             this.lastBytesUploaded = 0;
@@ -531,22 +539,12 @@ function uploadManager() {
             this.clearFiles();
 
             try {
-                // Create upload job
-                const initResponse = await fetch('{% url "library:start_upload" %}', {
-                    method: 'POST',
-                    headers: {
-                        'X-CSRFToken': RomHoard.getCsrfToken(),
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                    },
-                    body: `file_count=${this.filesToUpload.length}&total_size=${this.bytesTotal}&fetch_metadata=${this.fetchMetadata ? '1' : '0'}`
+                const initData = await this.post('{% url "library:start_upload" %}', {
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: `file_count=${this.filesToUpload.length}&total_size=${this.bytesTotal}&fetch_metadata=${this.fetchMetadata ? '1' : '0'}`,
                 });
-
-                const initData = await initResponse.json();
-                if (initData.error) {
-                    throw new Error(initData.error);
-                }
-
                 this.jobId = initData.job_id;
+                this.uploadPhase = 'uploading';
 
                 // Upload each file with progress
                 for (let i = 0; i < this.filesToUpload.length; i++) {
@@ -556,7 +554,6 @@ function uploadManager() {
                     this.currentFileIndex = i;
                     this.currentFileName = fileInfo.name;
                     this.currentFileProgress = 0;
-                    this.updateProgressUI();
 
                     try {
                         await this.uploadFileWithProgress(fileInfo.file, this.jobId);
@@ -575,25 +572,18 @@ function uploadManager() {
                     console.warn('Some files failed to upload:', this.uploadErrors);
                 }
 
-                // Finalize upload
                 this.uploadPhase = 'finalizing';
-                await fetch(`/upload/${this.jobId}/finalize/`, {
-                    method: 'POST',
-                    headers: { 'X-CSRFToken': RomHoard.getCsrfToken() }
-                });
+                await this.post(`/upload/${this.jobId}/finalize/`);
 
-                // Start polling for status via HTMX
+                // The server-rendered status takes over the modal from here
                 this.uploadPhase = 'polling';
                 htmx.ajax('GET', `/upload/${this.jobId}/status/`, { target: '#upload-progress-content', swap: 'innerHTML' });
-                window._uploadManager = null;
-
             } catch (error) {
-                alert('Upload failed: ' + error.message);
-                window._uploadManager = null;
+                alert(['Upload failed: ' + error.message, ...this.uploadErrors].join('\n'));
                 Alpine.store('modals').close('upload-progress');
+            } finally {
+                this.uploading = false;
             }
-
-            this.uploading = false;
         }
     };
 }

@@ -1,8 +1,10 @@
 """Management command to auto-generate collection covers from box art."""
 
 from django.core.management.base import BaseCommand
+from django.db import transaction
 
 from library.queues import PRIORITY_HIGH, enqueue_job
+from romcollections.cover_utils import get_sample_game_images
 from romcollections.models import Collection, CoverJob
 from romcollections.tasks import generate_collection_cover
 
@@ -33,7 +35,6 @@ class Command(BaseCommand):
         image_type = options["image_type"]
         dry_run = options["dry_run"]
 
-        # Get collections to process
         if regenerate_all:
             collections = Collection.objects.all()
         else:
@@ -52,9 +53,23 @@ class Command(BaseCommand):
         skipped = 0
 
         for collection in collections:
-            # Check if collection has games with images
-            sample_covers = collection.get_sample_covers(limit=1)
-            if not sample_covers:
+            # Skip collections that already have a pending/running cover job
+            if collection.cover_jobs.filter(
+                status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
+            ).exists():
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"  {collection.name}: Skipped (cover job already active)"
+                    )
+                )
+                skipped += 1
+                continue
+
+            # Verify collection has at least one usable image file on disk
+            sample_images = get_sample_game_images(
+                collection, image_type=image_type, limit=1
+            )
+            if not sample_images:
                 self.stdout.write(
                     self.style.WARNING(
                         f"  {collection.name}: Skipped (no games with images)"
@@ -68,17 +83,30 @@ class Command(BaseCommand):
                 queued += 1
                 continue
 
-            # Create cover job and queue task
-            job = CoverJob.objects.create(
-                collection=collection,
-                job_type=CoverJob.JOB_TYPE_GENERATE,
-                image_type=image_type,
-            )
-            enqueue_job(
-                job,
-                generate_collection_cover.configure(priority=PRIORITY_HIGH),
-                cover_job_id=job.pk,
-            )
+            with transaction.atomic():
+                locked = Collection.objects.select_for_update().get(pk=collection.pk)
+                if locked.cover_jobs.filter(
+                    status__in=[CoverJob.STATUS_PENDING, CoverJob.STATUS_RUNNING]
+                ).exists():
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"  {collection.name}: Skipped (cover job already active)"
+                        )
+                    )
+                    skipped += 1
+                    continue
+
+                job = CoverJob.objects.create(
+                    collection=locked,
+                    task_id=None,
+                    job_type=CoverJob.JOB_TYPE_GENERATE,
+                    image_type=image_type,
+                )
+                enqueue_job(
+                    job,
+                    generate_collection_cover.configure(priority=PRIORITY_HIGH),
+                    cover_job_id=job.pk,
+                )
 
             self.stdout.write(
                 self.style.SUCCESS(f"  {collection.name}: Queued cover generation")
@@ -94,7 +122,7 @@ class Command(BaseCommand):
                 self.style.SUCCESS(f"Queued {queued} cover generation(s)")
             )
         if skipped:
-            self.stdout.write(f"Skipped {skipped} collection(s) (no images available)")
+            self.stdout.write(f"Skipped {skipped} collection(s)")
 
         if not dry_run and queued:
             self.stdout.write("")

@@ -201,10 +201,13 @@ def test_send_without_transfer_fields_keeps_stored_settings(client, library, end
     [
         ("invalid_json", "Invalid JSON"),
         ("no_device", "Device not selected"),
+        ("invalid_device_id", "Invalid device ID"),
         ("unknown_device", "Device not found"),
         ("no_wifi", "Device does not have WiFi"),
         ("no_transfer_config", "Device has no transfer configuration"),
         ("bad_port", "Invalid port number"),
+        ("port_out_of_range", "Port must be between 1 and 65535"),
+        ("bad_protocol", "Invalid transfer protocol"),
     ],
 )
 def test_send_errors_are_json(client, library, endpoint, case, message):
@@ -221,10 +224,16 @@ def test_send_errors_are_json(client, library, endpoint, case, message):
         payload = "not json"
     elif case == "no_device":
         del payload["device_id"]
+    elif case == "invalid_device_id":
+        payload["device_id"] = "abc"
     elif case == "unknown_device":
         payload["device_id"] = device.pk + 1000
     elif case == "bad_port":
         payload.update(_modal_payload(transfer_port="21a"))
+    elif case == "port_out_of_range":
+        payload.update(_modal_payload(transfer_port="70000"))
+    elif case == "bad_protocol":
+        payload.update(_modal_payload(transfer_type="smb"))
 
     with patch(enqueue) as enqueue_job:
         response = _post(client, url, payload)
@@ -274,8 +283,9 @@ def test_send_nothing_to_send_is_json(client, library, endpoint, message):
         transfer_type=Device.TRANSFER_FTP,
         transfer_host="192.168.1.50",
     )
-    library["game"].delete()
+    # Build the request first: it holds the game's ID, which delete() clears
     url, body, enqueue = _request(endpoint, library)
+    library["game"].delete()
     with patch(enqueue):
         response = _post(client, url, {"device_id": device.pk, **body})
 

@@ -12,7 +12,8 @@ from library import archive
 from library.models import ROM, Game, ROMSet, System, UploadJob
 from library.scanner import scan_directory
 from library.system_loader import sync_systems
-from library.tasks import _process_uploaded_file, identify_game, queue_game_followup
+from library.tasks import identify_game, queue_game_followup
+from library.upload import import_resolved_upload_file
 
 
 @pytest.fixture
@@ -60,9 +61,7 @@ def test_upload_skips_hashing_for_switch(tmp_path, systems):
         patch("library.tasks.queue_game_followup", return_value=(False, False)),
         patch("library.archive.compute_file_crc32") as crc,
     ):
-        result = _process_uploaded_file(
-            str(temp), "Big Game.nsp", switch, str(tmp_path / "lib"), job, False
-        )
+        result = import_resolved_upload_file(job, str(temp), "Big Game.nsp", switch)
 
     assert result["success"], result
     crc.assert_not_called()

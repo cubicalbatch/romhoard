@@ -1,7 +1,15 @@
+"""Filters and tags shared by the retro-styled templates."""
+
 import html
+import zlib
+from typing import Any
 
 from django import template
-from django.utils.safestring import mark_safe
+from django.template.base import FilterExpression, NodeList, Parser, Token
+from django.template.context import Context
+from django.templatetags.static import static
+from django.utils.html import escapejs, format_html
+from django.utils.safestring import SafeString
 
 register = template.Library()
 
@@ -29,6 +37,9 @@ HEADER_COLORS = [
 def header_color(slug: str) -> str:
     """Return consistent header color class based on slug hash.
 
+    CRC32 gives every process the same color, unlike hash(), which is salted.
+    The Collection Hub's own filter of this name computes the same colors.
+
     Args:
         slug: The slug to hash for color selection.
 
@@ -40,7 +51,7 @@ def header_color(slug: str) -> str:
     # Special case: Favorites collection always gets gold
     if slug == "favorites":
         return "retro-header-gold"
-    hash_val = hash(slug)
+    hash_val = zlib.crc32(slug.encode("utf-8"))
     return f"retro-header-{HEADER_COLORS[hash_val % len(HEADER_COLORS)]}"
 
 
@@ -99,35 +110,43 @@ REGION_TO_FLAG = {
 
 
 @register.filter
-def region_flag(value):
+def region_flag(value: str | None) -> SafeString:
     """Convert a region name to a flag image tag."""
-    if not value:
-        flag_code = "un"
-    else:
-        flag_code = REGION_TO_FLAG.get(str(value).lower(), "un")
-    return mark_safe(
-        f'<img src="/static/img/flags/{flag_code}.png" alt="{value or "Unknown"}" '
-        f'class="inline-block h-4 w-auto" title="{value or "Unknown"}">'
+    region = value or "Unknown"
+    flag_code = REGION_TO_FLAG.get(str(region).lower(), "un")
+    return format_html(
+        '<img src="{}" alt="{}" class="inline-block h-4 w-auto" title="{}">',
+        static(f"img/flags/{flag_code}.png"),
+        region,
+        region,
     )
 
 
+MODAL_SIZE_CLASSES = {
+    "sm": "max-w-sm",
+    "md": "max-w-md",
+    "lg": "max-w-lg",
+    "xl": "max-w-xl",
+    "2xl": "max-w-2xl",
+}
+
+
 @register.tag(name="retro_modal")
-def do_retro_modal(parser, token):
-    bits = token.split_contents()
-
-    if len(bits) < 3:
-        raise template.TemplateSyntaxError(
-            "{% retro_modal %} tag requires at least 'id' and 'title' arguments"
-        )
-
+def do_retro_modal(parser: Parser, token: Token) -> "RetroModalNode":
+    """Parse {% retro_modal id=... title=... [size=...] [close_btn=...] %}."""
     kwargs = {}
-    for bit in bits[1:]:
-        if "=" in bit:
-            key, value = bit.split("=", 1)
-            kwargs[key] = parser.compile_filter(value)
-        else:
+    for bit in token.split_contents()[1:]:
+        key, separator, value = bit.partition("=")
+        if not separator:
             raise template.TemplateSyntaxError(
                 f"Invalid argument: {bit}. Use format: key=value"
+            )
+        kwargs[key] = parser.compile_filter(value)
+
+    for required in ("id", "title"):
+        if required not in kwargs:
+            raise template.TemplateSyntaxError(
+                f"{{% retro_modal %}} requires '{required}'"
             )
 
     nodelist = parser.parse(("endretro_modal",))
@@ -137,47 +156,59 @@ def do_retro_modal(parser, token):
 
 
 class RetroModalNode(template.Node):
-    def __init__(self, nodelist, kwargs):
+    """Render a modal opened and closed through Alpine's `modals` store."""
+
+    def __init__(self, nodelist: NodeList, kwargs: dict[str, FilterExpression]):
         self.nodelist = nodelist
         self.kwargs = kwargs
 
-    def render(self, context):
-        id_val = self.kwargs["id"].resolve(context)
-        title_val = self.kwargs["title"].resolve(context)
+    def _resolve(self, name: str, context: Context, default: Any = None) -> Any:
+        """Return an argument's value, or `default` when the tag omits it."""
+        expression = self.kwargs.get(name)
+        return expression.resolve(context) if expression else default
 
-        close_btn_var = self.kwargs.get("close_btn")
-        close_btn = close_btn_var.resolve(context) if close_btn_var else True
+    def render(self, context: Context) -> SafeString:
+        """Render the modal around its body."""
+        modal_id = self._resolve("id", context)
+        title = self._resolve("title", context)
+        size = self._resolve("size", context, "md")
+        # escapejs also escapes "-", which is harmless in a quoted attribute
+        # and common in modal IDs; keep those readable.
+        js_id = escapejs(modal_id).replace("\\u002D", "-")
+        close_unless_locked = format_html(
+            "!$store.modals.isLocked('{}') && $store.modals.close('{}')", js_id, js_id
+        )
 
-        size_var = self.kwargs.get("size")
-        size = size_var.resolve(context) if size_var else "md"
+        close_button = ""
+        if self._resolve("close_btn", context, True):
+            close_button = format_html(
+                '<button @click="{}" class="retro-modal-close">&times;</button>',
+                close_unless_locked,
+            )
 
-        size_classes = {
-            "sm": "max-w-sm",
-            "md": "max-w-md",
-            "lg": "max-w-lg",
-            "xl": "max-w-xl",
-            "2xl": "max-w-2xl",
-        }
-        max_width_class = size_classes.get(size, size_classes["md"])
+        header = ""
+        if title or close_button:
+            header = format_html(
+                """<div class="retro-modal-header">
+            <h3 class="retro-modal-title">{}</h3>
+            {}
+        </div>""",
+                title,
+                close_button,
+            )
 
-        close_btn_html = ""
-        if close_btn:
-            close_btn_html = f'<button @click="$store.modals.close(\'{id_val}\')" class="retro-modal-close">&times;</button>'
-
-        # Only render header if there's a title or close button
-        header_html = ""
-        if title_val or close_btn:
-            header_html = f"""<div class="retro-modal-header">
-            <h3 class="retro-modal-title">{title_val}</h3>
-            {close_btn_html}
-        </div>"""
-
-        output = f"""
-<div id="modal-{id_val}" x-data class="fixed inset-0 retro-modal-backdrop z-50 hidden items-center justify-center p-4" data-modal="{id_val}" @click.self="!$store.modals.isLocked('{id_val}') && $store.modals.close('{id_val}')">
-    <div class="retro-modal {max_width_class}">
-        {header_html}
-        {self.nodelist.render(context)}
+        return format_html(
+            """
+<div id="modal-{id}" x-data class="fixed inset-0 retro-modal-backdrop z-50 hidden items-center justify-center p-4" data-modal="{id}" @click.self="{close}">
+    <div class="retro-modal {size}">
+        {header}
+        {body}
     </div>
 </div>
-"""
-        return mark_safe(output)
+""",
+            id=modal_id,
+            close=close_unless_locked,
+            size=MODAL_SIZE_CLASSES.get(size, MODAL_SIZE_CLASSES["md"]),
+            header=header,
+            body=self.nodelist.render(context),
+        )

@@ -2,13 +2,14 @@
 
 import json
 import logging
-import re
-from datetime import datetime
+import os
+import uuid
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import requests
-
+from django.db import transaction
 from django.utils import timezone
 from PIL import Image
 
@@ -16,20 +17,49 @@ from library.merge import merge_games
 from library.models import Game, GameImage, Setting, System
 from library.metadata.screenscraper import (
     ALLOWED_MEDIA_TYPES,
+    IMAGE_CONTENT_TYPES,
+    MEDIA_IMAGE_TYPES,
     ScreenScraperClient,
     ScreenScraperRateLimited,
     strip_credentials,
 )
 from library.parser import parse_rom_filename
+from library.slugs import sanitize_filename
 
 logger = logging.getLogger(__name__)
 
 # Name sources an exact ScreenScraper match may replace with its canonical name
 RENAMEABLE_SOURCES = Game.HASH_SOURCES | {Game.SOURCE_FILENAME}
 
+# Name sources more reliable than the ROM filename for a name search
+TRUSTED_NAME_SOURCES = Game.HASH_SOURCES | {Game.SOURCE_MANUAL}
+
+# Extensions a stored image may have (partial downloads end in .tmp)
+IMAGE_EXTENSIONS = {*IMAGE_CONTENT_TYPES.values(), ".jpeg"}
+
 if TYPE_CHECKING:
     from library.lookup.base import LookupResult
     from library.models import ROM
+
+
+def _temp_sibling(directory: Path, stem: str) -> Path:
+    """Return a unique temp path in directory, for an atomic os.replace().
+
+    Concurrent jobs for the same game or system never share a temp file.
+    """
+    return directory / f"{stem}.{uuid.uuid4().hex}.tmp"
+
+
+def _find_image(directory: Path, stem: str) -> Path | None:
+    """Return an existing image named stem.<image extension> in directory."""
+    return next(
+        (
+            path
+            for path in sorted(directory.glob(f"{stem}.*"))
+            if path.suffix.lower() in IMAGE_EXTENSIONS
+        ),
+        None,
+    )
 
 
 def _get_image_storage_path() -> str:
@@ -51,16 +81,18 @@ def create_wheel_mini(source_path: Path, target_height: int = 48) -> Path | None
     """
     try:
         with Image.open(source_path) as img:
-            # Calculate new width maintaining aspect ratio
-            ratio = target_height / img.height
-            new_width = int(img.width * ratio)
-
-            # Resize with high-quality resampling
+            # Keep the aspect ratio; very narrow wheels still get one column
+            new_width = max(1, round(img.width * target_height / img.height))
             resized = img.resize((new_width, target_height), Image.Resampling.LANCZOS)
 
-            # Save with same extension as original
+            # Same extension and format as the original, replaced atomically
             mini_path = source_path.with_name(f"wheel-mini{source_path.suffix}")
-            resized.save(mini_path, quality=95)
+            temp_path = _temp_sibling(mini_path.parent, "wheel-mini")
+            try:
+                resized.save(temp_path, format=img.format, quality=95)
+                os.replace(temp_path, mini_path)
+            finally:
+                temp_path.unlink(missing_ok=True)
 
             logger.info(
                 f"Created wheel-mini: {mini_path} ({new_width}x{target_height})"
@@ -87,14 +119,24 @@ def parse_screenscraper_name(screenscraper_name: str) -> dict:
         >>> parse_screenscraper_name("Super Mario World (USA)")
         {'name': 'Super Mario World', 'region': 'USA', ...}
     """
-    # Add dummy extension since parser expects filename with extension
-    parsed = parse_rom_filename(f"{screenscraper_name}.rom")
+    # Add dummy extension since parser expects filename with extension; "/"
+    # is part of titles ("Pokemon Red/Blue"), not a path separator
+    parsed = parse_rom_filename(f"{screenscraper_name}.rom", strip_path=False)
     return {
         "name": parsed["name"],
         "region": parsed["region"],
         "revision": parsed["revision"],
         "tags": parsed["tags"],
     }
+
+
+def _get_game_dir(game: Game, base_path: str) -> Path:
+    """Return the game's metadata directory: {base}/{system slug}/{game name}.
+
+    The name becomes a single safe path component, so names like ".." or
+    "a/b" stay inside the system directory.
+    """
+    return Path(base_path) / game.system.slug / sanitize_filename(game.name)
 
 
 def _get_game_cache_path(game: Game, base_path: str) -> Path:
@@ -107,8 +149,7 @@ def _get_game_cache_path(game: Game, base_path: str) -> Path:
     Returns:
         Path to the metadata.json file
     """
-    safe_game_name = re.sub(r'[<>:"/\\|?*]', "_", game.name)
-    return Path(base_path) / game.system.slug / safe_game_name / "metadata.json"
+    return _get_game_dir(game, base_path) / "metadata.json"
 
 
 def get_cached_metadata(game: Game) -> dict | None:
@@ -170,15 +211,19 @@ def save_metadata_cache(game: Game, metadata: dict) -> None:
     base_path = _get_image_storage_path()
     cache_path = _get_game_cache_path(game, base_path)
 
+    temp_path = None
     try:
-        # Create directory if needed
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(cache_path, "w", encoding="utf-8") as f:
+        temp_path = _temp_sibling(cache_path.parent, "metadata")
+        with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)
+        os.replace(temp_path, cache_path)
         logger.debug(f"Saved metadata cache for '{game.name}'")
     except OSError as e:
         logger.warning(f"Failed to save metadata cache for '{game.name}': {e}")
+    finally:
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
 
 
 def _get_rom_for_lookup(game: Game) -> list["ROM"]:
@@ -210,19 +255,21 @@ def _rom_lookup_file_path(game: Game, rom: "ROM") -> str:
 def _rom_lookup_identity(game: Game, roms: list["ROM"]) -> str:
     """Build the name-search identity from the ROM filename when possible.
 
-    P5: DB names can be poisoned by suffixes and list prefixes; the parsed
-    ROM filename is the trustworthy identity. Translation markers are not
-    part of the ScreenScraper title and are stripped.
+    P5: filename-derived DB names can be poisoned by suffixes and list
+    prefixes; the parsed ROM filename is the trustworthy identity. Names set
+    by hand or from a hash database are better than any filename and are kept.
+    Translation markers are not part of the ScreenScraper title and are
+    stripped.
     """
     from library.lookup.screenscraper import _extract_romnom
     from library.metadata.screenscraper import _strip_translation_markers
 
-    if not roms:
+    if not roms or game.name_source in TRUSTED_NAME_SOURCES:
         return game.name
+    arcade = game.system.archive_as_rom
     stem = parse_rom_filename(
-        _extract_romnom(
-            _rom_lookup_file_path(game, roms[0]), game.system.archive_as_rom
-        )
+        _extract_romnom(_rom_lookup_file_path(game, roms[0]), arcade),
+        arcade=arcade,
     )["name"].strip()
     stem = _strip_translation_markers(stem)
     return stem or game.name
@@ -289,9 +336,9 @@ def _identify_game(
     """Identify a game: exact per-ROM lookups first, one name-only fallback last.
 
     Shared by fetch_metadata_for_game and rematch_library so both use the
-    identical filename-derived identity. Every ROM's exact evidence (CRC,
-    romnom) is exhausted before any fuzzy name search, and the single name
-    search uses the parsed ROM filename rather than the DB name.
+    identical identity. Every ROM's exact evidence (CRC, romnom) is exhausted
+    before any fuzzy name search, and the single name search uses the parsed
+    ROM filename unless the game's name came from a person or a hash database.
 
     Args:
         game: Game instance to identify
@@ -340,7 +387,8 @@ def fetch_metadata_for_game(game: Game) -> dict | None:
     If game.screenscraper_id is already set (manual entry), uses that ID
     directly and always fetches fresh from API.
 
-    Results are cached to metadata.json in the game's image directory.
+    Nothing is written here: apply_metadata_to_game stores the ID and caches
+    the metadata to metadata.json under the game's final (renamed) name.
 
     Args:
         game: Game instance to fetch metadata for
@@ -375,17 +423,12 @@ def fetch_metadata_for_game(game: Game) -> dict | None:
             if not metadata.get("id"):
                 return None
             metadata["_match_type"] = "manual_id"
-            save_metadata_cache(game, metadata)
             return metadata
 
-        # Cached metadata came from a successful earlier ScreenScraper lookup.
-        # Backfill its ID so cache hits count as matched and need no API retry.
+        # Cached metadata came from a successful earlier ScreenScraper lookup;
+        # applying it stores its ID, so the hit counts as matched.
         cached = get_cached_metadata(game)
         if cached and cached.get("id"):
-            cached_id = int(cached["id"])
-            if game.screenscraper_id != cached_id:
-                game.screenscraper_id = cached_id
-                game.save(update_fields=["screenscraper_id"])
             return cached
 
         # Identify via the shared chain: exact evidence for every ROM first,
@@ -409,17 +452,11 @@ def fetch_metadata_for_game(game: Game) -> dict | None:
         if not metadata.get("id"):
             return None
 
-        game.screenscraper_id = result.screenscraper_id
-        game.save(update_fields=["screenscraper_id"])
-
         # Track match type for apply_metadata_to_game renaming logic
         metadata["_match_type"] = match_type
         metadata["_matched_system_id"] = matched_system_id
         if match_type in ("crc32", "romnom") and result.name:
             metadata["_screenscraper_name"] = result.raw_name
-
-        # Cache the result
-        save_metadata_cache(game, metadata)
         return metadata
     except (ScreenScraperRateLimited, requests.RequestException):
         raise
@@ -429,131 +466,172 @@ def fetch_metadata_for_game(game: Game) -> dict | None:
         raise
 
 
-def apply_metadata_to_game(game: Game, metadata: dict) -> bool:
-    """Apply fetched metadata to a Game instance.
+def _parse_release_date(value: object) -> date | None:
+    """Parse a ScreenScraper release date ("1991-11-21", "1991-11", "1991")."""
+    for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            return datetime.strptime(str(value), fmt).date()
+        except ValueError:
+            continue
+    return None
 
-    If this was a CRC32 hash match and the game's name_source is 'filename',
-    also renames the game using the ScreenScraper canonical name.
+
+def _text(value: object, max_length: int) -> str:
+    """Coerce an API text field to a string that fits its column."""
+    return str(value or "")[:max_length]
+
+
+def _lock_with_holder(game: Game, ss_id: int) -> Game | None:
+    """Lock the game and another game of its system holding ss_id.
+
+    Both rows are locked in ascending pk order, the order merge_games uses,
+    so two jobs that each find the other's game wait instead of deadlocking.
+    The passed instance is refreshed from its locked row.
+
+    Returns:
+        The locked game that holds ss_id, or None.
+
+    Raises:
+        Game.DoesNotExist: The game is gone (e.g. merged away meanwhile).
+    """
+    holder_pk = (
+        Game.objects.filter(screenscraper_id=ss_id, system_id=game.system_id)
+        .exclude(pk=game.pk)
+        .values_list("pk", flat=True)
+        .first()
+    )
+    locked = {
+        row.pk: row
+        for row in Game.objects.select_for_update()
+        .filter(pk__in=[pk for pk in (game.pk, holder_pk) if pk is not None])
+        .order_by("pk")
+    }
+    if game.pk not in locked:
+        raise Game.DoesNotExist(f"Game pk={game.pk} no longer exists")
+    game.refresh_from_db()
+    holder = locked.get(holder_pk)
+    if holder and holder.screenscraper_id == ss_id and holder.system_id == game.system_id:
+        return holder
+    return None
+
+
+def apply_metadata_to_game(game: Game, metadata: dict) -> bool:
+    """Apply fetched metadata to a game and cache it to metadata.json.
+
+    A CRC32/romnom match renames a game whose name came from its filename or a
+    hash database to the ScreenScraper canonical name. If another game of the
+    system already has the ScreenScraper ID, this game is merged into it and
+    the metadata goes to that game. The passed instance is refreshed with the
+    saved values.
 
     Args:
         game: Game instance to update
         metadata: Metadata dict from ScreenScraper
 
     Returns:
-        True if metadata was applied, False otherwise
+        True if metadata was applied, False if there was none or the game no
+        longer exists (deleted, e.g. merged away by a concurrent job).
+
+    Raises:
+        DatabaseError: Unexpected database failures propagate.
     """
+    from library.metadata.genres import get_or_create_genre_with_parent
+    from library.metadata.normalize import normalize_genres
+
     if not metadata or not metadata.get("id"):
         return False
+    new_ss_id = int(metadata["id"])
 
-    try:
-        # Hasheous naming runs in parallel and may have renamed the game
-        # since this job loaded it; decide and save from the current name.
-        game.refresh_from_db(fields=["name", "name_source"])
+    with transaction.atomic():
+        # Hasheous naming and other metadata jobs run in parallel: lock the
+        # rows and decide from their current state, and never save (INSERT)
+        # a game that is gone.
+        try:
+            existing = _lock_with_holder(game, new_ss_id)
+        except Game.DoesNotExist:
+            logger.info(f"Game pk={game.pk} no longer exists, metadata not applied")
+            return False
 
         # Exact CRC32/romnom matches give the ScreenScraper canonical name to
         # games named from their filename or by Hasheous, so names stay the
         # same whether or not Hasheous ran. Manual and collection names stay.
-        match_type = metadata.get("_match_type")
-        should_rename = (
-            match_type in ("crc32", "romnom")
+        update_fields = [
+            "screenscraper_id",
+            "description",
+            "developer",
+            "publisher",
+            "players",
+            "rating",
+            "rating_source",
+            "release_date",
+            "metadata_updated_at",
+            "updated_at",
+        ]
+        if (
+            metadata.get("_match_type") in ("crc32", "romnom")
             and game.name_source in RENAMEABLE_SOURCES
             and metadata.get("_screenscraper_name")
-        )
-
-        if should_rename:
-            parsed = parse_screenscraper_name(metadata["_screenscraper_name"])
-            new_name = parsed["name"]
-
+        ):
+            new_name = _text(
+                parse_screenscraper_name(metadata["_screenscraper_name"])["name"], 255
+            ).strip()
             if new_name and new_name != game.name:
-                # Check for duplicate (same name + system already exists)
-                existing = (
-                    Game.objects.filter(name=new_name, system=game.system)
+                if (
+                    Game.objects.filter(name=new_name, system_id=game.system_id)
                     .exclude(pk=game.pk)
-                    .first()
-                )
-
-                if existing:
+                    .exists()
+                ):
                     logger.warning(
                         f"Cannot rename '{game.name}' to '{new_name}' - "
-                        f"game with that name already exists (ID: {existing.pk})"
+                        "a game with that name already exists"
                     )
                 else:
-                    old_name = game.name
+                    logger.info(
+                        f"Renamed game '{game.name}' -> '{new_name}' "
+                        "(ScreenScraper CRC32 match)"
+                    )
                     game.name = new_name
                     game.name_source = Game.SOURCE_SCREENSCRAPER
-                    logger.info(
-                        f"Renamed game '{old_name}' -> '{new_name}' "
-                        f"(ScreenScraper CRC32 match)"
-                    )
+                    update_fields += ["name", "name_source"]
 
-        # Check if another game already has this screenscraper_id
-        new_ss_id = metadata.get("id")
-        if new_ss_id:
-            existing_with_ss_id = (
-                Game.objects.filter(screenscraper_id=new_ss_id, system=game.system)
-                .exclude(pk=game.pk)
-                .first()
+        # Another game already holding this ScreenScraper ID is the same game
+        if existing:
+            logger.info(
+                f"Found existing game with screenscraper_id {new_ss_id}: "
+                f"'{existing.name}' (pk={existing.pk}). "
+                f"Merging '{game.name}' (pk={game.pk}) into it."
             )
-            if existing_with_ss_id:
-                # Merge current game into the one with matching screenscraper_id
-                logger.info(
-                    f"Found existing game with screenscraper_id {new_ss_id}: "
-                    f"'{existing_with_ss_id.name}' (pk={existing_with_ss_id.pk}). "
-                    f"Merging '{game.name}' (pk={game.pk}) into it."
-                )
-                merge_games(existing_with_ss_id, game)
-                # merge_games locks and saves fresh instances, including the
-                # best ROMSet and metadata copied from the duplicate. Reload
-                # those changes before saving this previously loaded target.
-                existing_with_ss_id.refresh_from_db()
-                # Update the existing game's metadata instead
-                game = existing_with_ss_id
+            merge_games(existing, game)
+            # merge_games saved a fresh copy of the target; the rename was
+            # meant for the merged-away game
+            existing.refresh_from_db()
+            game = existing
+            update_fields = [f for f in update_fields if f not in ("name", "name_source")]
 
-        # Update basic fields
         game.screenscraper_id = new_ss_id
-        game.description = metadata.get("description", "")
-        game.developer = metadata.get("developer", "")
-        game.publisher = metadata.get("publisher", "")
-        game.players = metadata.get("players", "")
-
-        # Update genres M2M
-        from library.metadata.normalize import normalize_genres
-        from library.metadata.genres import get_or_create_genre_with_parent
-
-        game.genres.clear()
-        raw_genres = metadata.get("genres", [])
-        for genre_name in normalize_genres(raw_genres):
-            if genre_name and isinstance(genre_name, str):
-                genre = get_or_create_genre_with_parent(genre_name)
-                game.genres.add(genre)
-
-        # Update rating fields
-        game.rating = metadata.get("rating")
-        game.rating_source = metadata.get("rating_source") or ""
-
-        # Parse release date
-        release_str = metadata.get("release_date", "")
-        if release_str:
-            try:
-                # Try to parse different date formats
-                for fmt in ["%Y-%m-%d", "%Y", "%Y-%m"]:
-                    try:
-                        game.release_date = datetime.strptime(release_str, fmt).date()
-                        break
-                    except ValueError:
-                        continue
-            except Exception as e:
-                logger.warning(f"Could not parse release date '{release_str}': {e}")
-
+        game.description = str(metadata.get("description") or "")
+        game.developer = _text(metadata.get("developer"), 200)
+        game.publisher = _text(metadata.get("publisher"), 200)
+        game.players = _text(metadata.get("players"), 50)
+        rating = metadata.get("rating")
+        game.rating = rating if isinstance(rating, int) else None
+        game.rating_source = _text(metadata.get("rating_source"), 50)
+        release_date = _parse_release_date(metadata.get("release_date"))
+        if release_date:
+            game.release_date = release_date
         game.metadata_updated_at = timezone.now()
-        game.save()
+        game.save(update_fields=update_fields)
 
-        logger.info(f"Applied metadata to game '{game.name}'")
-        return True
+        genre_names = [
+            name
+            for name in normalize_genres(metadata.get("genres") or [])
+            if name and isinstance(name, str)
+        ]
+        game.genres.set([get_or_create_genre_with_parent(name) for name in genre_names])
 
-    except Exception as e:
-        logger.error(f"Error applying metadata to game '{game.name}': {e}")
-        return False
+    save_metadata_cache(game, metadata)
+    logger.info(f"Applied metadata to game '{game.name}'")
+    return True
 
 
 def _ensure_image_in_db(game: Game, image_path: Path, image_type: str) -> bool:
@@ -569,25 +647,23 @@ def _ensure_image_in_db(game: Game, image_path: Path, image_type: str) -> bool:
     """
     file_path_str = str(image_path)
 
-    # Check if already in database
-    if GameImage.objects.filter(file_path=file_path_str).exists():
-        return False
-
-    # Create record for pre-existing image
     try:
-        GameImage.objects.create(
-            game=game,
+        _, created = GameImage.objects.get_or_create(
             file_path=file_path_str,
-            file_name=image_path.name,
-            file_size=image_path.stat().st_size,
-            image_type=image_type,
-            source="downloaded",  # Cached artwork in managed metadata storage
+            defaults={
+                "game": game,
+                "file_name": image_path.name,
+                "file_size": image_path.stat().st_size,
+                "image_type": image_type,
+                "source": "downloaded",  # Cached artwork in managed storage
+            },
         )
-        logger.info(f"Added existing {image_type} image to database for '{game.name}'")
-        return True
-    except Exception as e:
-        logger.error(f"Error creating GameImage record for existing file: {e}")
+    except OSError as e:
+        logger.error(f"Error creating GameImage record for {image_path}: {e}")
         return False
+    if created:
+        logger.info(f"Added {image_type} image to database for '{game.name}'")
+    return created
 
 
 def download_images_for_game(game: Game, media_list: list[dict]) -> int:
@@ -607,12 +683,7 @@ def download_images_for_game(game: Game, media_list: list[dict]) -> int:
     if not media_list:
         return 0
 
-    # Get image storage path from settings
-    base_path = _get_image_storage_path()
-
-    # Create directory structure: {base_path}/{system_slug}/{game_name}/
-    safe_game_name = re.sub(r'[<>:"/\\|?*]', "_", game.name)
-    game_dir = Path(base_path) / game.system.slug / safe_game_name
+    game_dir = _get_game_dir(game, _get_image_storage_path())
     game_dir.mkdir(parents=True, exist_ok=True)
 
     client = ScreenScraperClient()
@@ -622,106 +693,47 @@ def download_images_for_game(game: Game, media_list: list[dict]) -> int:
     for media in media_list:
         media_type = media.get("type", "")
         media_url = media.get("url", "")
+        image_type = MEDIA_IMAGE_TYPES.get(media_type)
 
-        if not media_url:
-            continue
-
-        # Only process allowed media types
-        if media_type not in {"box-2D", "ss", "mixrbv1", "wheel", "sstitle"}:
+        if not media_url or not image_type:
             logger.debug(f"Skipping unsupported media type: {media_type}")
             continue
-
         if media_type == "mixrbv1" and not download_mix:
             continue
 
-        # Map ScreenScraper media types to our image types
-        if media_type == "box-2D":
-            image_type = "cover"
-        elif media_type == "ss":
-            image_type = "screenshot"
-        elif media_type == "mixrbv1":
-            image_type = "mix"
-        elif media_type == "wheel":
-            image_type = "wheel"
-        elif media_type == "sstitle":
-            image_type = "screenshot_title"
-        else:
-            continue  # Should not reach here due to filter above
-
-        # Check if image already exists on disk (any extension)
-        image_extensions = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
-        existing_images = [
-            p
-            for p in game_dir.glob(f"{media_type}.*")
-            if p.suffix.lower() in image_extensions
-        ]
-        if existing_images:
+        # Images already on disk (any extension) are only tracked
+        existing = _find_image(game_dir, media_type)
+        if existing:
             logger.info(
                 f"Skipping {media_type} download for '{game.name}' - "
-                f"image exists: {existing_images[0].name}"
+                f"image exists: {existing.name}"
             )
-            # Ensure existing image is tracked in database
-            _ensure_image_in_db(game, existing_images[0], image_type)
-
-            # For wheel images, also check for and register wheel-mini
+            _ensure_image_in_db(game, existing, image_type)
             if media_type == "wheel":
-                existing_minis = [
-                    p
-                    for p in game_dir.glob("wheel-mini.*")
-                    if p.suffix.lower() in image_extensions
-                ]
-                if existing_minis:
-                    _ensure_image_in_db(game, existing_minis[0], "wheel_mini")
+                existing_mini = _find_image(game_dir, "wheel-mini")
+                if existing_mini:
+                    _ensure_image_in_db(game, existing_mini, "wheel_mini")
             continue
 
-        # Download to temporary file first (to get actual extension from
-        # Content-Type); only a complete download is renamed to its final name.
-        # A throttled download raises ScreenScraperRateLimited so the job
+        # Download to a temp file first (the Content-Type gives the
+        # extension); only a complete download gets its final name. A
+        # throttled download raises ScreenScraperRateLimited so the job
         # reschedules and its rerun downloads the images still missing.
-        temp_path = game_dir / f"{media_type}.tmp"
+        temp_path = _temp_sibling(game_dir, media_type)
         ext = client.download_image(media_url, str(temp_path))
-        if ext:
-            # Construct final path with correct extension
-            filename = f"{media_type}{ext}"
-            final_path = game_dir / filename
+        if not ext:
+            continue
+        final_path = game_dir / f"{media_type}{ext}"
+        os.replace(temp_path, final_path)
+        downloaded += 1
+        logger.info(f"Downloaded {media_type} image for '{game.name}'")
+        _ensure_image_in_db(game, final_path, image_type)
 
-            # Skip if already exists (check before renaming)
-            if final_path.exists():
-                logger.debug(f"Image already exists: {final_path}")
-                temp_path.unlink()  # Remove temp file
-                continue
-
-            # Rename temp file to final name
-            temp_path.rename(final_path)
-
-            # Create GameImage record
-            try:
-                GameImage.objects.create(
-                    game=game,
-                    file_path=str(final_path),
-                    file_name=filename,
-                    file_size=final_path.stat().st_size,
-                    image_type=image_type,
-                    source="downloaded",
-                )
+        if media_type == "wheel":
+            mini_path = create_wheel_mini(final_path)
+            if mini_path:
                 downloaded += 1
-                logger.info(f"Downloaded {media_type} image for '{game.name}'")
-
-                # If this was a wheel image, create the mini version
-                if media_type == "wheel":
-                    mini_path = create_wheel_mini(final_path)
-                    if mini_path:
-                        GameImage.objects.create(
-                            game=game,
-                            file_path=str(mini_path),
-                            file_name=mini_path.name,
-                            file_size=mini_path.stat().st_size,
-                            image_type="wheel_mini",
-                            source="downloaded",
-                        )
-                        downloaded += 1
-            except Exception as e:
-                logger.error(f"Error creating GameImage record: {e}")
+                _ensure_image_in_db(game, mini_path, "wheel_mini")
 
     return downloaded
 
@@ -801,13 +813,16 @@ def fetch_system_metadata_for_job(progress_callback=None) -> dict:
         # Update release year
         system.release_year = ss_data.get("release_year", "")
 
-        # Download icon if available
+        # Download the icon unless an earlier run already has
+        system_dir = base_path / "systems" / system.slug
+        icon_path = _find_image(system_dir, "icon")
         icon_url = ss_data.get("icon_url")
-        if icon_url:
+        if not icon_path and icon_url:
             icon_path = _download_system_icon(system, icon_url, base_path, client)
             if icon_path:
-                system.icon_path = str(icon_path)
                 icons_downloaded += 1
+        if icon_path:
+            system.icon_path = str(icon_path)
 
         system.metadata_updated_at = timezone.now()
         system.save()
@@ -833,25 +848,18 @@ def _download_system_icon(
         client: ScreenScraper client for downloading
 
     Returns:
-        Path to saved icon or None if failed
+        Path to the saved icon, or None if the download failed
     """
-    # Create directory: {base_path}/systems/{slug}/
     system_dir = base_path / "systems" / system.slug
     system_dir.mkdir(parents=True, exist_ok=True)
 
-    # Check if icon already exists
-    existing = list(system_dir.glob("icon.*"))
-    if existing:
-        logger.debug(f"Icon already exists for {system.slug}: {existing[0]}")
-        return existing[0]
-
-    # Download to temp file (download_image removes it if the download fails)
-    temp_path = system_dir / "icon.tmp"
+    # download_image removes the temp file if the download fails
+    temp_path = _temp_sibling(system_dir, "icon")
     ext = client.download_image(icon_url, str(temp_path))
     if not ext:
         return None
 
     final_path = system_dir / f"icon{ext}"
-    temp_path.rename(final_path)
+    os.replace(temp_path, final_path)
     logger.info(f"Downloaded icon for system '{system.name}'")
     return final_path

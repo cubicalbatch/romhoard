@@ -1,5 +1,8 @@
 """Display Procrastinate queue status report."""
 
+import time
+from typing import Any
+
 from django.core.management.base import BaseCommand
 from django.db import connection
 
@@ -8,9 +11,19 @@ from library.job_cleanup import (
     LIVE_WORKER_WINDOW,
     mark_orphaned_jobs,
 )
+from library.tasks import complete_finished_batches
 
-# 'doing' jobs whose worker stopped beating (crashed or killed mid-run).
-ORPHANED_JOBS_WHERE = f"j.status = 'doing' AND NOT {HAS_LIVE_WORKER_SQL}"
+
+def count_orphaned_jobs() -> int:
+    """Count 'doing' jobs whose worker stopped beating (crashed or killed)."""
+    params: list[Any] = [LIVE_WORKER_WINDOW]
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM procrastinate_jobs j "
+            f"WHERE j.status = 'doing' AND NOT {HAS_LIVE_WORKER_SQL}",
+            params,
+        )
+        return cursor.fetchone()[0]
 
 
 class Command(BaseCommand):
@@ -58,12 +71,7 @@ class Command(BaseCommand):
                 ORDER BY queue_name, status
             """)
             rows = cursor.fetchall()
-
-            cursor.execute(
-                f"SELECT COUNT(*) FROM procrastinate_jobs j WHERE {ORPHANED_JOBS_WHERE}",
-                [LIVE_WORKER_WINDOW],
-            )
-            orphaned_count = cursor.fetchone()[0]
+        orphaned_count = count_orphaned_jobs()
 
         # Organize data
         queues: dict[str, dict[str, int]] = {}
@@ -162,15 +170,11 @@ class Command(BaseCommand):
 
     def _watch_queue(self) -> None:
         """Watch queue throughput in real-time."""
-        import sys
-        import time
-
-        print("Watching queue (Ctrl+C to stop)...\n", flush=True)
-        print(
-            f"{'Time':<10} {'Todo':>8} {'Doing':>8} {'Done':>10} {'Jobs/sec':>10}",
-            flush=True,
+        self.stdout.write("Watching queue (Ctrl+C to stop)...\n\n")
+        self.stdout.write(
+            f"{'Time':<10} {'Todo':>8} {'Doing':>8} {'Done':>10} {'Jobs/sec':>10}"
         )
-        print("-" * 50, flush=True)
+        self.stdout.write("-" * 50)
 
         last_succeeded = None
         last_time = None
@@ -199,32 +203,26 @@ class Command(BaseCommand):
                     rate_str = "-"
 
                 timestamp = time.strftime("%H:%M:%S")
-                print(
-                    f"{timestamp:<10} {todo:>8} {doing:>8} {succeeded:>10} {rate_str:>10}",
-                    flush=True,
+                self.stdout.write(
+                    f"{timestamp:<10} {todo:>8} {doing:>8} {succeeded:>10} {rate_str:>10}"
                 )
+                self.stdout.flush()
 
                 last_succeeded = succeeded
                 last_time = now
                 time.sleep(10)
 
         except KeyboardInterrupt:
-            print("\nStopped.", flush=True)
-            sys.exit(0)
+            self.stdout.write("\nStopped.")
 
     def _fix_orphaned_jobs(self) -> None:
         """Fail 'doing' jobs of dead workers, then their application records.
 
         Jobs of workers with a recent heartbeat are still running and stay.
         """
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE procrastinate_jobs AS j SET status = 'failed' "
-                f"WHERE {ORPHANED_JOBS_WHERE}",
-                [LIVE_WORKER_WINDOW],
-            )
-            count = cursor.rowcount
+        count = count_orphaned_jobs()
         records = mark_orphaned_jobs()
+        complete_finished_batches()
 
         if count or records:
             self.stdout.write(

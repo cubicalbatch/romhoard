@@ -782,7 +782,7 @@ class TestImportCollectionWithImages:
         assert game.developer == "Test Developer"
         assert game.publisher == "Test Publisher"
 
-    def test_import_zip_with_images(self, db, snes_system, tmp_path, settings):
+    def test_import_zip_with_images(self, db, snes_system, tmp_path, settings, png_bytes):
         """Test importing ZIP extracts and creates images."""
         from library.models import Game, GameImage
 
@@ -793,14 +793,6 @@ class TestImportCollectionWithImages:
         images_dir = tmp_path / "images_output"
         images_dir.mkdir()
         settings.MEDIA_ROOT = str(images_dir)
-
-        # Create a simple 1x1 PNG image
-        png_data = (
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
-            b"\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00"
-            b"\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00"
-            b"\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
-        )
 
         # Create ZIP with image
         zip_path = tmp_path / "with_images.zip"
@@ -816,7 +808,7 @@ class TestImportCollectionWithImages:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("images/Test Game_snes/cover.png", png_data)
+            zipf.writestr("images/Test Game_snes/cover.png", png_bytes)
 
         result = import_collection_with_images(str(zip_path))
 
@@ -824,7 +816,7 @@ class TestImportCollectionWithImages:
         assert GameImage.objects.filter(game=game, image_type="cover").exists()
 
     def test_import_zip_with_unknown_image_type_imports_as_blank(
-        self, db, snes_system, tmp_path, settings
+        self, db, snes_system, tmp_path, settings, png_bytes
     ):
         """Test importing ZIP 'unknown.png' maps to blank image_type."""
         from library.models import Game, GameImage
@@ -845,13 +837,11 @@ class TestImportCollectionWithImages:
                 {"game_name": "Test Game", "system_slug": "snes", "position": 0}
             ],
         }
-        png_data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-
         with zipfile.ZipFile(zip_path, "w") as zipf:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("images/Test Game_snes/unknown.png", png_data)
+            zipf.writestr("images/Test Game_snes/unknown.png", png_bytes)
 
         result = import_collection_with_images(str(zip_path))
 
@@ -860,7 +850,7 @@ class TestImportCollectionWithImages:
         assert image.image_type == ""
 
     def test_import_zip_skips_existing_images(
-        self, db, snes_system, tmp_path, settings
+        self, db, snes_system, tmp_path, settings, png_bytes
     ):
         """Test importing ZIP skips images that already exist for the game."""
         from library.models import Game, GameImage
@@ -891,13 +881,12 @@ class TestImportCollectionWithImages:
                 {"game_name": "Test Game", "system_slug": "snes", "position": 0}
             ],
         }
-        png_data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"  # Minimal PNG header
 
         with zipfile.ZipFile(zip_path, "w") as zipf:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("images/Test Game_snes/cover.png", png_data)
+            zipf.writestr("images/Test Game_snes/cover.png", png_bytes)
 
         result = import_collection_with_images(str(zip_path))
 
@@ -1152,7 +1141,7 @@ class TestValidateCollectionZip:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("cover.bmp", b"fake image data")
+            zipf.writestr("cover.svg", b"fake image data")
 
         result = validate_collection_zip(str(zip_path))
 
@@ -1196,7 +1185,7 @@ class TestValidateCollectionZip:
             zipf.writestr(
                 "collection.json", json.dumps(collection_data, ensure_ascii=False)
             )
-            zipf.writestr("images/Game_snes/cover.bmp", b"fake image")
+            zipf.writestr("images/Game_snes/cover.svg", b"fake image")
 
         result = validate_collection_zip(str(zip_path))
 

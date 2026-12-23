@@ -154,7 +154,7 @@ class TestScreenScraperClient:
         },
     )
     @patch("library.metadata.screenscraper.get_pause_until", return_value=None)
-    @patch("library.metadata.screenscraper.requests.get")
+    @patch("library.metadata.screenscraper.requests.Session.get")
     @patch("library.metadata.screenscraper.time.sleep")
     def test_search_game_success(
         self, mock_sleep, mock_get, mock_pause, mock_setting_get
@@ -189,7 +189,7 @@ class TestScreenScraperClient:
         },
     )
     @patch("library.metadata.screenscraper.get_pause_until", return_value=None)
-    @patch("library.metadata.screenscraper.requests.get")
+    @patch("library.metadata.screenscraper.requests.Session.get")
     @patch("library.metadata.screenscraper.time.sleep")
     def test_search_game_no_results(
         self, mock_sleep, mock_get, mock_pause, mock_setting_get
@@ -312,7 +312,7 @@ class TestScreenScraperClient:
         },
     )
     @patch("library.metadata.screenscraper.get_pause_until", return_value=None)
-    @patch("library.metadata.screenscraper.requests.get")
+    @patch("library.metadata.screenscraper.requests.Session.get")
     @patch("library.metadata.screenscraper.time.sleep")
     def test_get_systems_list_success(
         self, mock_sleep, mock_get, mock_pause, mock_setting_get
@@ -559,8 +559,12 @@ class TestMetadataCache:
 
     @patch("library.metadata.matcher.ScreenScraperClient")
     def test_fetch_metadata_backfills_id_from_cache(self, mock_client_class, tmp_path):
-        """A successful disk cache restores the matching ID without an API call."""
+        """A successful disk cache restores the matching ID without an API call.
+
+        fetch only returns the cached metadata; applying it stores the ID.
+        """
         from library.metadata.matcher import (
+            apply_metadata_to_game,
             fetch_metadata_for_game,
             save_metadata_cache,
         )
@@ -587,7 +591,9 @@ class TestMetadataCache:
         )
         save_metadata_cache(game, {"id": 12345, "name": game.name})
 
-        assert fetch_metadata_for_game(game)["id"] == 12345
+        metadata = fetch_metadata_for_game(game)
+        assert metadata["id"] == 12345
+        assert apply_metadata_to_game(game, metadata)
         game.refresh_from_db()
         assert game.screenscraper_id == 12345
         mock_client_class.return_value.get_game_info.assert_not_called()
@@ -978,7 +984,7 @@ class TestRatingSupport:
         },
     )
     @patch("library.metadata.screenscraper.get_pause_until", return_value=None)
-    @patch("library.metadata.screenscraper.requests.get")
+    @patch("library.metadata.screenscraper.requests.Session.get")
     @patch("library.metadata.screenscraper.time.sleep")
     def test_get_game_info_extracts_rating(
         self, mock_sleep, mock_get, mock_pause, mock_setting_get
@@ -1021,7 +1027,7 @@ class TestRatingSupport:
         },
     )
     @patch("library.metadata.screenscraper.get_pause_until", return_value=None)
-    @patch("library.metadata.screenscraper.requests.get")
+    @patch("library.metadata.screenscraper.requests.Session.get")
     @patch("library.metadata.screenscraper.time.sleep")
     def test_get_game_info_handles_missing_rating(
         self, mock_sleep, mock_get, mock_pause, mock_setting_get
@@ -1274,7 +1280,10 @@ class TestMultiRomLookup:
         """First ROM's CRC is a cached no-match; the second ROM's CRC hits."""
         from library.models import Setting
         from library.lookup.screenscraper import _save_to_cache
-        from library.metadata.matcher import fetch_metadata_for_game
+        from library.metadata.matcher import (
+            apply_metadata_to_game,
+            fetch_metadata_for_game,
+        )
 
         Setting.objects.update_or_create(
             key="metadata_image_path", defaults={"value": str(tmp_path)}
@@ -1309,6 +1318,7 @@ class TestMultiRomLookup:
         assert metadata is not None
         assert metadata.get("id") == "77"
         assert metadata.get("_match_type") == "crc32"
+        assert apply_metadata_to_game(game, metadata)
         game.refresh_from_db()
         assert game.screenscraper_id == 77
 
@@ -1394,7 +1404,10 @@ class TestRomlessNameSearch:
         self, mock_get_client, mock_client_class, tmp_path
     ):
         from library.models import Setting
-        from library.metadata.matcher import fetch_metadata_for_game
+        from library.metadata.matcher import (
+            apply_metadata_to_game,
+            fetch_metadata_for_game,
+        )
 
         Setting.objects.update_or_create(
             key="metadata_image_path", defaults={"value": str(tmp_path)}
@@ -1424,6 +1437,7 @@ class TestRomlessNameSearch:
         metadata = fetch_metadata_for_game(game)
 
         assert metadata is not None
+        assert apply_metadata_to_game(game, metadata)
         game.refresh_from_db()
         assert game.screenscraper_id == 40816
 
@@ -1601,3 +1615,777 @@ class TestIdentityFromRomStem:
         assert metadata is not None
         assert game.name not in queries
         assert "Wonder Project J" in queries
+
+
+@pytest.mark.django_db
+class TestStage3AMetadataRegressions:
+    """Test-first regressions for Stage 3A metadata, client, throttling & path fixes."""
+
+    def test_apply_metadata_does_not_resurrect_deleted_game(self, tmp_path):
+        """apply_metadata_to_game returns False instead of resurrecting a deleted game."""
+        from library.metadata.matcher import apply_metadata_to_game
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Resurrect Test", slug="resurrect-test", extensions=[".rom"], folder_names=[]
+        )
+        game = Game.objects.create(name="Vanished Game", system=system)
+        stale_pk = game.pk
+        Game.objects.filter(pk=stale_pk).delete()
+
+        result = apply_metadata_to_game(game, {"id": 999, "description": "Ghost"})
+
+        assert result is False
+        assert not Game.objects.filter(pk=stale_pk).exists()
+
+    def test_apply_metadata_truncates_oversized_fields_and_coerces_none(self, tmp_path):
+        """Oversized strings are safely truncated and None descriptions coerced to ''."""
+        from library.metadata.matcher import apply_metadata_to_game
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Trunc Test", slug="trunc-test", extensions=[".rom"], folder_names=[]
+        )
+        game = Game.objects.create(name="Short Name", system=system)
+
+        ok = apply_metadata_to_game(
+            game,
+            {
+                "id": 777,
+                "description": None,
+                "developer": "D" * 300,
+                "publisher": "P" * 300,
+                "players": "1-99 " + "X" * 80,
+                "_match_type": "crc32",
+                "_screenscraper_name": "N" * 300,
+            },
+        )
+        assert ok is True
+        game.refresh_from_db()
+        assert game.description == ""
+        assert len(game.developer) == 200
+        assert len(game.publisher) == 200
+        assert len(game.players) == 50
+        assert len(game.name) == 255
+
+    def test_apply_metadata_propagates_unexpected_db_errors(self, tmp_path):
+        """Unexpected DatabaseError must propagate rather than silently returning False."""
+        from django.db import DatabaseError
+
+        from library.metadata.matcher import apply_metadata_to_game
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="DBErr Test", slug="dberr-test", extensions=[".rom"], folder_names=[]
+        )
+        game = Game.objects.create(name="DB Err Game", system=system)
+
+        with patch.object(Game, "save", side_effect=DatabaseError("connection lost")):
+            with pytest.raises(DatabaseError):
+                apply_metadata_to_game(game, {"id": 888, "description": "Hello"})
+
+    def test_fetch_does_not_save_early_and_apply_caches_under_new_name(self, tmp_path):
+        """fetch_metadata_for_game does not write screenscraper_id/cache early;
+        apply_metadata_to_game writes metadata.json under the post-rename name."""
+        from library.lookup.base import LookupResult
+        from library.metadata.matcher import (
+            apply_metadata_to_game,
+            fetch_metadata_for_game,
+        )
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Rename Cache Test",
+            slug="rename-cache-test",
+            extensions=[".nes"],
+            folder_names=[],
+            screenscraper_ids=[3],
+        )
+        game = Game.objects.create(name="Old Hack Name", system=system)
+        identified = LookupResult(
+            name="Canonical Name",
+            region="",
+            revision="",
+            tags=[],
+            source="screenscraper",
+            confidence=1.0,
+            raw_name="Canonical Name (USA)",
+            screenscraper_id=5555,
+            match_type="crc32",
+            matched_system_id=3,
+        )
+        mock_client = Mock()
+        mock_client.get_game_info.return_value = {
+            "id": "5555",
+            "name": "Canonical Name",
+            "description": "Great game",
+        }
+        with (
+            patch("library.metadata.matcher.ScreenScraperClient", return_value=mock_client),
+            patch("library.metadata.matcher._identify_game", return_value=identified),
+        ):
+            metadata = fetch_metadata_for_game(game)
+
+        assert metadata is not None
+        game.refresh_from_db()
+        assert game.screenscraper_id is None
+        assert not (tmp_path / "rename-cache-test" / "Old Hack Name" / "metadata.json").exists()
+
+        assert apply_metadata_to_game(game, metadata) is True
+        game.refresh_from_db()
+        assert game.name == "Canonical Name"
+        assert game.screenscraper_id == 5555
+        assert not (tmp_path / "rename-cache-test" / "Old Hack Name" / "metadata.json").exists()
+        assert (tmp_path / "rename-cache-test" / "Canonical Name" / "metadata.json").exists()
+
+    def test_parse_screenscraper_name_preserves_slashes(self):
+        """Titles with '/' must not be truncated by Path().name."""
+        from library.metadata.matcher import parse_screenscraper_name
+
+        assert parse_screenscraper_name("Pokemon Red/Blue")["name"] == "Pokemon Red/Blue"
+        assert parse_screenscraper_name("Fate/stay night (Japan)")["name"] == "Fate/stay night"
+        assert parse_screenscraper_name(".hack//Infection (USA)")["name"] == ".hack//Infection"
+        assert parse_screenscraper_name("R/C Stunt Copter (USA)")["name"] == "R/C Stunt Copter"
+
+    def test_rom_lookup_identity_preserves_manual_and_hasheous_names(self):
+        """Manual and Hasheous-named games keep game.name instead of cryptic ROM stem."""
+        from library.metadata.matcher import _rom_lookup_identity
+        from library.models import Game, ROM, ROMSet, System
+
+        system = System.objects.create(
+            name="Identity Pref", slug="identity-pref", extensions=[".nes"], folder_names=[]
+        )
+        for source in (Game.SOURCE_MANUAL, "NoIntros", "Redump", Game.SOURCE_HASHEOUS):
+            game = Game.objects.create(
+                name=f"Chrono Trigger {source}", system=system, name_source=source
+            )
+            rs = ROMSet.objects.create(game=game)
+            rom = ROM.objects.create(
+                rom_set=rs,
+                file_path="/roms/0042_cryptic.nes",
+                file_name="0042_cryptic.nes",
+                file_size=1,
+            )
+            assert _rom_lookup_identity(game, [rom]) == f"Chrono Trigger {source}"
+
+    def test_rom_lookup_identity_passes_arcade_flag(self):
+        """Arcade systems pass arcade=True so 2C0x prefix produces Vs. title."""
+        from library.metadata.matcher import _rom_lookup_identity
+        from library.models import Game, ROM, ROMSet, System
+
+        arcade = System.objects.create(
+            name="Arcade ID",
+            slug="arcade-id",
+            extensions=[".zip"],
+            folder_names=[],
+            archive_as_rom=True,
+        )
+        game = Game.objects.create(name="Gradius", system=arcade)
+        rs = ROMSet.objects.create(game=game)
+        rom = ROM.objects.create(
+            rom_set=rs,
+            file_path="/roms/arcade/2C04-01 Gradius.zip!gradius.rom",
+            file_name="gradius.rom",
+            archive_path="/roms/arcade/2C04-01 Gradius.zip",
+            file_size=1,
+        )
+        assert _rom_lookup_identity(game, [rom]) == "Vs. Gradius"
+
+    def test_search_by_romnom_includes_all_names_and_prefers_clean_region(self):
+        """search_by_romnom includes all_names and picks clean preferred region name."""
+        client = object.__new__(ScreenScraperClient)
+        payload = {
+            "response": {
+                "jeu": {
+                    "id": "100",
+                    "systeme": {"id": "3"},
+                    "noms": [
+                        {"region": "wor", "text": "ZZZ(notgame):Snatcher"},
+                        {"region": "jp", "text": "Snatcher JP"},
+                        {"region": "us", "text": "Snatcher"},
+                    ],
+                }
+            }
+        }
+        with patch.object(client, "_make_request", return_value=payload):
+            result = client.search_by_romnom("snatcher.zip", 3)
+
+        assert result is not None
+        assert result["name"] == "Snatcher"
+        assert "Snatcher" in result["all_names"]
+        assert "Snatcher JP" in result["all_names"]
+
+    def test_get_game_info_uses_region_priority_for_noms_and_dates(self):
+        """noms and dates honor region priority (us/wor/eu over jp)."""
+        client = object.__new__(ScreenScraperClient)
+        payload = {
+            "response": {
+                "jeu": {
+                    "id": "200",
+                    "noms": [
+                        {"region": "jp", "text": "Rockman"},
+                        {"region": "eu", "text": "Mega Man EU"},
+                        {"region": "us", "text": "Mega Man"},
+                    ],
+                    "dates": [
+                        {"region": "jp", "text": "1987-12-17"},
+                        {"region": "us", "text": "1987-12-01"},
+                    ],
+                    "synopsis": [
+                        {"langue": "fr", "text": "Description FR"},
+                        {"langue": "en", "text": "Description EN"},
+                    ],
+                    "developpeur": {"text": "Capcom"},
+                    "editeur": {"text": "Capcom"},
+                    "joueurs": {"text": "1"},
+                    "genres": [],
+                    "medias": [],
+                }
+            }
+        }
+        with patch.object(client, "_make_request", return_value=payload):
+            info = client.get_game_info(200)
+
+        assert info["name"] == "Mega Man"
+        assert info["release_date"] == "1987-12-01"
+        assert info["description"] == "Description EN"
+
+    def test_get_game_info_handles_json_null_fields(self):
+        """JSON null values for nested ScreenScraper fields must not crash."""
+        client = object.__new__(ScreenScraperClient)
+        payload = {
+            "response": {
+                "jeu": {
+                    "id": "300",
+                    "systeme": None,
+                    "noms": [{"region": "us", "text": "Null Fields"}],
+                    "synopsis": None,
+                    "dates": None,
+                    "developpeur": None,
+                    "editeur": None,
+                    "joueurs": None,
+                    "genres": None,
+                    "medias": None,
+                    "note": None,
+                }
+            }
+        }
+        with patch.object(client, "_make_request", return_value=payload):
+            info = client.get_game_info(300)
+
+        assert info["id"] == "300"
+        assert info["name"] == "Null Fields"
+        assert info["developer"] == ""
+        assert info["publisher"] == ""
+        assert info["players"] == ""
+        assert info["genres"] == []
+        assert info["media"] == []
+        assert info["rating"] is None
+
+    def test_make_request_redacts_credentials_from_chained_traceback(self):
+        """Chained urllib3 errors must not leak devpassword/sspassword in tracebacks."""
+        import traceback
+        import requests as req
+
+        env = {
+            "SCREENSCRAPER_USER": "leakuser",
+            "SCREENSCRAPER_PASSWORD": "super-secret-sspass",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("library.metadata.screenscraper.get_pause_until", return_value=None),
+            patch("library.metadata.screenscraper.Setting.get", return_value=None),
+        ):
+            client = ScreenScraperClient()
+
+        def raise_chained(*args, **kwargs):
+            try:
+                raise RuntimeError(
+                    f"MaxRetryError url=/api2/jeuInfos.php?devpassword={client.devpassword}"
+                    "&ssid=leakuser&sspassword=super-secret-sspass"
+                )
+            except RuntimeError as inner:
+                raise req.exceptions.ConnectionError(
+                    f"Connection failed: ?devpassword={client.devpassword}"
+                    "&sspassword=super-secret-sspass"
+                ) from inner
+
+        with (
+            patch("library.metadata.screenscraper.get_pause_until", return_value=None),
+            patch.object(client, "_get", side_effect=raise_chained),
+        ):
+            with pytest.raises(req.exceptions.ConnectionError) as exc_info:
+                client._make_request("jeuInfos", {"gameid": "1"})
+
+        formatted = "".join(
+            traceback.format_exception(
+                type(exc_info.value), exc_info.value, exc_info.value.__traceback__
+            )
+        )
+        assert "super-secret-sspass" not in formatted
+        assert client.devpassword not in formatted
+        assert "[REDACTED]" in formatted
+
+    def test_set_pause_never_downgrades_longer_active_pause(self):
+        """A shorter rate_limit pause must never downgrade an active daily_quota pause."""
+        from library.metadata.screenscraper import get_pause, set_pause
+
+        quota_until = set_pause("daily_quota")
+        returned_until = set_pause("rate_limit")
+
+        assert returned_until == quota_until
+        pause = get_pause()
+        assert pause is not None
+        assert pause.reason == "daily_quota"
+        assert pause.until == quota_until
+
+    def test_validate_credentials_403_and_rate_limited(self):
+        """HTTP 403 returns (False, 'Invalid credentials'); rate limit returns (None, msg)."""
+        import requests as req
+
+        from library.metadata.screenscraper import (
+            ScreenScraperRateLimited,
+            validate_credentials,
+        )
+        from django.utils import timezone
+
+        env = {"SCREENSCRAPER_USER": "u", "SCREENSCRAPER_PASSWORD": "p"}
+        with patch.dict(os.environ, env):
+            with patch.object(
+                ScreenScraperClient,
+                "_make_request",
+                side_effect=req.exceptions.HTTPError("403 Client Error: Forbidden"),
+            ):
+                is_valid, err = validate_credentials()
+            assert is_valid is False
+            assert err == "Invalid credentials"
+
+            with patch.object(
+                ScreenScraperClient,
+                "_make_request",
+                side_effect=ScreenScraperRateLimited(timezone.now()),
+            ):
+                is_valid, err = validate_credentials()
+            assert is_valid is None
+            assert err is not None
+
+    def test_get_game_cache_path_blocks_dot_traversal(self, tmp_path):
+        """Game names '.' and '..' must never escape the system cache directory."""
+        from library.metadata.matcher import _get_game_cache_path
+        from library.models import Game, System
+
+        system = System.objects.create(
+            name="Traversal", slug="traversal", extensions=[".rom"], folder_names=[]
+        )
+        system_dir = (tmp_path / "traversal").resolve()
+        for bad_name in (".", "..", "../escape"):
+            game = Game(name=bad_name, system=system)
+            cache_path = _get_game_cache_path(game, str(tmp_path))
+            assert cache_path.parent.resolve().is_relative_to(system_dir)
+            assert cache_path.parent.resolve() != system_dir
+
+    def test_download_system_icon_ignores_icon_tmp_and_tracks_new_downloads(self, tmp_path):
+        """_download_system_icon ignores icon.tmp and icons_downloaded counts only new files."""
+        from library.metadata.matcher import fetch_system_metadata_for_job
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Icon Test",
+            slug="icon-test",
+            extensions=[".ico"],
+            folder_names=[],
+            screenscraper_ids=[9876],
+        )
+        Game.objects.create(name="Icon Game", system=system)
+
+        sys_dir = tmp_path / "systems" / "icon-test"
+        sys_dir.mkdir(parents=True)
+        (sys_dir / "icon.tmp").write_bytes(b"stale partial")
+
+        mock_client = Mock()
+        mock_client.get_systems_list.return_value = [
+            {
+                "id": 9876,
+                "name": "Icon Test",
+                "release_year": "1999",
+                "icon_url": "https://example.invalid/icon.png",
+            }
+        ]
+
+        def fake_download(url, save_path):
+            with open(save_path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            return ".png"
+
+        mock_client.download_image.side_effect = fake_download
+
+        with patch("library.metadata.matcher.ScreenScraperClient", return_value=mock_client):
+            first = fetch_system_metadata_for_job()
+            second = fetch_system_metadata_for_job()
+
+        assert first["icons_downloaded"] == 1
+        assert (sys_dir / "icon.png").exists()
+        assert second["icons_downloaded"] == 0
+
+    def test_create_wheel_mini_clamps_narrow_width_to_at_least_1(self, tmp_path):
+        """Very tall/narrow images must clamp new_width >= 1 instead of failing resize."""
+        from PIL import Image
+
+        from library.metadata.matcher import create_wheel_mini
+
+        tall = tmp_path / "wheel.png"
+        Image.new("RGBA", (1, 500), color="red").save(tall)
+
+        mini = create_wheel_mini(tall, target_height=48)
+        assert mini is not None
+        with Image.open(mini) as img:
+            assert img.width == 1
+            assert img.height == 48
+
+
+@pytest.mark.django_db
+class TestStage3AMetadataFollowups:
+    """Stage 3A behaviour without a reproducing test from the audit."""
+
+    def test_stored_files_get_normal_permissions(self, tmp_path):
+        """Atomic saves leave 0o666 & ~umask files, readable by NAS shares and the hub."""
+        from PIL import Image
+
+        from library.metadata.matcher import (
+            create_wheel_mini,
+            download_images_for_game,
+            fetch_system_metadata_for_job,
+            save_metadata_cache,
+        )
+        from library.models import Game, Setting, System
+
+        old_umask = os.umask(0o022)
+        try:
+            Setting.set("metadata_image_path", str(tmp_path))
+            system = System.objects.create(
+                name="Perm", slug="perm", extensions=[".rom"], folder_names=[],
+                screenscraper_ids=[4321],
+            )
+            game = Game.objects.create(name="Perm Game", system=system)
+            save_metadata_cache(game, {"id": 1})
+
+            def fake_download(url, save_path):
+                Image.new("RGB", (40, 20)).save(save_path, format="PNG")
+                return ".png"
+
+            client = Mock()
+            client.download_image.side_effect = fake_download
+            client.get_systems_list.return_value = [
+                {"id": 4321, "release_year": "", "icon_url": "https://x.invalid/i"}
+            ]
+            with patch("library.metadata.matcher.ScreenScraperClient", return_value=client):
+                download_images_for_game(game, [{"type": "wheel", "url": "https://x.invalid/w"}])
+                fetch_system_metadata_for_job()
+            wheel = tmp_path / "perm" / "Perm Game" / "wheel.png"
+            create_wheel_mini(wheel)
+        finally:
+            os.umask(old_umask)
+
+        stored = [
+            tmp_path / "perm" / "Perm Game" / "metadata.json",
+            wheel,
+            tmp_path / "perm" / "Perm Game" / "wheel-mini.png",
+            tmp_path / "systems" / "perm" / "icon.png",
+        ]
+        for path in stored:
+            assert path.stat().st_mode & 0o777 == 0o644, path
+        assert not list(tmp_path.rglob("*.tmp"))
+
+    def test_apply_metadata_refreshes_instance_and_caches_merge_target(self, tmp_path):
+        """A merge sends the metadata and metadata.json to the game holding the ID."""
+        from library.metadata.matcher import apply_metadata_to_game
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Merge Apply", slug="merge-apply", extensions=[".rom"], folder_names=[]
+        )
+        target = Game.objects.create(name="Holder", system=system, screenscraper_id=42)
+        dup = Game.objects.create(name="Duplicate", system=system)
+
+        assert apply_metadata_to_game(dup, {"id": "42", "developer": "Dev", "rating": "x"})
+
+        assert not Game.objects.filter(pk=dup.pk).exists()
+        target.refresh_from_db()
+        assert target.developer == "Dev"
+        assert target.rating is None
+        assert (tmp_path / "merge-apply" / "Holder" / "metadata.json").exists()
+        assert not (tmp_path / "merge-apply" / "Duplicate").exists()
+
+    def test_apply_metadata_rename_is_visible_on_the_passed_instance(self, tmp_path):
+        """Callers holding the game see the saved name (rematch reuses it)."""
+        from library.metadata.matcher import apply_metadata_to_game
+        from library.models import Game, Setting, System
+
+        Setting.set("metadata_image_path", str(tmp_path))
+        system = System.objects.create(
+            name="Rename Inst", slug="rename-inst", extensions=[".rom"], folder_names=[]
+        )
+        game = Game.objects.create(name="old name", system=system)
+        metadata = {
+            "id": 5,
+            "_match_type": "romnom",
+            "_screenscraper_name": "New Name (USA)",
+            "release_date": "1991-11",
+            "genres": ["Action / Platform"],
+        }
+
+        assert apply_metadata_to_game(game, metadata)
+        assert game.name == "New Name"
+        assert game.name_source == Game.SOURCE_SCREENSCRAPER
+        assert str(game.release_date) == "1991-11-01"
+        assert [g.name for g in game.genres.all()] == ["Action / Platform"]
+
+    def test_validate_credentials_unreachable_is_unknown_not_invalid(self):
+        """Network failures and odd answers must not mark credentials invalid."""
+        import requests as req
+
+        from library.metadata.screenscraper import validate_credentials
+
+        env = {"SCREENSCRAPER_USER": "u", "SCREENSCRAPER_PASSWORD": "p"}
+        with patch.dict(os.environ, env):
+            with patch.object(
+                ScreenScraperClient,
+                "_make_request",
+                side_effect=req.exceptions.ConnectionError("timed out"),
+            ):
+                assert validate_credentials()[0] is None
+            with patch.object(
+                ScreenScraperClient, "_make_request", return_value={"response": {}}
+            ):
+                assert validate_credentials()[0] is None
+            with patch.object(
+                ScreenScraperClient,
+                "_make_request",
+                return_value={"response": {"ssuser": {"id": "u"}}},
+            ):
+                assert validate_credentials() == (True, None)
+
+    def test_set_pause_upgrades_to_a_longer_pause(self):
+        """A quota pause replaces a shorter rate-limit pause."""
+        from library.metadata.screenscraper import get_pause, set_pause
+
+        short = set_pause("rate_limit")
+        long = set_pause("daily_quota")
+
+        assert long > short
+        pause = get_pause()
+        assert pause is not None and pause.reason == "daily_quota"
+
+    def test_urllib3_request_logs_are_redacted(self, all_logs):
+        """urllib3 logs whole request URLs at DEBUG; credentials must not reach logs."""
+        import logging
+
+        import library.metadata.screenscraper  # noqa: F401  (installs the filter)
+
+        logging.getLogger("urllib3.connectionpool").debug(
+            '%s://%s:%s "%s %s %s" %s %s',
+            "https", "api.screenscraper.fr", 443, "GET",
+            "/api2/jeuInfos.php?devid=d&devpassword=dev-secret&ssid=u&sspassword=user-secret",
+            "HTTP/1.1", 200, None,
+        )
+
+        assert "dev-secret" not in all_logs.text
+        assert "user-secret" not in all_logs.text
+        assert "[REDACTED]" in all_logs.text
+
+
+class TestHttpSession:
+    """The pooled session is per thread and is replaced after idling."""
+
+    def test_each_thread_gets_its_own_session(self):
+        import threading
+
+        from library.lookup.session import http_session
+
+        sessions = []
+        threads = [
+            threading.Thread(target=lambda: sessions.append(http_session()))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert http_session() is http_session()
+        assert len({id(s) for s in sessions} | {id(http_session())}) == 3
+
+    def test_idle_session_is_replaced_and_keeps_no_cookies(self, monkeypatch):
+        import requests as req
+        from requests.cookies import MockRequest, create_cookie
+
+        from library.lookup import session as session_mod
+
+        first = session_mod.http_session()
+        request = req.Request("GET", "https://api.screenscraper.fr/api2/x.php").prepare()
+        cookie = create_cookie("PHPSESSID", "abc", domain="api.screenscraper.fr")
+        assert not first.cookies.get_policy().set_ok(cookie, MockRequest(request))
+        monkeypatch.setattr(session_mod, "MAX_IDLE_SECONDS", -1)
+
+        assert session_mod.http_session() is not first
+
+
+class TestGameNameRegion:
+    """Names: ScreenScraper's own title ("ss") first; dates: region ranking."""
+
+    @staticmethod
+    def client() -> ScreenScraperClient:
+        return object.__new__(ScreenScraperClient)
+
+    def test_screenscraper_title_beats_region_names(self):
+        """Real cached entries: the wor/eu spelling is not ScreenScraper's title."""
+        arduventure = [
+            {"region": "ss", "text": "Arduventure - Trial of the Blade"},
+            {"region": "wor", "text": "Arudventure - Trail of the Blade"},
+        ]
+        gauntlet = [
+            {"region": "eu", "text": "Gauntlet"},
+            {"region": "ss", "text": "Gauntlet (U.S. Gold)"},
+        ]
+        client = self.client()
+        with patch.object(
+            ScreenScraperClient,
+            "_make_request",
+            return_value={"response": {"jeu": {"id": "5", "noms": arduventure}}},
+        ):
+            assert client.search_by_crc("deadbeef", 263)["name"] == (
+                "Arduventure - Trial of the Blade"
+            )
+        with patch.object(
+            ScreenScraperClient,
+            "_make_request",
+            return_value={"response": {"jeux": [{"id": "6", "noms": gauntlet}]}},
+        ):
+            assert client.search_game("Gauntlet", 1)[0]["name"] == "Gauntlet (U.S. Gold)"
+
+    def test_placeholder_screenscraper_title_yields_to_a_clean_name(self):
+        noms = [
+            {"region": "ss", "text": "ZZZ(notgame):Snatcher"},
+            {"region": "jp", "text": "Snatcher JP"},
+            {"region": "us", "text": "Snatcher"},
+        ]
+        with patch.object(
+            ScreenScraperClient,
+            "_make_request",
+            return_value={"response": {"jeu": {"id": "7", "noms": noms}}},
+        ):
+            assert self.client().search_by_romnom("snatcher.zip", 3)["name"] == "Snatcher"
+
+    def test_game_info_name_uses_ss_but_dates_use_regions(self):
+        payload = {
+            "response": {
+                "jeu": {
+                    "id": "8",
+                    "noms": [
+                        {"region": "wor", "text": "Rockman World"},
+                        {"region": "ss", "text": "Mega Man"},
+                    ],
+                    "dates": [
+                        {"region": "ss", "text": "1987-12-17"},
+                        {"region": "us", "text": "1987-12-01"},
+                    ],
+                    "medias": [],
+                }
+            }
+        }
+        with patch.object(ScreenScraperClient, "_make_request", return_value=payload):
+            info = self.client().get_game_info(8)
+
+        assert info["name"] == "Mega Man"
+        assert info["release_date"] == "1987-12-01"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_jobs_merging_the_same_pair_do_not_deadlock(tmp_path):
+    """Two metadata jobs, one per duplicate game, both find the other game.
+
+    Each job used to lock its own row, then merge_games locked the pair in
+    pk order: the job of the higher pk waited for the lower row while the
+    other job held it and waited for the higher one (deadlock). Both rows
+    are now locked in pk order before deciding.
+    """
+    import threading
+
+    from django.db import connection
+
+    from library.metadata import matcher
+    from library.models import Game, Setting, System
+
+    Setting.set("metadata_image_path", str(tmp_path))
+    system = System.objects.create(
+        name="Deadlock Test", slug="deadlock-test", extensions=[".rom"], folder_names=[]
+    )
+    low = Game.objects.create(name="Duplicate A", system=system, screenscraper_id=4321)
+    high = Game.objects.create(name="Duplicate B", system=system, screenscraper_id=4321)
+
+    both_deciding = threading.Barrier(2, timeout=2)
+    real_merge = matcher.merge_games
+
+    def merge_when_both_decided(canonical, duplicate):
+        try:
+            both_deciding.wait()
+        except threading.BrokenBarrierError:
+            pass  # the other job waits for our locks: nothing to line up with
+        return real_merge(canonical, duplicate)
+
+    errors: list[Exception] = []
+
+    def job(pk: int) -> None:
+        try:
+            matcher.apply_metadata_to_game(
+                Game.objects.get(pk=pk), {"id": 4321, "description": "Merged"}
+            )
+        except Exception as exc:  # noqa: BLE001 - the test reports it
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    with patch.object(matcher, "merge_games", side_effect=merge_when_both_decided):
+        threads = [threading.Thread(target=job, args=(pk,)) for pk in (high.pk, low.pk)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+    assert errors == []
+    survivors = Game.objects.filter(screenscraper_id=4321)
+    assert survivors.count() == 1
+    assert survivors.get().description == "Merged"
+
+
+@pytest.mark.parametrize(
+    "error, message",
+    [
+        ("Timeout", "ScreenScraper could not be reached"),
+        ("ConnectionError", "ScreenScraper could not be reached"),
+        ("HTTPError", "ScreenScraper could not check the credentials (HTTP 503)"),
+    ],
+)
+def test_validate_credentials_unanswered_messages_quote_no_request(error, message):
+    """The request URL carries the credentials: messages never quote it."""
+    import requests as req
+
+    from library.metadata.screenscraper import validate_credentials
+
+    exc = getattr(req.exceptions, error)(
+        "503 Server Error: for url: https://api.screenscraper.fr/api2/"
+        "ssuserInfos.php?ssid=[REDACTED]&sspassword=[REDACTED]"
+    )
+    env = {"SCREENSCRAPER_USER": "u", "SCREENSCRAPER_PASSWORD": "p"}
+    with (
+        patch.dict(os.environ, env),
+        patch("library.metadata.screenscraper.Setting.get", return_value=None),
+        patch.object(ScreenScraperClient, "_make_request", side_effect=exc),
+    ):
+        assert validate_credentials() == (None, message)

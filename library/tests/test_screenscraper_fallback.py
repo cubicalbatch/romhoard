@@ -52,7 +52,7 @@ class TestScreenScraperFallback:
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
 
             def side_effect(url, **kwargs):
                 if "jeuInfos" in url:
@@ -91,7 +91,7 @@ class TestScreenScraperFallback:
         """Test that exception is raised if fallback params are missing."""
         game_id = "2147"
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_get.side_effect = requests.exceptions.ReadTimeout("Mocked timeout")
 
             # Should raise ReadTimeout because we didn't provide name/system
@@ -133,7 +133,7 @@ class TestScreenScraperSuccessPath:
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = mock_jeuinfos_response
@@ -168,7 +168,7 @@ class TestScreenScraperSuccessPath:
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = mock_jeuinfos_response
@@ -200,7 +200,7 @@ class TestScreenScraperSuccessPath:
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = mock_response
@@ -252,7 +252,7 @@ class TestScreenScraperConnectionErrors:
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
 
             def side_effect(url, **kwargs):
                 if "jeuInfos" in url:
@@ -277,7 +277,7 @@ class TestScreenScraperConnectionErrors:
         """Test connection error raises when no fallback params."""
         game_id = "2147"
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_get.side_effect = requests.exceptions.ConnectionError(
                 "Connection refused"
             )
@@ -314,7 +314,7 @@ class TestScreenScraperEmptyResponses:
         # jeuInfos times out, fallback search returns empty (no matching game ID)
         mock_search_response = {"response": {"jeux": []}}
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
 
             def side_effect(url, **kwargs):
                 if "jeuInfos" in url:
@@ -338,7 +338,7 @@ class TestScreenScraperEmptyResponses:
 
         mock_response = {"unexpected": "structure"}
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = mock_response

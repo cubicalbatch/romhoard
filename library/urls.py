@@ -116,11 +116,6 @@ urlpatterns = [
         name="delete_game",
     ),
     path(
-        "games/<int:pk>/rename/",
-        views.rename_game,
-        name="rename_game",
-    ),
-    path(
         "games/<int:pk>/edit/",
         views.edit_game,
         name="edit_game",
@@ -134,11 +129,6 @@ urlpatterns = [
         "games/<int:pk>/merge/",
         views.merge_game,
         name="merge_game",
-    ),
-    path(
-        "games/<int:pk>/delete-image/",
-        views.delete_game_image,
-        name="delete_game_image",
     ),
     path(
         "settings/systems/fetch/",
@@ -175,6 +165,7 @@ urlpatterns = [
     path(
         "upload/<int:job_id>/finalize/", views.finalize_upload, name="finalize_upload"
     ),
+    path("upload/<int:job_id>/cancel/", views.cancel_upload, name="cancel_upload"),
     path("upload/<int:job_id>/status/", views.upload_status, name="upload_status"),
     path(
         "upload/<int:job_id>/resolve/",

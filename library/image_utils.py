@@ -112,9 +112,46 @@ def get_game_images_dir(game: "Game") -> Path:
     Returns:
         Path to the game's images directory
     """
-    images_dir = _get_images_dir() / "games" / game.system.slug / str(game.pk)
+    images_dir = get_image_storage_path() / "games" / game.system.slug / str(game.pk)
     images_dir.mkdir(parents=True, exist_ok=True)
     return images_dir
+
+
+def _resolve_image_format(format_or_ext: str) -> tuple[str, str]:
+    """Resolve an extension or Pillow format name to ``(PIL_FORMAT, extension)``."""
+    normalized = format_or_ext.strip().lstrip(".").lower()
+    if normalized in ("jpg", "jpeg"):
+        return "JPEG", ".jpg"
+    if normalized == "webp":
+        return "WEBP", ".webp"
+    return "PNG", ".png"
+
+
+def _convert_image_for_format(img: Image.Image, output_format: str) -> Image.Image:
+    """Convert an image to a Pillow mode compatible with ``output_format``.
+
+    JPEG output composites alpha-bearing modes (``RGBA``, ``LA``, ``PA``, and
+    palette ``P`` with transparency) onto a white RGB background and converts
+    other non-RGB modes (such as ``CMYK`` or ``L``) to ``RGB``.
+    """
+    fmt = output_format.upper()
+    has_palette_transparency = img.mode == "P" and "transparency" in img.info
+
+    if fmt == "JPEG":
+        if img.mode in ("RGBA", "LA", "PA") or has_palette_transparency:
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            return background
+        if img.mode != "RGB":
+            return img.convert("RGB")
+        return img
+
+    if img.mode in ("LA", "PA") or has_palette_transparency:
+        return img.convert("RGBA")
+    if img.mode not in ("RGB", "RGBA", "L"):
+        return img.convert("RGB")
+    return img
 
 
 def save_uploaded_image(
@@ -152,10 +189,14 @@ def save_uploaded_image(
             COVER_MAX_HEIGHT if image_type == "cover" else SCREENSHOT_MAX_HEIGHT
         )
 
-    # Generate unique filename
-    ext = Path(uploaded_file.name).suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+    # Save with an extension matching the actual encoded format.
+    raw_ext = Path(uploaded_file.name or "").suffix.lower()
+    if raw_ext in (".jpg", ".jpeg"):
+        ext = raw_ext
+        output_format = "JPEG"
+    else:
         ext = ".png"
+        output_format = "PNG"
     unique_name = f"{image_type}_{uuid.uuid4().hex[:8]}{ext}"
 
     # Get save directory
@@ -165,20 +206,14 @@ def save_uploaded_image(
     try:
         # Process and save image
         with Image.open(uploaded_file) as img:
-            # Convert to RGB if needed (for JPEG output)
-            if img.mode == "RGBA" and ext in (".jpg", ".jpeg"):
-                background = Image.new("RGB", img.size, (255, 255, 255))
-                background.paste(img, mask=img.split()[3])
-                img = background
-            elif img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGB")
+            img = _convert_image_for_format(img, output_format)
 
             # Resize if needed (maintain aspect ratio)
             original_width, original_height = img.size
             if original_width > max_width or original_height > max_height:
                 ratio = min(max_width / original_width, max_height / original_height)
-                new_width = int(original_width * ratio)
-                new_height = int(original_height * ratio)
+                new_width = max(1, int(original_width * ratio))
+                new_height = max(1, int(original_height * ratio))
                 img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
                 logger.debug(
                     f"Resized uploaded image from {original_width}x{original_height} "
@@ -186,7 +221,7 @@ def save_uploaded_image(
                 )
 
             # Save to disk
-            if ext in (".jpg", ".jpeg"):
+            if output_format == "JPEG":
                 img.save(save_path, format="JPEG", quality=90)
             else:
                 img.save(save_path, format="PNG")
@@ -215,32 +250,6 @@ def save_uploaded_image(
             save_path.unlink()
         logger.error(f"Failed to save uploaded image: {e}")
         raise ValueError(f"Failed to process image: {e}") from e
-
-
-def delete_game_image(game_image: "GameImage", delete_file: bool = True) -> bool:
-    """Delete a GameImage and optionally its file.
-
-    Args:
-        game_image: GameImage instance to delete
-        delete_file: Whether to delete the file from disk
-
-    Returns:
-        True if successful
-    """
-    file_path = Path(game_image.file_path)
-
-    # Delete the database record first
-    game_image.delete()
-
-    # Delete file if requested and it exists
-    if delete_file and file_path.exists():
-        try:
-            file_path.unlink()
-            logger.info(f"Deleted image file: {file_path}")
-        except Exception as e:
-            logger.warning(f"Failed to delete image file {file_path}: {e}")
-
-    return True
 
 
 def get_game_image(game: "Game", image_type: str = "cover") -> "GameImage | None":
@@ -291,15 +300,16 @@ def resize_image_to_width(
         IOError: If image processing fails
     """
     output = io.BytesIO()
+    target_format = output_format.upper()
 
     with Image.open(source_path) as img:
         original_width = img.width
         original_height = img.height
 
-        if max_width and img.width > max_width:
+        if max_width and max_width > 0 and img.width > max_width:
             # Calculate new height maintaining aspect ratio
             ratio = max_width / img.width
-            new_height = int(img.height * ratio)
+            new_height = max(1, int(img.height * ratio))
 
             # Resize with high-quality resampling
             img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
@@ -308,16 +318,11 @@ def resize_image_to_width(
                 f"to {max_width}x{new_height}"
             )
 
-        # Convert RGBA to RGB for JPEG output
-        if output_format.upper() == "JPEG" and img.mode == "RGBA":
-            # Create white background
-            background = Image.new("RGB", img.size, (255, 255, 255))
-            background.paste(img, mask=img.split()[3])  # Use alpha as mask
-            img = background
+        img = _convert_image_for_format(img, target_format)
 
         # Save to BytesIO
-        save_kwargs = {"quality": 95} if output_format.upper() == "JPEG" else {}
-        img.save(output, format=output_format, **save_kwargs)
+        save_kwargs = {"quality": 95} if target_format == "JPEG" else {}
+        img.save(output, format=target_format, **save_kwargs)
 
     output.seek(0)
     return output
@@ -327,6 +332,7 @@ def prepare_image_for_device(
     game: "Game",
     image_type: str,
     max_width: int | None,
+    output_format: str | None = None,
 ) -> tuple[io.BytesIO, str] | None:
     """Prepare a game image for device transfer.
 
@@ -337,9 +343,11 @@ def prepare_image_for_device(
         game: Game instance
         image_type: Preferred image type ("cover", "screenshot")
         max_width: Maximum width for resize (None = no resize)
+        output_format: Optional target format or file extension (e.g. "PNG",
+            "JPEG", ".png", ".jpg"). Defaults to matching the source file.
 
     Returns:
-        Tuple of (image_data BytesIO, original_extension) or None if no image
+        Tuple of (image_data BytesIO, extension) or None if no image
     """
     image = get_game_image(game, image_type)
     if not image:
@@ -350,22 +358,27 @@ def prepare_image_for_device(
         logger.warning(f"Image file not found: {source_path}")
         return None
 
-    # Determine output format from source
-    ext = Path(source_path).suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        output_format = "JPEG"
+    # Determine output format from explicit override or source extension
+    if output_format:
+        pil_format, ext = _resolve_image_format(output_format)
     else:
-        output_format = "PNG"
+        source_ext = Path(source_path).suffix.lower()
+        if source_ext in (".jpg", ".jpeg"):
+            pil_format = "JPEG"
+            ext = source_ext
+        else:
+            pil_format = "PNG"
+            ext = ".png"
 
     try:
-        image_data = resize_image_to_width(source_path, max_width, output_format)
-        return (image_data, ext if ext else ".png")
+        image_data = resize_image_to_width(source_path, max_width, pil_format)
+        return (image_data, ext)
     except Exception as e:
         logger.error(f"Failed to process image {source_path}: {e}")
         return None
 
 
-def humanize_bytes(size_bytes: int) -> str:
+def humanize_bytes(size_bytes: int | float) -> str:
     """Convert bytes to human-readable string.
 
     Args:
@@ -374,11 +387,12 @@ def humanize_bytes(size_bytes: int) -> str:
     Returns:
         Human-readable string like "1.5 GB"
     """
+    size: float = float(size_bytes)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(size_bytes) < 1024:
-            return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.1f} PB"
+        if abs(size) < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} PB"
 
 
 def get_downloaded_images_stats(old_base=None, new_base=None) -> dict:
@@ -457,11 +471,16 @@ def move_downloaded_image(
         return None, str(e)
 
 
-def delete_downloaded_image(file_path: str | Path) -> str | None:
+def delete_downloaded_image(
+    file_path: str | Path,
+    stop_at: Path | None = None,
+) -> str | None:
     """Delete a downloaded image file from disk.
 
     Args:
         file_path: Path to the image file
+        stop_at: Directory boundary that empty-directory cleanup will not
+            remove or cross (defaults to the configured image storage path)
 
     Returns:
         None on success, error message on failure
@@ -475,23 +494,36 @@ def delete_downloaded_image(file_path: str | Path) -> str | None:
         file_path.unlink()
         logger.debug(f"Deleted image: {file_path}")
 
-        # Try to remove empty parent directories up to a point
-        _cleanup_empty_dirs(file_path.parent)
+        boundary = stop_at if stop_at is not None else get_image_storage_path()
+        _cleanup_empty_dirs(file_path.parent, stop_at=boundary)
 
         return None
     except Exception as e:
         return str(e)
 
 
-def _cleanup_empty_dirs(directory: Path, max_depth: int = 3) -> None:
-    """Remove empty directories up the tree.
+def _cleanup_empty_dirs(
+    directory: Path,
+    max_depth: int = 3,
+    stop_at: Path | None = None,
+) -> None:
+    """Remove empty directories up the tree without crossing ``stop_at``.
 
     Args:
         directory: Starting directory
         max_depth: Maximum number of parent levels to clean
+        stop_at: Optional boundary directory; neither ``stop_at`` itself nor
+            any directory outside/above it will ever be removed.
     """
-    current = directory
+    current = directory.resolve()
+    stop_root = stop_at.resolve() if stop_at is not None else None
     for _ in range(max_depth):
+        if stop_root is not None and (
+            current == stop_root or not current.is_relative_to(stop_root)
+        ):
+            break
+        if current == current.parent:
+            break
         if not current.exists():
             current = current.parent
             continue

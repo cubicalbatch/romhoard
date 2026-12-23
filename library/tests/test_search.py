@@ -126,3 +126,139 @@ class GlobalSearchTests(TestCase):
         self.assertEqual(response.status_code, 200)
         matched_systems = list(response.context["matched_systems"])
         self.assertIn(self.nes, matched_systems)
+
+
+# --- Full-page search, shared predicates and query counts -----------------
+
+import pytest  # noqa: E402
+from django.db import connection  # noqa: E402
+from django.test.utils import CaptureQueriesContext  # noqa: E402
+
+from library.models import GameImage, Genre  # noqa: E402
+
+HTMX = {"HTTP_HX_REQUEST": "true"}
+
+
+@pytest.fixture
+def library(db):
+    """A system whose games have genres (with parents), images and ratings."""
+    system = System.objects.create(
+        name="Search Test", slug="search-test", extensions=[], folder_names=[]
+    )
+    parent = Genre.objects.create(name="Shooter", slug="shooter")
+    child = Genre.objects.create(name="Shooter / Vertical", slug="vertical", parent=parent)
+    return {"system": system, "genre": child}
+
+
+def add_games(library, count: int, start: int = 0, rating: int | None = 50) -> None:
+    for i in range(start, start + count):
+        game = Game.objects.create(name=f"Game {i:02d}", system=library["system"], rating=rating)
+        game.genres.add(library["genre"])
+        ROM.objects.create(
+            rom_set=ROMSet.objects.create(game=game),
+            file_path=f"/roms/{i}.bin",
+            file_name=f"{i}.bin",
+            file_size=1,
+        )
+        for image_type in ("cover", "wheel_mini"):
+            GameImage.objects.create(
+                game=game,
+                file_path=f"/images/{i}-{image_type}.png",
+                file_name=f"{i}-{image_type}.png",
+                image_type=image_type,
+            )
+
+
+def top_template(response) -> str:
+    return response.templates[0].name
+
+
+class TestFullPageSearch:
+    """Reloading or opening a /search/ URL shows the whole page."""
+
+    def test_search_url_renders_full_page(self, client, library):
+        add_games(library, 1)
+
+        response = client.get(reverse("library:global_search"), {"q": "game"})
+
+        assert top_template(response) == "library/system_list.html"
+        assert response.context["is_search_results"] is True
+        assert [g.name for _, games in response.context["matched_games_by_system"] for g in games] == ["Game 00"]
+
+    def test_htmx_search_renders_results_only(self, client, library):
+        add_games(library, 1)
+
+        response = client.get(reverse("library:global_search"), {"q": "game"}, **HTMX)
+
+        assert top_template(response) == "library/_global_search_results.html"
+
+    def test_empty_search_url_renders_the_library(self, client, library):
+        add_games(library, 2)
+
+        response = client.get(reverse("library:global_search"))
+
+        assert top_template(response) == "library/system_list.html"
+        assert response.context["total_games"] == 2
+        assert list(response.context["systems"]) == [library["system"]]
+
+
+class TestSearchPredicates:
+    def test_game_search_matches_genre_names(self, client, library):
+        """Every search box finds games by name or by genre."""
+        add_games(library, 1)
+
+        response = client.get(
+            reverse("library:game_search", args=["search-test"]), {"q": "vertical"}
+        )
+
+        assert [g.name for g in response.context["games"]] == ["Game 00"]
+
+    def test_invalid_rating_is_no_filter(self, client, library):
+        add_games(library, 1)
+        params = {"rating_op": "gte", "rating_min": "abc"}
+
+        global_response = client.get(reverse("library:global_search"), params, **HTMX)
+        game_response = client.get(
+            reverse("library:game_search", args=["search-test"]), params
+        )
+
+        assert top_template(global_response) == "library/_system_grid.html"
+        assert game_response.context["search_mode"] is False
+
+    @pytest.mark.parametrize("order", ["asc", "desc"])
+    def test_rating_sort_breaks_ties_by_name(self, client, library, order):
+        for name in ("Bravo", "Alpha", "Charlie"):
+            game = Game.objects.create(name=name, system=library["system"], rating=70)
+            ROMSet.objects.create(game=game)
+
+        response = client.get(
+            reverse("library:game_list", args=["search-test"]),
+            {"sort": "rating", "order": order},
+        )
+
+        assert [g.name for g in response.context["games"]] == ["Alpha", "Bravo", "Charlie"]
+
+
+@pytest.mark.parametrize(
+    "url_name, args, params",
+    [
+        ("game_list", ["search-test"], {}),
+        ("game_search", ["search-test"], {"q": "game"}),
+        ("game_search", ["search-test"], {}),
+        ("global_search", [], {"q": "game"}),
+        ("global_search", [], {"genre": "vertical"}),
+    ],
+)
+def test_query_count_does_not_grow_with_games(client, library, url_name, args, params):
+    url = reverse(f"library:{url_name}", args=args)
+
+    def queries() -> int:
+        with CaptureQueriesContext(connection) as captured:
+            response = client.get(url, params, **HTMX)
+        assert response.status_code == 200
+        return len(captured)
+
+    add_games(library, 2)
+    few = queries()
+    add_games(library, 8, start=2)
+    assert queries() == few

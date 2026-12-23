@@ -1,8 +1,11 @@
-{# Rating filter with operator and value inputs #}
+{# Rating filter with operator and value inputs. Also used by the Collection Hub: #}
+{# it relies only on $store.searchFilters.ratingOp/ratingMin/ratingMax and search(). #}
+{# search() leaves an incomplete rating (no minimum, or a range without maximum) out. #}
 <div class="flex gap-2">
     {# Operator select #}
     <select x-model="$store.searchFilters.ratingOp"
             @change="if ($store.searchFilters.ratingMin) $store.searchFilters.search()"
+            aria-label="Rating comparison"
             class="retro-input py-1 px-2 text-base w-20">
         <option value="">Any</option>
         <option value="gte">&ge;</option>
@@ -14,7 +17,8 @@
     {# Min value input #}
     <input type="number"
            x-model="$store.searchFilters.ratingMin"
-           @change="if ($store.searchFilters.ratingOp && $store.searchFilters.ratingMin) $store.searchFilters.search()"
+           @change="if ($store.searchFilters.ratingOp) $store.searchFilters.search()"
+           aria-label="Minimum rating"
            :disabled="!$store.searchFilters.ratingOp"
            min="0"
            max="100"
@@ -28,7 +32,8 @@
             <span class="text-base">to</span>
             <input type="number"
                    x-model="$store.searchFilters.ratingMax"
-                   @change="if ($store.searchFilters.ratingMin && $store.searchFilters.ratingMax) $store.searchFilters.search()"
+                   @change="if ($store.searchFilters.ratingMin) $store.searchFilters.search()"
+                   aria-label="Maximum rating"
                    min="0"
                    max="100"
                    placeholder="100"

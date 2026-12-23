@@ -1,13 +1,15 @@
 """FTP/SFTP send views."""
 
-import json
-
+from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_POST
 
-from ..queues import enqueue_job
 from ..models import Game, ROM, SendJob, System
+from ..queues import PRIORITY_CRITICAL, enqueue_job
+from ..send import SendRequestError, get_send_files, prepare_send_device
+from ..tasks import run_send_upload
+from ._common import json_error, parse_ids, parse_json_object
 
 
 @require_POST
@@ -20,81 +22,60 @@ def start_send(request, slug):
         "device_id": 123,
         "transfer_type": "sftp", "transfer_host": "...", ...
     }
-    Returns: { "job_id": 123 }
+    Returns: { "job_id": 123 }, or { "error": "..." } with a 4xx status
     """
-    from ..queues import PRIORITY_CRITICAL
-    from ..send import SendRequestError, get_send_files, prepare_send_device
-    from ..tasks import run_send_upload
-
     try:
-        data = json.loads(request.body)
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
-
-    try:
+        data = parse_json_object(request)
+        game_ids = parse_ids(data.get("game_ids", []), "game IDs")
+        rom_ids = parse_ids(data.get("rom_ids", []), "ROM IDs")
         device = prepare_send_device(data)
-    except SendRequestError as e:
-        return JsonResponse({"error": str(e)}, status=400)
-
-    game_ids = data.get("game_ids", [])
-    rom_ids = data.get("rom_ids", [])
+    except (ValueError, SendRequestError) as e:
+        return json_error(str(e))
 
     system = get_object_or_404(System, slug=slug)
 
-    # Calculate games and ROMs to send
+    # Only ROMs and games of this system
     if rom_ids:
-        # Validate ROMs exist and belong to the system
-        valid_roms = list(
-            ROM.objects.filter(pk__in=rom_ids, rom_set__game__system=system)
+        roms = list(
+            ROM.objects.filter(
+                pk__in=rom_ids, rom_set__game__system=system
+            ).select_related("rom_set__game__system")
         )
-        if not valid_roms:
-            return JsonResponse({"error": "No valid ROMs selected"}, status=400)
-        valid_games = None
+        if not roms:
+            return json_error("No valid ROMs selected")
+        games = None
     else:
-        # Validate games exist and belong to the system
-        valid_games = list(Game.objects.filter(pk__in=game_ids, system=system))
-        if not valid_games:
-            return JsonResponse({"error": "No valid games selected"}, status=400)
-        valid_roms = None
-
-    # Use the utility to collect all files (ROMs + optionally images) to count total
-    all_send_items = get_send_files(
-        games=valid_games,
-        roms=valid_roms,
-        include_images=device.include_images,
-        device=device,
-    )
-
-    files_total = len(all_send_items)
-    if device.include_images:
-        # Each item in all_send_items is (game, rom, image_path)
-        # We count the ROM itself, and if image_path is set, we count the image too
-        files_total = len(all_send_items) + sum(
-            1 for g, r, img in all_send_items if img
+        games = list(
+            Game.objects.filter(pk__in=game_ids, system=system)
+            .select_related("system", "default_rom_set")
+            .prefetch_related("default_rom_set__roms")
         )
+        if not games:
+            return json_error("No valid games selected")
+        roms = None
 
+    # Each item is (game, rom, image_path); an image path is one more file
+    send_items = get_send_files(
+        games=games, roms=roms, include_images=device.include_images, device=device
+    )
+    files_total = len(send_items) + sum(1 for _, _, image in send_items if image)
     if files_total == 0:
-        return JsonResponse({"error": "No ROM files to upload"}, status=400)
+        return json_error("No ROM files to upload")
 
-    # Prepare IDs for the job
-    job_game_ids = [g.pk for g in valid_games] if valid_games else []
-    job_rom_ids = [r.pk for r in valid_roms] if valid_roms else []
-
-    # Create job
-    job = SendJob.objects.create(
-        game_ids=job_game_ids,
-        rom_ids=job_rom_ids,
-        device=device,
-        files_total=files_total,
-        task_id=None,
-    )
-
-    # Enqueue with high priority (user is waiting)
-    enqueue_job(
-        job,
-        run_send_upload.configure(priority=PRIORITY_CRITICAL),
-        send_job_id=job.pk,
-    )
+    with transaction.atomic():
+        job = SendJob.objects.create(
+            game_ids=[game.pk for game in games or []],
+            rom_ids=[rom.pk for rom in roms or []],
+            device=device,
+            files_total=files_total,
+            task_id=None,
+        )
+        # Highest priority: the user is waiting
+        enqueue_job(
+            job,
+            run_send_upload.configure(priority=PRIORITY_CRITICAL),
+            send_job_id=job.pk,
+        )
 
     return JsonResponse({"job_id": job.pk})
 

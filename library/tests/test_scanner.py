@@ -1,8 +1,11 @@
 """Integration tests for ROM scanner using fixture files."""
 
+import re
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from django.test import TestCase
 
 from library.models import ROM, Game, System, ROMSet, GameImage
@@ -1688,17 +1691,13 @@ class TestMissingScanPath(TestCase):
         self.assertEqual(result["errors"], [f"Directory not found: {self.missing}"])
 
     def test_scan_command_reports_missing_path(self):
-        """`manage.py scan` on a missing path prints the error instead of crashing."""
+        """`manage.py scan` on a missing path fails with a command error."""
         from io import StringIO
 
-        from django.core.management import call_command
+        from django.core.management import CommandError, call_command
 
-        out = StringIO()
-        call_command("scan", str(self.missing), stdout=out)
-
-        output = out.getvalue()
-        self.assertIn("Deleted: 0", output)
-        self.assertIn(f"Directory not found: {self.missing}", output)
+        with self.assertRaisesMessage(CommandError, str(self.missing)):
+            call_command("scan", str(self.missing), stdout=StringIO())
 
 
 class TestArchiveAsRomContentGate(TestCase):
@@ -1763,3 +1762,540 @@ class TestArchiveAsRomContentGate(TestCase):
         result = scan_directory(str(self.rom_library), fetch_metadata=False)
 
         self.assertEqual(result["added"], 1)
+
+
+class TestScannerBugFixes(TestCase):
+    """Regression tests for Stage 2A scanner bug fixes."""
+
+    def setUp(self):
+        import tempfile
+
+        sync_systems()
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.rom_library = self.temp_dir / "roms"
+        self.rom_library.mkdir(parents=True)
+        ROM.objects.all().delete()
+        Game.objects.all().delete()
+        ROMSet.objects.all().delete()
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_bios_inside_archive_is_skipped(self):
+        """BIOS files inside archives must be skipped just like loose BIOS files."""
+        import zipfile
+
+        archive = self.rom_library / "GBA" / "pack.zip"
+        archive.parent.mkdir(parents=True)
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("[BIOS] Game Boy Advance (World).gba", b"bios")
+            zf.writestr("gba_bios.gba", b"bios")
+            zf.writestr("bios/internal.gba", b"bios")
+            zf.writestr("Advance Wars (USA).gba", b"rom")
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(list(Game.objects.values_list("name", flat=True)), ["Advance Wars"])
+
+    def test_archive_with_same_title_different_systems_expands(self):
+        """Archive with Aladdin.sfc + Aladdin.gen must import BOTH systems, not drop one."""
+        import zipfile
+
+        archive = self.rom_library / "Mixed" / "Aladdin.zip"
+        archive.parent.mkdir(parents=True)
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("Aladdin.sfc", b"snes rom")
+            zf.writestr("Aladdin.gen", b"genesis rom")
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["added"], 2)
+        systems = set(ROM.objects.values_list("rom_set__game__system__slug", flat=True))
+        self.assertEqual(systems, {"snes", "genesis"})
+
+    def test_goodmerge_archive_with_multiple_regions_expands(self):
+        """GoodMerge archive with USA + Europe variants must import both ROMs."""
+        import zipfile
+
+        archive = self.rom_library / "SNES" / "Super Mario World.zip"
+        archive.parent.mkdir(parents=True)
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("Super Mario World (USA).sfc", b"usa rom")
+            zf.writestr("Super Mario World (Europe).sfc", b"eur rom")
+
+        result = scan_directory(str(self.rom_library), fetch_metadata=False)
+
+        self.assertEqual(result["added"], 2)
+        regions = set(ROM.objects.values_list("rom_set__region", flat=True))
+        self.assertEqual(regions, {"USA", "Europe"})
+
+    def test_delete_rom_and_orphans_recalculates_default_romset(self):
+        """Deleting a game's default ROMSet must recalculate default_rom_set to a surviving one."""
+        from library.scanner import delete_rom_and_orphans
+
+        gba = System.objects.get(slug="gba")
+        game = Game.objects.create(name="Mario", system=gba)
+        rs_usa = ROMSet.objects.create(game=game, region="USA", source_path="/usa")
+        rom_usa = ROM.objects.create(
+            rom_set=rs_usa,
+            file_path="/usa/mario.gba",
+            file_name="mario.gba",
+            file_size=100,
+        )
+        rs_eu = ROMSet.objects.create(game=game, region="Europe", source_path="/eu")
+        ROM.objects.create(
+            rom_set=rs_eu,
+            file_path="/eu/mario.gba",
+            file_name="mario.gba",
+            file_size=100,
+        )
+        game.default_rom_set = rs_usa
+        game.save(update_fields=["default_rom_set"])
+
+        deleted_sets, deleted_games = delete_rom_and_orphans(rom_usa)
+
+        self.assertEqual((deleted_sets, deleted_games), (1, 0))
+        game.refresh_from_db()
+        self.assertEqual(game.default_rom_set_id, rs_eu.pk)
+
+    def test_filter_rom_files_in_archive_case_insensitive_and_skips_non_rom(self):
+        """filter_rom_files_in_archive must match extensions case-insensitively and skip non-ROMs."""
+        from library import archive as archive_utils
+
+        custom_sys = System.objects.create(
+            name="Upper Ext System",
+            slug="upper-ext-test",
+            extensions=[".GBA", ".txt"],
+            exclusive_extensions=[],
+            folder_names=["UpperExtTest"],
+        )
+        contents = [
+            archive_utils.ArchiveInfo("game.gba", 1000),
+            archive_utils.ArchiveInfo("GAME2.GBA", 1000),
+            archive_utils.ArchiveInfo("readme.txt", 100),
+            archive_utils.ArchiveInfo("inner.zip", 500),
+        ]
+
+        filtered = filter_rom_files_in_archive(contents, custom_sys)
+        self.assertEqual([item.name for item in filtered], ["game.gba", "GAME2.GBA"])
+
+    def test_detect_system_details_uses_equality_not_identity(self):
+        """detect_system_details must compare systems with ==, not identity (is)."""
+        genesis_a = System.objects.get(slug="genesis")
+        genesis_b = System.objects.get(slug="genesis")
+        self.assertIsNot(genesis_a, genesis_b)
+
+        system, reason = detect_system_details(
+            "/roms/Genesis/Sonic.zip",
+            [genesis_a],
+            {".md": genesis_b},
+            internal_path="Sonic.md",
+        )
+        self.assertEqual(system, genesis_b)
+        self.assertEqual(reason, "exclusive_extension")
+
+        gba_a = System.objects.get(slug="gba")
+        gba_b = System.objects.get(slug="gba")
+        self.assertIsNot(gba_a, gba_b)
+        system2, reason2 = detect_system_details(
+            "/roms/GBA/Mario.gba",
+            [gba_a],
+            {".gba": gba_b},
+        )
+        self.assertEqual(system2, gba_a)
+        self.assertEqual(reason2, "exclusive_extension")
+
+    def test_create_archived_rom_zero_size_does_not_reopen_archive(self):
+        """create_archived_rom must not call compute_archived_file_crc32 when file_size == 0."""
+        from library.scanner import create_archived_rom
+
+        gba = System.objects.get(slug="gba")
+        with patch("library.scanner.archive_utils.compute_archived_file_crc32") as mock_crc:
+            result = create_archived_rom(
+                archive_path="/roms/gba/empty.7z",
+                path_in_archive="Empty.gba",
+                file_size=0,
+                system=gba,
+                seen_paths=set(),
+                crc32="",
+            )
+
+        self.assertEqual(result["added"], 1)
+        mock_crc.assert_not_called()
+
+
+# -----------------------------------------------------------------------------
+# Upgrade from SCANNER_RULES_VERSION 1: every existing library is rescanned
+# automatically, and a ROM the new rules no longer find is deleted together
+# with its game, metadata and collection entries.
+# -----------------------------------------------------------------------------
+
+
+def _v1_is_bios_file(filename: str, file_path: str) -> bool:
+    """Version 1 BIOS rule: a name starting with "bios" or "[BIOS]"."""
+    if re.match(r"bios(?![a-z])|\[bios\]", filename, re.IGNORECASE):
+        return True
+    return any(part.lower() == "bios" for part in Path(file_path).parts)
+
+
+def _v1_plan_archive(archive_path, contents, systems_cache, exclusive_map):
+    """Version 1 archive rule: no BIOS check, expand only on game names."""
+    from library import archive as archive_utils
+    from library.parser import parse_rom_filename
+    from library.scanner import ArchiveMember, ArchivePlan
+
+    members = [
+        ArchiveMember(item, None, "nested_archive")
+        if archive_utils.is_nested_archive(item.name)
+        else ArchiveMember(
+            item,
+            *detect_system_details(
+                archive_path, systems_cache, exclusive_map, item.name
+            ),
+        )
+        for item in contents
+    ]
+    roms = [member for member in members if member.system]
+    names = {
+        parse_rom_filename(Path(m.item.name).name)["name"].lower().strip()
+        for m in roms
+    }
+    expanded = len(names) > 1
+    return ArchivePlan(members, roms if expanded else roms[:1], expanded)
+
+
+UPGRADE_TREE: dict[str, tuple[str, ...]] = {
+    # Only an exclusive claim classifies these outside a matching folder
+    "Commodore - 64 (D81)/Ultima V.d81": (),
+    "misc/Omega Race.20": (),
+    "C64/Paradroid.d64": (),
+    "famicom/Kung Fu.nes": (),
+    "Vircon32/Demo.V32": (),
+    "BIOS-free/Streets of Rage.md": (),
+    # Tags that mention a BIOS describe games
+    "PS1/Some Game (USA) (No BIOS).chd": (),
+    "GBA/Pokemon Emerald (USA) [No BIOS Intro].gba": (),
+    "GBA/Metal Slug Advance (USA) (Uni-BIOS).gba": (),
+    "GBA/BioShock Advance (USA).gba": (),
+    "Satellaview/BS Fire Emblem (Japan) [req BS-X bios].zip": (
+        "BS Fire Emblem (Japan).bs",
+    ),
+    # BIOS files
+    "GBA/[BIOS] Game Boy Advance (World).gba": (),
+    "GBA/gba_bios.gba": (),
+    # Disc games stay one ROM standing for their archive
+    "PS1/Wild Arms (USA).zip": ("Wild Arms (USA).cue", "Wild Arms.bin"),
+    "Sega CD/Sonic CD (USA).zip": (
+        "Sonic CD (USA).cue",
+        "Sonic CD (Track 01).bin",
+        "Sonic CD (Track 02).bin",
+    ),
+    "PS1/Saga (USA).zip": ("Saga (USA) (Disc 1).chd", "Saga (USA) (Disc 2) (Rev 1).chd"),
+    "Amiga/Turrican (Europe).zip": (
+        "Turrican.m3u",
+        "Turrican (Europe) (Disk 1 of 2).adf",
+        "Turrican (Europe) (Disk 2 of 2).adf",
+    ),
+    # GoodMerge and multi-system packs now expand
+    "NES/Contra.zip": (
+        "Contra (J).nes",
+        "Contra (U) [!].nes",
+        "Contra (U) [b1].nes",
+        "Contra (U) [h1].nes",
+        "Contra (U) [t1].nes",
+    ),
+    "SNES/Super Mario World.zip": (
+        "Super Mario World (USA).sfc",
+        "Super Mario World (Europe).sfc",
+    ),
+    "unsorted/Both.zip": ("Tetris.gba", "Tetris.nes"),
+    # A single-release GoodMerge pack stays one ROM, now its verified dump
+    "NES/Gradius.zip": (
+        "Gradius (U) [b1].nes",
+        "Gradius (U) [!].nes",
+        "Gradius (U) [h1].nes",
+        "Gradius (U) [t1].nes",
+    ),
+    # Expanded on names already; its bad dump no longer joins the good one
+    "NES/Compilation.zip": (
+        "Game A (U) [!].nes",
+        "Game A (U) [b1].nes",
+        "Game B (U).nes",
+    ),
+    "NeoGeo/garou.zip": ("253d-p1.rom", "253d-c1.rom"),
+}
+
+
+def _build_upgrade_tree(root: Path) -> None:
+    import zipfile
+
+    for relative, members in UPGRADE_TREE.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not members:
+            target.write_bytes(b"\0rom " + relative.encode())
+            continue
+        with zipfile.ZipFile(target, "w") as archive:
+            for member in members:
+                archive.writestr(member, b"\0rom " + member.encode())
+
+
+def _stored(root: Path) -> dict[str, tuple[str, int]]:
+    """Map each stored ROM (relative path) to (system slug, game id)."""
+    return {
+        rom.file_path.removeprefix(f"{root}/"): (
+            rom.rom_set.game.system.slug,
+            rom.rom_set.game_id,
+        )
+        for rom in ROM.objects.select_related("rom_set__game__system")
+    }
+
+
+@pytest.mark.django_db
+def test_upgrade_from_v1_rules_keeps_every_correct_rom(tmp_path, monkeypatch):
+    """Rescanning a version 1 library with the current rules loses nothing
+    correct: only real BIOS files and duplicate bad dumps go, and every
+    surviving ROM keeps its game and system."""
+    from library import scanner
+
+    sync_systems()
+    root = tmp_path / "roms"
+    _build_upgrade_tree(root)
+
+    with monkeypatch.context() as v1:
+        v1.setattr(scanner, "is_bios_file", _v1_is_bios_file)
+        v1.setattr(scanner, "plan_archive", _v1_plan_archive)
+        first = scan_directory(str(root), fetch_metadata=False)
+    assert first["errors"] == []
+    before = _stored(root)
+    assert before["Commodore - 64 (D81)/Ultima V.d81"][0] == "c128"
+    assert before["misc/Omega Race.20"][0] == "pet"
+    assert before["GBA/gba_bios.gba"][0] == "gba"
+
+    result = scan_directory(str(root), fetch_metadata=False)
+    after = _stored(root)
+
+    assert result["errors"] == []
+    # Version 1 imported a real BIOS as a game, and a bad dump next to its
+    # verified one (a download bundled both).
+    removed = {
+        "GBA/gba_bios.gba",
+        "NES/Compilation.zip!Game A (U) [b1].nes",
+    }
+    # Version 1 stored a pack's first member; the same record (and game)
+    # now points at the pack's verified dump.
+    moved = {"NES/Gradius.zip!Gradius (U) [b1].nes": "NES/Gradius.zip!Gradius (U) [!].nes"}
+    assert set(before) - set(after) == removed | set(moved)
+    assert {old: after[new] for old, new in moved.items()} == {
+        old: before[old] for old in moved
+    }
+    unchanged = set(before) - removed - set(moved)
+    assert {path: after[path] for path in unchanged} == {
+        path: before[path] for path in unchanged
+    }
+    assert set(after) - set(before) == {
+        "NES/Contra.zip!Contra (U) [!].nes",
+        "SNES/Super Mario World.zip!Super Mario World (Europe).sfc",
+        "unsorted/Both.zip!Tetris.nes",
+        *moved.values(),
+    }
+    kept_games = {game for path, (_, game) in before.items() if path not in removed}
+    added_games = {game for path, (_, game) in after.items() if path not in before}
+    assert set(Game.objects.values_list("pk", flat=True)) == kept_games | added_games
+
+    # The new rules are stable: a further rescan changes nothing.
+    again = scan_directory(str(root), fetch_metadata=False)
+    assert (again["added"], again["deleted_roms"], again["reclassified"]) == (0, 0, 0)
+    assert _stored(root) == after
+
+
+@pytest.mark.django_db
+def test_goodmerge_pack_download_holds_one_dump_per_release(tmp_path):
+    """Each release's ROMSet holds only its preferred dump."""
+    sync_systems()
+    root = tmp_path / "roms"
+    _build_upgrade_tree(root)
+
+    scan_directory(str(root), fetch_metadata=False)
+
+    contra = Game.objects.get(name="Contra", system__slug="nes")
+    sets = {
+        rom_set.region: [rom.path_in_archive for rom in rom_set.roms.all()]
+        for rom_set in contra.rom_sets.all()
+    }
+    assert sets == {"USA": ["Contra (U) [!].nes"], "Japan": ["Contra (J).nes"]}
+    assert contra.default_rom_set.region == "USA"
+    gradius = ROM.objects.get(rom_set__game__name="Gradius")
+    assert gradius.path_in_archive == "Gradius (U) [!].nes"
+    assert gradius.file_name == "Gradius.zip"
+    assert gradius.crc32 == f"{zlib.crc32(b'\0rom Gradius (U) [!].nes'):08x}"
+    wild_arms = ROM.objects.get(archive_path=str(root / "PS1/Wild Arms (USA).zip"))
+    assert wild_arms.file_name == "Wild Arms (USA).zip"
+
+
+@pytest.mark.django_db
+def test_rescan_moves_goodmerge_rom_to_its_verified_dump_in_place(
+    tmp_path, monkeypatch
+):
+    """A library scanned when the first member stood for a single-release
+    pack keeps its game, ROMSet, metadata and collection entries when a
+    rescan points the record at the verified dump, even after ScreenScraper
+    renamed the game (so the filename no longer finds it)."""
+    import zipfile
+
+    from library import scanner
+    from romcollections.models import Collection, CollectionEntry
+
+    sync_systems()
+    archive = tmp_path / "NES" / "Contra.zip"
+    archive.parent.mkdir()
+    members = ["Contra (U) [b1].nes", "Contra (U) [!].nes", "Contra (U) [t1].nes"]
+    with zipfile.ZipFile(archive, "w") as zf:
+        for member in members:
+            zf.writestr(member, member)
+
+    with monkeypatch.context() as v1:
+        v1.setattr(scanner, "plan_archive", _v1_plan_archive)
+        scan_directory(str(tmp_path), fetch_metadata=False)
+    rom = ROM.objects.get()
+    assert rom.path_in_archive == "Contra (U) [b1].nes"
+    game = rom.rom_set.game
+    game.name = "Contra (Konami)"
+    game.name_source = Game.SOURCE_SCREENSCRAPER
+    game.screenscraper_id = 4242
+    game.description = "Run and gun"
+    game.save()
+    collection = Collection.objects.create(name="Shooters", slug="shooters")
+    CollectionEntry.objects.create(
+        collection=collection, game_name=game.name, system_slug="nes"
+    )
+
+    result = scan_directory(str(tmp_path), fetch_metadata=False)
+
+    assert (result["added"], result["deleted_roms"]) == (0, 0)
+    moved = ROM.objects.get()
+    assert moved.pk == rom.pk
+    assert moved.rom_set_id == rom.rom_set_id
+    assert moved.path_in_archive == "Contra (U) [!].nes"
+    assert moved.file_path == f"{archive}!Contra (U) [!].nes"
+    assert moved.file_name == "Contra.zip"
+    assert moved.crc32 == f"{zlib.crc32(b'Contra (U) [!].nes'):08x}"
+    assert moved.tags == ["!"]
+    game.refresh_from_db()
+    assert (game.name, game.screenscraper_id, game.description) == (
+        "Contra (Konami)",
+        4242,
+        "Run and gun",
+    )
+    assert Game.objects.count() == 1
+    assert CollectionEntry.objects.get().get_matched_game() == game
+
+    again = scan_directory(str(tmp_path), fetch_metadata=False)
+    assert (again["added"], again["deleted_roms"]) == (0, 0)
+    assert ROM.objects.get().path_in_archive == "Contra (U) [!].nes"
+
+
+# -----------------------------------------------------------------------------
+# E2E-7: a bare image named like the ROM is the game's cover
+# -----------------------------------------------------------------------------
+
+
+def _scan_nes_folder(root: Path, files: list[str]) -> None:
+    for relative in files:
+        target = root / "NES" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"\0" + relative.encode())
+    scan_directory(str(root), fetch_metadata=False)
+
+
+def _image_types() -> dict[str, str]:
+    return {image.file_name: image.image_type for image in GameImage.objects.all()}
+
+
+@pytest.mark.django_db
+def test_bare_image_named_like_the_rom_is_the_cover(tmp_path):
+    """It shows as hero and thumbnail and is sent like any cover."""
+    sync_systems()
+    _scan_nes_folder(tmp_path, ["Test Game 001 (USA).nes", "Test Game 001 (USA).png"])
+
+    game = Game.objects.get(name="Test Game 001")
+    assert _image_types() == {"Test Game 001 (USA).png": "cover"}
+    assert game.cover_image.file_name == "Test Game 001 (USA).png"
+
+
+@pytest.mark.django_db
+def test_typed_cover_keeps_the_cover_role(tmp_path):
+    """A cover the path names wins, wherever the walk finds it."""
+    sync_systems()
+    _scan_nes_folder(
+        tmp_path,
+        [
+            "Test Game 001 (USA).nes",
+            "Test Game 001 (USA).png",
+            "zz-box/Test Game 001 (USA).png",
+        ],
+    )
+
+    images = {
+        image.file_path.removeprefix(f"{tmp_path}/NES/"): image.image_type
+        for image in GameImage.objects.all()
+    }
+    assert images == {
+        "Test Game 001 (USA).png": "",
+        "zz-box/Test Game 001 (USA).png": "cover",
+    }
+
+
+@pytest.mark.django_db
+def test_bare_image_does_not_replace_a_downloaded_cover(tmp_path):
+    sync_systems()
+    _scan_nes_folder(tmp_path, ["Test Game 001 (USA).nes"])
+    game = Game.objects.get()
+    GameImage.objects.create(
+        game=game,
+        file_path=str(tmp_path / "metadata/cover.png"),
+        file_name="cover.png",
+        image_type="cover",
+        source="downloaded",
+    )
+
+    _scan_nes_folder(tmp_path, ["Test Game 001 (USA).png"])
+
+    assert _image_types() == {"cover.png": "cover", "Test Game 001 (USA).png": ""}
+
+
+@pytest.mark.django_db
+def test_image_not_named_like_a_rom_stays_untyped(tmp_path):
+    """Only the ROM's exact name makes a bare image the cover."""
+    sync_systems()
+    _scan_nes_folder(tmp_path, ["Test Game 001 (USA).nes", "Test Game 001 title.png"])
+
+    assert _image_types() == {"Test Game 001 title.png": ""}
+
+
+@pytest.mark.django_db
+def test_rescan_gives_a_stored_bare_image_the_cover_role(tmp_path):
+    """Libraries scanned before keep their image record, now as the cover."""
+    sync_systems()
+    _scan_nes_folder(tmp_path, ["Test Game 001 (USA).nes", "Test Game 001 (USA).png"])
+    image = GameImage.objects.get()
+    GameImage.objects.filter(pk=image.pk).update(image_type="")
+
+    result = scan_directory(str(tmp_path), fetch_metadata=False)
+
+    assert result["images_added"] == 0
+    assert GameImage.objects.get().pk == image.pk
+    assert _image_types() == {"Test Game 001 (USA).png": "cover"}
+
+
+@pytest.mark.django_db
+def test_image_types_ignore_where_the_library_is_mounted(tmp_path):
+    """Only folders below the scan path type images."""
+    sync_systems()
+    root = tmp_path / "mixed-boxes-and-covers"
+    _scan_nes_folder(root, ["Test Game 001 (USA).nes", "Test Game 001.png"])
+
+    assert _image_types() == {"Test Game 001.png": ""}

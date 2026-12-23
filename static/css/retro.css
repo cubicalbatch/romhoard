@@ -17,6 +17,9 @@
   --color-accent: #ff0000;
   --color-danger: #cc0000;
   --color-danger-hover: #ff0000;
+  --color-danger-bg: #f2dede;       /* Tint behind danger text */
+  --color-warning: #7a3c00;         /* Dark amber, readable on gray panels */
+  --color-warning-bg: #f5e8c8;      /* Tint behind warning text */
   --color-success: #00a000;
   --color-border: #000000;
   --color-white: #ffffff;
@@ -55,6 +58,15 @@
   --color-bevel-hi: #ffffff;
   --color-bevel-lo: #808080;
 
+  /* Names Design.md and the hub templates use for the tokens above; they follow
+     the theme through them */
+  --bevel-light: var(--color-bevel-hi);
+  --bevel-dark: var(--color-bevel-lo);
+  --color-bg-secondary: var(--color-surface-alt);
+  --color-bg-tertiary: var(--color-gray-light);
+  --color-text-primary: var(--color-text);
+  --color-text-secondary: var(--color-text-muted);
+
   /* Shadows */
   --shadow-bevel-out: inset 2px 2px 0 var(--color-bevel-hi), inset -2px -2px 0 var(--color-bevel-lo);
   --shadow-bevel-in: inset 2px 2px 0 var(--color-bevel-lo), inset -2px -2px 0 var(--color-bevel-hi);
@@ -84,6 +96,9 @@
   --color-accent: #ff5050;
   --color-danger: #e05555;
   --color-danger-hover: #ff5050;
+  --color-danger-bg: #2a1f1f;
+  --color-warning: #f0a040;
+  --color-warning-bg: #2f2718;
   --color-success: #3cb83c;
   --color-border: #4a4a4a;
   --color-white: #e0e0e0;           /* "light surface/text", not literal white */
@@ -115,6 +130,7 @@
   --color-chip-system: #2a2a5e;
   --color-chip-genre: #2a5e2a;
   --color-chip-rating: #5e5e2a;
+  --color-chip-status: #4a2a5e;
 }
 
 /* Stat boxes - pale light backgrounds need dark equivalents */
@@ -141,6 +157,12 @@
 }
 [data-theme="dark"] .retro-stat-gold .retro-stat-value {
   color: #ffe080;
+}
+[data-theme="dark"] .retro-stat-red {
+  background: #3a2626;
+}
+[data-theme="dark"] .retro-stat-red .retro-stat-value {
+  color: #ff8080;
 }
 
 /* Result cards */
@@ -192,6 +214,31 @@
 /* Table header shares the navy family */
 [data-theme="dark"] .retro-table-header { background: linear-gradient(180deg, #23236a 0%, #0d0d40 100%); }
 
+/* Accent fills that carry light text or a light mark. The dark palette
+   lightens the accent colors so they read as text on dark panels, which would
+   wash out the light text on these fills: they take the deepened button
+   colors instead (contrast at least 4.5:1). */
+[data-theme="dark"] .retro-modal-header,
+[data-theme="dark"] .retro-card-header,
+[data-theme="dark"] .retro-sort-btn.active,
+[data-theme="dark"] .retro-dropdown-item:hover,
+[data-theme="dark"] .retro-badge-primary,
+[data-theme="dark"] .retro-checkbox:checked,
+[data-theme="dark"] .retro-checkbox-visual.checked,
+[data-theme="dark"] .retro-radio:checked::after { background: #1f4e9c; }
+[data-theme="dark"] .retro-collection-header { background: linear-gradient(135deg, #1f4e9c 0%, #1f6a6a 100%); }
+[data-theme="dark"] .retro-badge-teal,
+[data-theme="dark"] .retro-toast-info { background: #1f6a6a; }
+[data-theme="dark"] .retro-radio-card.selected-teal { background: #1f6a6a; border-color: #1f6a6a; }
+[data-theme="dark"] .retro-badge-success,
+[data-theme="dark"] .retro-toast-success { background: #1f6e2e; }
+[data-theme="dark"] .retro-badge-danger,
+[data-theme="dark"] .retro-toast-error,
+[data-theme="dark"] .retro-filter-badge { background: #9a2a2a; }
+/* Yellow fills stay bright and take dark text */
+[data-theme="dark"] .retro-badge-gold,
+[data-theme="dark"] .retro-badge-warning { color: #1a1a1a; }
+
 /* Filter chips */
 [data-theme="dark"] .retro-filter-chip-system {
   background: var(--color-chip-system);
@@ -201,6 +248,9 @@
 }
 [data-theme="dark"] .retro-filter-chip-rating {
   background: var(--color-chip-rating);
+}
+[data-theme="dark"] .retro-filter-chip-status {
+  background: var(--color-chip-status);
 }
 
 /* ROM table romset grouping */
@@ -296,6 +346,11 @@ body::after {
   color: var(--color-text);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+.retro-heading-xl {
+  font-size: 2.5rem;
+  line-height: 1.3;
 }
 
 .retro-heading-lg {
@@ -707,6 +762,13 @@ select.retro-input {
 }
 .retro-stat-purple .retro-stat-value {
   color: var(--color-purple);
+}
+
+.retro-stat-red {
+  background: #f0d8d8;
+}
+.retro-stat-red .retro-stat-value {
+  color: var(--color-danger);
 }
 
 /* ============================================
@@ -2127,6 +2189,10 @@ summary::-webkit-details-marker {
   text-shadow: 2px 2px 0 rgba(0, 0, 0, 0.4);
 }
 
+.retro-system-card-header svg {
+  filter: drop-shadow(1px 1px 0 rgba(0, 0, 0, 0.4));
+}
+
 .retro-system-card-body {
   padding: 0.75rem;
   display: flex;
@@ -2378,3 +2444,71 @@ summary::-webkit-details-marker {
   border-color: var(--color-gold);
 }
 
+.retro-filter-chip-status {
+  background: #e0d0e0;
+  border-color: var(--color-purple);
+}
+
+
+/* ============================================
+   W6: frontend audit (templates owned by the frontend stage)
+   ============================================ */
+
+/* Django messages above the page content (templates/components/_messages.html) */
+.retro-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  border: 2px solid var(--color-border);
+  padding: 0.5rem 0.75rem;
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.25);
+  word-break: break-word;
+}
+
+.retro-message-success { background: #dff0d8; color: #2b5d2b; }
+.retro-message-error   { background: var(--color-danger-bg); color: var(--color-danger); }
+.retro-message-warning { background: var(--color-warning-bg); color: var(--color-warning); }
+.retro-message-info,
+.retro-message-debug   { background: var(--color-surface-alt); color: var(--color-text); }
+
+[data-theme="dark"] .retro-message-success { background: #1f2a1f; color: #8fd88f; }
+
+.retro-message-close {
+  font-size: 1.25rem;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.retro-message-close:hover {
+  opacity: 1;
+}
+
+/* A card's title link covers the whole card; buttons and links in the card
+   sit above it (relative z-10/z-20), so no interactive element nests in a link. */
+.retro-card-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.retro-card-link:focus-visible {
+  outline: 2px dashed var(--color-white);
+  outline-offset: 2px;
+}
+
+/* Collapsed result lists show their first three items (send summary) */
+.retro-list-first-three > :nth-child(n+4) {
+  display: none;
+}
+
+/* Expandable panel of the search filter bars */
+.retro-filter-panel {
+  box-shadow: var(--shadow-bevel-out);
+}
+
+/* The default ROM set's rows and cards on the game page */
+tr.romset-default,
+.retro-rom-card.romset-default {
+  background-color: rgba(0, 128, 128, 0.15);
+}

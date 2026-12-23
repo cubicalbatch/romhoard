@@ -135,7 +135,7 @@ def test_same_slug_creators_keep_separate_covers(tmp_path, settings):
 @pytest.mark.django_db
 @pytest.mark.parametrize("delete_collection", [False, True])
 def test_removing_a_legacy_shared_cover_preserves_other_collection(
-    tmp_path, delete_collection
+    tmp_path, delete_collection, django_capture_on_commit_callbacks
 ):
     shared_path = tmp_path / "shared.png"
     shared_path.write_bytes(b"legacy cover")
@@ -149,10 +149,11 @@ def test_removing_a_legacy_shared_cover_preserves_other_collection(
         )
         for creator in ("alice", "bob")
     ]
-    if delete_collection:
-        collections[0].delete()
-    else:
-        collections[0].delete_cover()
+    with django_capture_on_commit_callbacks(execute=True):
+        if delete_collection:
+            collections[0].delete()
+        else:
+            collections[0].delete_cover()
     assert shared_path.read_bytes() == b"legacy cover"
     collections[1].refresh_from_db()
     assert collections[1].has_cover is True

@@ -469,8 +469,213 @@ class TestEnhancedRomFilenameParser:
         assert "Hack" in result["tags"]
 
     def test_combined_prefix_and_suffix(self):
-        """Filename with both prefix and suffix handled correctly."""
+        """Filename with both prefix and suffix handled correctly without spurious VS. tag."""
         result = parse_rom_filename("VS. Duck Hunt Hack.nes")
         assert result["name"] == "Vs. Duck Hunt"
-        assert "VS." in result["tags"]
+        assert "VS." not in result["tags"]
+        assert "Vs." not in result["tags"]
         assert "Hack" in result["tags"]
+
+
+class TestParserBugFixes:
+    """Regression tests for Stage 2A parser fixes."""
+
+    def test_strip_path_false_preserves_slashes_in_titles(self):
+        """strip_path=False must keep titles containing '/' intact."""
+        res1 = parse_rom_filename("Pokemon Red/Blue (USA).gb", strip_path=False)
+        assert res1["name"] == "Pokemon Red/Blue"
+        assert res1["region"] == "USA"
+        assert res1["extension"] == ".gb"
+
+        res2 = parse_rom_filename("Fate/stay night (Japan).iso", strip_path=False)
+        assert res2["name"] == "Fate/stay night"
+        assert res2["region"] == "Japan"
+        assert res2["extension"] == ".iso"
+
+        stem, ext = get_stem_and_extension("Fate/stay night.p8.png", strip_path=False)
+        assert (stem, ext) == ("Fate/stay night", ".p8.png")
+
+        stem2, ext2 = get_stem_and_extension("Pokemon Red/Blue.gb", strip_path=False)
+        assert (stem2, ext2) == ("Pokemon Red/Blue", ".gb")
+
+    def test_dash_disc_still_extracts_parenthetical_tags(self):
+        """Dash-disc suffixes must not bypass region/revision/tag extraction."""
+        res = parse_rom_filename("Final Fantasy VII (USA) (Rev 1) [!] - Disc 2.bin")
+        assert res["name"] == "Final Fantasy VII"
+        assert res["region"] == "USA"
+        assert res["revision"] == "Rev 1"
+        assert res["tags"] == ["!"]
+        assert res["disc"] == 2
+
+        res2 = parse_rom_filename("Resident Evil 2 (Europe) - CD1.iso")
+        assert res2["name"] == "Resident Evil 2"
+        assert res2["region"] == "Europe"
+        assert res2["disc"] == 1
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "---.gba",
+            "___ (USA).gba",
+            "001 - .gba",
+            " - Disc 1.bin",
+            "(USA) - .gba",
+        ],
+    )
+    def test_non_empty_filename_never_produces_empty_name(self, filename):
+        """Stripping punctuation/prefixes must fall back to raw stem instead of empty name."""
+        res = parse_rom_filename(filename)
+        assert res["name"] != ""
+        assert res["name"].strip() != ""
+
+    @pytest.mark.parametrize(
+        "filename,expected_name",
+        [
+            ("007 Racing (USA).bin", "007 Racing"),
+            ("007 Nightfire (USA).gba", "007 Nightfire"),
+            ("007 Everything or Nothing (USA).gba", "007 Everything or Nothing"),
+            ("007 Legends (USA).iso", "007 Legends"),
+            (
+                "007 James Bond (Japan) (v2.6) (Othello Multivision).sg",
+                "007 James Bond",
+            ),
+        ],
+    )
+    def test_rank_prefix_exempts_james_bond_titles(self, filename, expected_name):
+        """James Bond titles keep their 007; it is not a rank prefix."""
+        res = parse_rom_filename(filename)
+        assert res["name"] == expected_name
+        assert res["rom_number"] == ""
+
+    def test_rank_007_before_other_titles_is_stripped(self):
+        """A top-100 list's seventh entry is not a James Bond game."""
+        res = parse_rom_filename("007 Super Mario Bros. 2.nes")
+        assert res["name"] == "Super Mario Bros. 2"
+        assert res["rom_number"] == "007"
+
+    @pytest.mark.parametrize(
+        "filename,expected_name,expected_revision",
+        [
+            ("RPG, The V0.2 by Undine (PD).pce", "The RPG", "V0.2 by Undine"),
+            ("7Wizards V0.7 by Undine (PD).pce", "7Wizards", "V0.7 by Undine"),
+            (
+                "NES Color Bars Demo V2 By Quietust (PD).nes",
+                "NES Color Bars Demo",
+                "V2 By Quietust",
+            ),
+            ("Acronia Alpha Preview V0 5.zip", "Acronia Alpha Preview", "V0 5"),
+            (
+                "Liner V1 00 By Colin Phillipps Of Memir (PD).z64",
+                "Liner",
+                "V1 00 By Colin Phillipps Of Memir",
+            ),
+            (
+                "GoldMage Build 01.07.31 Alpha by Trilinear (PD).zip",
+                "GoldMage Build",
+                "01.07.31 Alpha by Trilinear",
+            ),
+        ],
+    )
+    def test_homebrew_version_and_author_are_stripped(
+        self, filename, expected_name, expected_revision
+    ):
+        """Homebrew "<title> V0.2 by <author>" names keep only the title."""
+        res = parse_rom_filename(filename)
+        assert (res["name"], res["revision"]) == (expected_name, expected_revision)
+
+    @pytest.mark.parametrize(
+        "filename,expected_name",
+        [
+            ("Kingdom Hearts HD 1.5 ReMIX (USA).iso", "Kingdom Hearts HD 1.5 ReMIX"),
+            ("Grand Prix V8 Challenge (Europe).iso", "Grand Prix V8 Challenge"),
+            ("Micro Machines V3 Turbo (USA).bin", "Micro Machines V3 Turbo"),
+            ("Bomberman B1 Grand Prix (Japan).sfc", "Bomberman B1 Grand Prix"),
+            (
+                "Kingdom Hearts HD 2.8 Final Chapter Prologue (USA).iso",
+                "Kingdom Hearts HD 2.8 Final Chapter Prologue",
+            ),
+            ("Rockman EXE 4.5 Real Operation (Japan).gba", "Rockman EXE 4.5 Real Operation"),
+            (
+                "CypherCon 4.0 Schedule (World) (Program) (Aftermarket) (Unl).zip",
+                "CypherCon 4.0 Schedule",
+            ),
+            (
+                "Test Ver. 1.01 - Dlya Proverki TV Pristavok (Russia) (Unl).nes",
+                "Test Ver. 1.01 - Dlya Proverki TV Pristavok",
+            ),
+        ],
+    )
+    def test_version_author_does_not_truncate_retail_titles(
+        self, filename, expected_name
+    ):
+        """Retail titles containing V8/V3/B1/1.5 must not be truncated."""
+        res = parse_rom_filename(filename)
+        assert res["name"] == expected_name
+        assert res["revision"] == ""
+
+    @pytest.mark.parametrize(
+        "filename,expected_revision",
+        [
+            ("Game (USA) (Rev 1.1).gba", "Rev 1.1"),
+            ("Game (USA) (v1.0a).gba", "v1.0a"),
+            ("Game (USA) (Rev 1.02).gba", "Rev 1.02"),
+        ],
+    )
+    def test_revision_pattern_dotted_and_letter_suffix(
+        self, filename, expected_revision
+    ):
+        """REVISION_PATTERN must accept dotted revisions and letter-suffixed versions."""
+        res = parse_rom_filename(filename)
+        assert res["revision"] == expected_revision
+        assert expected_revision not in res["tags"]
+
+    @pytest.mark.parametrize(
+        "filename,expected",
+        [
+            ("VS Battler (Japan).gb", "VS Battler"),
+            ("Vs Excitebike.nes", "Vs Excitebike"),
+            ("VS. Duck Hunt.nes", "Vs. Duck Hunt"),
+        ],
+    )
+    def test_dotless_vs_is_part_of_the_title_off_arcade(self, filename, expected):
+        """R1-4: "Vs." marks Nintendo's arcade VS System; a console title
+        merely starting with "VS" keeps its name unless tagged (VS)."""
+        assert parse_rom_filename(filename)["name"] == expected
+
+    def test_dotless_vs_prefix_on_arcade_is_the_vs_system_title(self):
+        assert parse_rom_filename("Vs Excitebike.zip", arcade=True)["name"] == (
+            "Vs. Excitebike"
+        )
+
+    def test_vs_prefix_without_dot_and_no_spurious_tag(self):
+        """'Vs Excitebike (VS).nes' must normalize to 'Vs. Excitebike' without doubling Vs."""
+        res = parse_rom_filename("Vs Excitebike (VS).nes")
+        assert res["name"] == "Vs. Excitebike"
+
+        res_plain = parse_rom_filename("Vs. Excitebike.nes")
+        assert res_plain["name"] == "Vs. Excitebike"
+        assert res_plain["tags"] == []
+
+    @pytest.mark.parametrize(
+        "filename,expected_disc",
+        [
+            ("Game (Disc 1).bin", 1),
+            ("Game (Disc 99).bin", 99),
+            ("Game (Disc 0).bin", None),
+            ("Game (Disc 100).bin", None),
+            ("Game (Disc 20240101).bin", None),
+            ("Game - Disc 20240101.bin", None),
+        ],
+    )
+    def test_disc_clamped_to_valid_range(self, filename, expected_disc):
+        """Out-of-range disc numbers must be ignored so DB PositiveSmallIntegerField never overflows."""
+        res = parse_rom_filename(filename)
+        assert res["disc"] == expected_disc
+
+    def test_parser_shares_compound_extensions_with_extensions_module(self):
+        """library.parser must reuse COMPOUND_ROM_EXTENSIONS from library.extensions."""
+        import library.parser as parser_mod
+        from library.extensions import COMPOUND_ROM_EXTENSIONS
+
+        assert not hasattr(parser_mod, "COMPOUND_EXTENSIONS")
+        assert parser_mod.COMPOUND_ROM_EXTENSIONS is COMPOUND_ROM_EXTENSIONS

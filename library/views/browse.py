@@ -10,36 +10,13 @@ from django.shortcuts import get_object_or_404, render
 from romcollections.models import Collection, CollectionEntry
 from romcollections.search import search_collections
 
-from ..models import Game, Genre, ROMSet, System
-from .filters import rating_filter_q
+from ..models import ROM, Game, Genre, System
+from .filters import rating_filter_q, text_search_q
 
 
-def home(request):
-    """Dashboard showing library stats and quick actions."""
-    # Get systems with game counts
-    systems_with_games = System.objects.annotate(game_count=Count("games")).filter(
-        game_count__gt=0
-    )
-
-    context = {
-        "total_systems": systems_with_games.count(),
-        "total_games": Game.objects.count(),
-        "total_roms": ROMSet.objects.count(),
-    }
-    return render(request, "library/home.html", context)
-
-
-def system_list(request):
-    """List all systems with game counts, or search results if q param provided."""
-    from ..metadata.screenscraper import screenscraper_available, get_credentials_valid
-
-    query = request.GET.get("q", "").strip()
-
-    if query:
-        # Delegate to global_search for full page render
-        return global_search(request, full_page=True)
-
-    systems = (
+def _systems_with_games():
+    """Systems holding playable games, with game and ROM counts."""
+    return (
         System.objects.annotate(
             game_count=Count(
                 "games", filter=Q(games__rom_sets__isnull=False), distinct=True
@@ -50,28 +27,84 @@ def system_list(request):
         .order_by("name")
     )
 
-    # Total stats (only count games with romsets)
-    total_systems = systems.count()
-    total_games = Game.objects.filter(rom_sets__isnull=False).distinct().count()
-    total_romsets = ROMSet.objects.count()
 
-    # Credential status for empty state messaging
+def _playable_games():
+    """Games with ROMs, ready for the game list templates."""
+    return (
+        Game.objects.filter(rom_sets__isnull=False)
+        .distinct()
+        .select_related("system")
+        .prefetch_related("images", "genres__parent")
+        .annotate(rom_count=Count("rom_sets", distinct=True))
+    )
+
+
+def _sorted_games(request, games):
+    """Order games by the sort the user picked; it is kept in the session.
+
+    Returns:
+        (ordered games, sort field, sort order)
+    """
+    sort_field = request.GET.get("sort")
+    if sort_field in ("name", "rating"):
+        request.session["games_sort"] = sort_field
+    sort_order = request.GET.get("order")
+    if sort_order in ("asc", "desc"):
+        request.session["games_order"] = sort_order
+    sort_field = request.session.get("games_sort", "name")
+    sort_order = request.session.get("games_order", "asc")
+
+    if sort_field == "rating":
+        rating = F("rating")
+        rating = (
+            rating.desc(nulls_last=True)
+            if sort_order == "desc"
+            else rating.asc(nulls_last=True)
+        )
+        games = games.order_by(rating, "name", "pk")
+    else:
+        games = games.order_by("-name" if sort_order == "desc" else "name", "pk")
+    return games, sort_field, sort_order
+
+
+def _page_size(request, session_key: str, choices: list[int]) -> int:
+    """The page size asked for or remembered, the first choice by default."""
+    try:
+        page_size = int(request.GET.get("page_size", request.session.get(session_key)))
+    except (TypeError, ValueError):
+        page_size = choices[0]
+    return page_size if page_size in choices else choices[0]
+
+
+def system_list(request):
+    """List all systems with game counts, or search results if q param provided."""
+    from ..metadata.screenscraper import get_credentials_valid, screenscraper_available
+
+    if request.GET.get("q", "").strip():
+        return global_search(request, full_page=True)
+
+    systems = list(_systems_with_games())
     has_credentials = screenscraper_available()
-    credentials_valid = get_credentials_valid() if has_credentials else None
-
     context = {
         "systems": systems,
-        "total_systems": total_systems,
-        "total_games": total_games,
-        "total_romsets": total_romsets,
+        "total_systems": len(systems),
+        "total_games": Game.objects.filter(rom_sets__isnull=False).distinct().count(),
+        # ROM files, as the scan page counts them (a version can hold several)
+        "total_roms": ROM.objects.count(),
+        # Credential status for empty state messaging
         "has_screenscraper_credentials": has_credentials,
-        "screenscraper_credentials_valid": credentials_valid,
+        "screenscraper_credentials_valid": (
+            get_credentials_valid() if has_credentials else None
+        ),
     }
     return render(request, "library/system_list.html", context)
 
 
-def global_search(request, full_page=False):
-    """HTMX endpoint for global system/game search with multi-faceted filters.
+def global_search(request, full_page: bool = False):
+    """Global system/game search with multi-faceted filters.
+
+    HTMX requests get the results partial; any other request (a reload, an
+    opened link) gets the whole library page showing them.
 
     Query params:
         q: Text search (name or genre)
@@ -81,108 +114,46 @@ def global_search(request, full_page=False):
         rating_min: Minimum rating value
         rating_max: Maximum rating (only for 'between')
     """
+    full_page = full_page or not request.headers.get("HX-Request")
     query = request.GET.get("q", "").strip()
     system_slugs = [s for s in request.GET.get("system", "").split(",") if s]
     genre_slugs = [g for g in request.GET.get("genre", "").split(",") if g]
     rating_op = request.GET.get("rating_op", "").strip()
     rating_min = request.GET.get("rating_min", "").strip()
     rating_max = request.GET.get("rating_max", "").strip()
+    rating_q = rating_filter_q(request.GET)
 
-    # Check if any filters are active
-    has_filters = bool(query or system_slugs or genre_slugs or rating_op)
-
-    if not has_filters:
-        # Empty query and no filters: restore default system grid
-        systems = (
-            System.objects.annotate(
-                game_count=Count(
-                    "games", filter=Q(games__rom_sets__isnull=False), distinct=True
-                ),
-                rom_count=Count("games__rom_sets__roms", distinct=True),
-            )
-            .filter(game_count__gt=0)
-            .order_by("name")
-        )
+    if not (query or system_slugs or genre_slugs or rating_q):
+        # Nothing to search: the default system grid
         if full_page:
-            # Full page load - redirect to library without query
-            return render(
-                request,
-                "library/system_list.html",
-                {
-                    "systems": systems,
-                    "total_systems": systems.count(),
-                    "total_games": Game.objects.filter(rom_sets__isnull=False)
-                    .distinct()
-                    .count(),
-                    "total_romsets": ROMSet.objects.count(),
-                },
-            )
-        return render(request, "library/_system_grid.html", {"systems": systems})
+            return system_list(request)
+        return render(
+            request, "library/_system_grid.html", {"systems": _systems_with_games()}
+        )
 
-    # Build base game queryset (only games with romsets)
-    games = (
-        Game.objects.filter(rom_sets__isnull=False)
-        .distinct()
-        .select_related("system")
-        .prefetch_related("images", "genres")
-        .annotate(rom_count=Count("rom_sets", distinct=True))
-    )
-
-    # Apply text search filter (name OR genre name)
-    if query:
-        games = games.filter(
-            Q(name__icontains=query) | Q(genres__name__icontains=query)
-        ).distinct()
-
-    # Apply system filter (OR logic within systems)
+    games = _playable_games().filter(text_search_q(query), rating_q)
     if system_slugs:
         games = games.filter(system__slug__in=system_slugs)
-
-    # Apply genre filter (OR logic within genres)
     if genre_slugs:
-        games = games.filter(genres__slug__in=genre_slugs).distinct()
+        games = games.filter(genres__slug__in=genre_slugs)
+    games = games.order_by("system__name", "name", "pk")
 
-    # Apply rating filter
-    games = games.filter(rating_filter_q(request.GET))
-
-    # Sort by system name, then game name
-    games = games.order_by("system__name", "name")
-
-    # Search systems only if text query is provided (not for filter-only searches)
+    # Systems match the text only, not the filters
     matched_systems = []
     if query:
-        matched_systems = (
-            System.objects.filter(Q(name__icontains=query) | Q(slug__icontains=query))
-            .annotate(
-                game_count=Count(
-                    "games", filter=Q(games__rom_sets__isnull=False), distinct=True
-                ),
-                rom_count=Count("games__rom_sets__roms", distinct=True),
-            )
-            .filter(game_count__gt=0)
-            .order_by("name")
+        matched_systems = _systems_with_games().filter(
+            Q(name__icontains=query) | Q(slug__icontains=query)
         )
 
-    # Pagination for games
-    page_size = request.GET.get(
-        "page_size", request.session.get("global_search_page_size", 25)
-    )
-    try:
-        page_size = int(page_size)
-        if page_size not in [25, 50, 100, 200]:
-            page_size = 25
-    except (ValueError, TypeError):
-        page_size = 25
+    page_size = _page_size(request, "global_search_page_size", [25, 50, 100, 200])
     request.session["global_search_page_size"] = page_size
-
-    paginator = Paginator(games, page_size)
-    page_number = request.GET.get("page", 1)
-    page_obj = paginator.get_page(page_number)
+    page_obj = Paginator(games, page_size).get_page(request.GET.get("page", 1))
 
     # Group current page's games by system
-    matched_games_by_system = []
-    for system, system_games in groupby(page_obj, key=attrgetter("system")):
-        matched_games_by_system.append((system, list(system_games)))
+    matched_games_by_system = [
+        (system, list(system_games))
+        for system, system_games in groupby(page_obj, key=attrgetter("system"))
+    ]
 
     # Search collections only if text query is provided
     matched_collections = []
@@ -194,47 +165,28 @@ def global_search(request, full_page=False):
     # Build active filters context for displaying chips
     active_filters = []
     if system_slugs:
-        systems_map = {
-            s.slug: s.name for s in System.objects.filter(slug__in=system_slugs)
-        }
-        for slug in system_slugs:
-            active_filters.append(
-                {
-                    "type": "system",
-                    "slug": slug,
-                    "name": systems_map.get(slug, slug),
-                }
-            )
-    if genre_slugs:
-        genres_map = {
-            g.slug: g.name for g in Genre.objects.filter(slug__in=genre_slugs)
-        }
-        for slug in genre_slugs:
-            active_filters.append(
-                {
-                    "type": "genre",
-                    "slug": slug,
-                    "name": genres_map.get(slug, slug),
-                }
-            )
-    if rating_op and rating_min:
-        op_display = {"gte": ">=", "lte": "<=", "eq": "=", "between": ""}.get(
-            rating_op, ""
+        systems_map = dict(
+            System.objects.filter(slug__in=system_slugs).values_list("slug", "name")
         )
-        if rating_op == "between" and rating_max:
-            active_filters.append(
-                {
-                    "type": "rating",
-                    "name": f"Rating {rating_min}-{rating_max}",
-                }
-            )
+        active_filters += [
+            {"type": "system", "slug": slug, "name": systems_map.get(slug, slug)}
+            for slug in system_slugs
+        ]
+    if genre_slugs:
+        genres_map = dict(
+            Genre.objects.filter(slug__in=genre_slugs).values_list("slug", "name")
+        )
+        active_filters += [
+            {"type": "genre", "slug": slug, "name": genres_map.get(slug, slug)}
+            for slug in genre_slugs
+        ]
+    if rating_q:
+        if rating_op == "between":
+            name = f"Rating {rating_min}-{rating_max}"
         else:
-            active_filters.append(
-                {
-                    "type": "rating",
-                    "name": f"Rating {op_display} {rating_min}",
-                }
-            )
+            symbol = {"gte": ">=", "lte": "<=", "eq": "="}[rating_op]
+            name = f"Rating {symbol} {rating_min}"
+        active_filters.append({"type": "rating", "name": name})
 
     context = {
         "query": query,
@@ -253,61 +205,23 @@ def global_search(request, full_page=False):
         "filter_rating_max": rating_max,
     }
 
-    # Full page load - render system_list template with search results
     if full_page:
         context["is_search_results"] = True
         return render(request, "library/system_list.html", context)
-
     return render(request, "library/_global_search_results.html", context)
 
 
 def game_list(request, slug):
     """List games for a specific system (only games with romsets)."""
     system = get_object_or_404(System, slug=slug)
-
-    # Sort params: GET updates session, then read from session
-    if "sort" in request.GET:
-        sort_field = request.GET["sort"]
-        if sort_field in ("name", "rating"):
-            request.session["games_sort"] = sort_field
-    if "order" in request.GET:
-        sort_order = request.GET["order"]
-        if sort_order in ("asc", "desc"):
-            request.session["games_order"] = sort_order
-    sort_field = request.session.get("games_sort", "name")
-    sort_order = request.session.get("games_order", "asc")
-
-    games = (
-        Game.objects.filter(system=system, rom_sets__isnull=False)
-        .distinct()
-        .annotate(rom_count=Count("rom_sets", distinct=True))
-        .prefetch_related("images", "genres")
+    games, sort_field, sort_order = _sorted_games(
+        request, _playable_games().filter(system=system)
     )
 
-    # Apply sorting
-    if sort_field == "rating":
-        if sort_order == "desc":
-            games = games.order_by(F("rating").desc(nulls_last=True))
-        else:
-            games = games.order_by(F("rating").asc(nulls_last=True))
-    else:  # name
-        if sort_order == "desc":
-            games = games.order_by("-name")
-        else:
-            games = games.order_by("name")
-
-    page_size = request.GET.get("page_size", request.session.get("games_page_size", 50))
-    try:
-        page_size = int(page_size)
-        if page_size not in [50, 100, 200]:
-            page_size = 50
-    except (ValueError, TypeError):
-        page_size = 50
+    page_size = _page_size(request, "games_page_size", [50, 100, 200])
     request.session["games_page_size"] = page_size
-
     paginator = Paginator(games, page_size)
-    page_number = request.GET.get("page", 1)
-    page_obj = paginator.get_page(page_number)
+    page_obj = paginator.get_page(request.GET.get("page", 1))
 
     # Collection integration
     # Filter entries to only those matching games we have with romsets for this system
@@ -360,89 +274,33 @@ def game_search(request, slug):
     """HTMX endpoint for live game search (only games with romsets)."""
     system = get_object_or_404(System, slug=slug)
     query = request.GET.get("q", "").strip()
+    genre_slugs = [g.strip() for g in request.GET.get("genre", "").split(",")]
+    genre_slugs = [g for g in genre_slugs if g]
+    rating_q = rating_filter_q(request.GET)
 
-    # Sort params: GET updates session, then read from session
-    if "sort" in request.GET:
-        sort_field = request.GET["sort"]
-        if sort_field in ("name", "rating"):
-            request.session["games_sort"] = sort_field
-    if "order" in request.GET:
-        sort_order = request.GET["order"]
-        if sort_order in ("asc", "desc"):
-            request.session["games_order"] = sort_order
-    sort_field = request.session.get("games_sort", "name")
-    sort_order = request.session.get("games_order", "asc")
-
-    games = (
-        Game.objects.filter(system=system, rom_sets__isnull=False)
-        .distinct()
-        .annotate(rom_count=Count("rom_sets", distinct=True))
-        .prefetch_related("images", "genres")
+    games = _playable_games().filter(system=system).filter(
+        text_search_q(query), rating_q
     )
+    if genre_slugs:
+        games = games.filter(genres__slug__in=genre_slugs)
+    games, sort_field, sort_order = _sorted_games(request, games)
 
-    # Genre filter
-    genre_param = request.GET.get("genre", "")
-    if genre_param:
-        genre_slugs = [s.strip() for s in genre_param.split(",") if s.strip()]
-        if genre_slugs:
-            games = games.filter(genres__slug__in=genre_slugs).distinct()
-
-    # Rating filter
-    rating_op = request.GET.get("rating_op", "")
-    rating_min = request.GET.get("rating_min")
-    games = games.filter(rating_filter_q(request.GET))
-
-    # Apply sorting
-    if sort_field == "rating":
-        if sort_order == "desc":
-            games = games.order_by(F("rating").desc(nulls_last=True))
-        else:
-            games = games.order_by(F("rating").asc(nulls_last=True))
-    else:  # name
-        if sort_order == "desc":
-            games = games.order_by("-name")
-        else:
-            games = games.order_by("name")
-
-    # Apply name filter if query present
-    if query:
-        games = games.filter(name__icontains=query)
-
-    # Determine if we're in search/filter mode (any filter active means no pagination)
-    has_filters = query or genre_param or (rating_op and rating_min)
-
-    if has_filters:
+    context = {
+        "system": system,
+        "current_sort": sort_field,
+        "current_order": sort_order,
+    }
+    if query or genre_slugs or rating_q:
         # Search/filter mode: show all results without pagination
-        context = {
-            "games": games,
-            "system": system,
-            "search_mode": True,
-            "current_sort": sort_field,
-            "current_order": sort_order,
-        }
+        context |= {"games": games, "search_mode": True}
     else:
-        # No search/filters: return paginated results
-        page_size = request.GET.get(
-            "page_size", request.session.get("games_page_size", 50)
-        )
-        try:
-            page_size = int(page_size)
-            if page_size not in [50, 100, 200]:
-                page_size = 50
-        except (ValueError, TypeError):
-            page_size = 50
-
-        paginator = Paginator(games, page_size)
-        page_number = request.GET.get("page", 1)
-        page_obj = paginator.get_page(page_number)
-        context = {
+        page_size = _page_size(request, "games_page_size", [50, 100, 200])
+        page_obj = Paginator(games, page_size).get_page(request.GET.get("page", 1))
+        context |= {
             "games": page_obj,
             "page_obj": page_obj,
-            "system": system,
             "search_mode": False,
             "current_page_size": page_size,
-            "current_sort": sort_field,
-            "current_order": sort_order,
         }
 
     return render(request, "library/_game_list_content.html", context)
@@ -452,7 +310,12 @@ def game_detail(request, pk):
     """Show game details with all ROM variants and images."""
     from ..metadata.screenscraper import screenscraper_available
 
-    game = get_object_or_404(Game, pk=pk)
+    game = get_object_or_404(
+        Game.objects.select_related("system", "default_rom_set").prefetch_related(
+            "genres__parent"
+        ),
+        pk=pk,
+    )
     # Order romsets with default first
     rom_sets = (
         game.rom_sets.prefetch_related("roms")
@@ -474,7 +337,7 @@ def game_detail(request, pk):
     # Get collections this game is in
     collection_entries = (
         CollectionEntry.objects.filter(
-            game_name=game.name, system_slug=game.system.slug
+            game_name__iexact=game.name, system_slug=game.system.slug
         )
         .select_related("collection")
         .order_by("collection__name")
@@ -491,27 +354,14 @@ def game_detail(request, pk):
         ).exists()
 
     # Organize images by type for the redesigned template
-    hero_image = None
-    wheel_image = None
-    cover_image = None
-    screenshots = []
+    def first(image_type: str):
+        return next((img for img in images if img.image_type == image_type), None)
 
-    for img in images:
-        if img.image_type == "mix" and not hero_image:
-            hero_image = img
-        elif img.image_type == "cover":
-            if not cover_image:
-                cover_image = img
-            if not hero_image:
-                hero_image = img
-        elif img.image_type == "screenshot":
-            screenshots.append(img)
-        elif img.image_type == "wheel":
-            wheel_image = img
-
-    # If no mix or cover, use first screenshot as hero
-    if not hero_image and screenshots:
-        hero_image = screenshots[0]
+    cover_image = first("cover")
+    wheel_image = first("wheel")
+    screenshots = [img for img in images if img.image_type == "screenshot"]
+    # The mix shows box, screen and logo together; it wins over the cover
+    hero_image = first("mix") or cover_image or next(iter(screenshots), None)
 
     context = {
         "game": game,

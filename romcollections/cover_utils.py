@@ -2,12 +2,15 @@
 
 import io
 import logging
+import os
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
-from django.conf import settings
 from django.core.validators import validate_slug
 from PIL import Image, ImageFilter
+
+from library.image_utils import get_image_storage_path
 
 if TYPE_CHECKING:
     from library.models import GameImage
@@ -27,20 +30,24 @@ COLLAGE_IMAGE_HEIGHT = 280  # Tall enough to fill vertical space
 COLLAGE_ROTATIONS = [-8, -4, 0, 4, 8]  # degrees for each image
 
 
-def _get_images_dir() -> Path:
-    """Get the directory for storing images."""
-    # Check dedicated image storage path first
-    image_path = getattr(settings, "IMAGE_STORAGE_PATH", None)
-    if image_path:
-        return Path(image_path)
-    # Fallback to ROM library root
-    library_root = getattr(settings, "ROM_LIBRARY_ROOT", None)
-    if library_root:
-        return Path(library_root) / "images"
-    if settings.MEDIA_ROOT:
-        return Path(settings.MEDIA_ROOT) / "images"
-    # Default to data/images/ in the project directory
-    return settings.BASE_DIR / "data" / "images"
+def atomic_write_bytes(dest_path: Path, data: bytes) -> None:
+    """Write ``data`` to ``dest_path`` atomically via a sibling temp file.
+
+    Creates parent directories if needed. A failed write leaves neither a
+    partial destination nor a temp file behind.
+
+    Args:
+        dest_path: Destination file path.
+        data: Raw bytes to write.
+    """
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    # Not NamedTemporaryFile: its 0600 mode would carry over to dest_path.
+    tmp_path = dest_path.with_name(f".tmp-{uuid.uuid4().hex}")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def get_collection_cover_dir(
@@ -58,7 +65,7 @@ def get_collection_cover_dir(
         Path to the collection's cover directory
     """
     validate_slug(collection_slug)
-    cover_dir = _get_images_dir() / "collections"
+    cover_dir = get_image_storage_path() / "collections"
     # Slugs are unique only within a creator's namespace. The database ID also
     # stays stable when a collection is renamed or its creator changes.
     if collection_id is not None:
@@ -87,7 +94,7 @@ def get_collection_cover_path(
 
 
 def resize_cover_image(
-    source_path: str | Path,
+    source: str | Path | BinaryIO,
     max_width: int = COVER_MAX_WIDTH,
     max_height: int = COVER_MAX_HEIGHT,
 ) -> bytes:
@@ -97,7 +104,7 @@ def resize_cover_image(
     defined by max_width and max_height.
 
     Args:
-        source_path: Path to source image file
+        source: Source image, as a path or a binary file object
         max_width: Maximum width in pixels
         max_height: Maximum height in pixels
 
@@ -108,7 +115,7 @@ def resize_cover_image(
         FileNotFoundError: If source file doesn't exist
         IOError: If image processing fails
     """
-    with Image.open(source_path) as img:
+    with Image.open(source) as img:
         # Convert to RGBA for consistent handling
         if img.mode != "RGBA":
             img = img.convert("RGBA")
@@ -121,8 +128,8 @@ def resize_cover_image(
         scale = min(width_ratio, height_ratio, 1.0)  # Don't upscale
 
         if scale < 1.0:
-            new_width = int(original_width * scale)
-            new_height = int(original_height * scale)
+            new_width = max(1, int(original_width * scale))
+            new_height = max(1, int(original_height * scale))
             img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
             logger.debug(
                 f"Resized cover from {original_width}x{original_height} "
@@ -309,11 +316,12 @@ def _add_drop_shadow(
     # Create shadow layer
     shadow = Image.new("RGBA", (new_width, new_height), (0, 0, 0, 0))
 
-    # Create shadow shape from alpha channel
+    # Create shadow shape from alpha channel, preserving shadow_color opacity
     if img.mode == "RGBA":
         alpha = img.split()[3]
+        scaled_alpha = alpha.point(lambda a: a * shadow_color[3] // 255)
         shadow_shape = Image.new("RGBA", img.size, shadow_color)
-        shadow_shape.putalpha(alpha)
+        shadow_shape.putalpha(scaled_alpha)
     else:
         shadow_shape = Image.new("RGBA", img.size, shadow_color)
 
@@ -338,6 +346,8 @@ def get_sample_game_images(
 ) -> list["GameImage"]:
     """Get sample game images from a collection for cover generation.
 
+    Bulk-prefetches matched games and their images to avoid N+1 queries.
+
     Args:
         collection: Collection instance
         image_type: Type of image to prefer ("cover", "screenshot", "mix")
@@ -346,37 +356,47 @@ def get_sample_game_images(
     Returns:
         List of GameImage objects
     """
-    images = []
-    seen_games = set()
+    from .search import prefetch_matched_games_for_entries
 
-    # Get matched games with images (ordered by collection position)
-    for entry in collection.entries.order_by("position"):
+    entries = list(collection.entries.order_by("position"))
+    if not entries:
+        return []
+
+    matched_games = prefetch_matched_games_for_entries(entries, prefetch_images=True)
+
+    # Preferred image type order depends on requested type
+    if image_type == "cover":
+        type_order = ("cover", "mix", "screenshot")
+    elif image_type == "screenshot":
+        type_order = ("screenshot", "mix", "cover")
+    else:  # mix
+        type_order = ("mix", "cover", "screenshot")
+
+    images = []
+    seen_games: set[int] = set()
+
+    for entry in entries:
         if len(images) >= limit:
             break
 
-        game = entry.get_matched_game()
+        game = matched_games.get((entry.game_name.lower(), entry.system_slug))
         if not game or game.pk in seen_games:
             continue
         seen_games.add(game.pk)
 
-        # Try preferred type first, then fallback
-        image = game.images.filter(image_type=image_type).first()
-        if not image:
-            # Fallback order depends on requested type
-            if image_type == "cover":
-                fallbacks = ["mix", "screenshot"]
-            elif image_type == "screenshot":
-                fallbacks = ["mix", "cover"]
-            else:  # mix
-                fallbacks = ["cover", "screenshot"]
+        images_by_type: dict[str, "GameImage"] = {}
+        for candidate in game.images.all():
+            images_by_type.setdefault(candidate.image_type, candidate)
 
-            for fallback in fallbacks:
-                image = game.images.filter(image_type=fallback).first()
-                if image:
-                    break
+        chosen = None
+        for preferred_type in type_order:
+            candidate = images_by_type.get(preferred_type)
+            if candidate and candidate.file_path and Path(candidate.file_path).exists():
+                chosen = candidate
+                break
 
-        if image and image.file_path and Path(image.file_path).exists():
-            images.append(image)
+        if chosen is not None:
+            images.append(chosen)
 
     # Reverse so position #1 is rightmost (placed last, fully visible)
     return images[::-1]

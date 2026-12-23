@@ -1,26 +1,83 @@
 """Management command to split ROMSets with ROMs from different sources."""
 
-import os
 from collections import defaultdict
+from pathlib import Path
 
 from django.core.management.base import BaseCommand
+from django.db import transaction
 
-from library.models import ROM, ROMSet
+from library.extensions import is_archive_extension
+from library.models import ROM, Game, ROMSet
+from library.romset_scoring import recalculate_default_romset
+from library.scanner import get_source_path
 
 
 def get_rom_source(rom: ROM) -> str:
-    """Get source identifier for a ROM.
+    """Return the source the scanner groups a ROM under.
 
-    For archived ROMs: archive_path + parent folder within archive
-    For loose files: parent directory
+    An archive that is itself the ROM (e.g. MAME) is its own source, so
+    variants in one folder stay separate ROMSets.
     """
-    if rom.archive_path:
-        if rom.path_in_archive:
-            parent_in_archive = os.path.dirname(rom.path_in_archive)
-            if parent_in_archive:
-                return f"{rom.archive_path}/{parent_in_archive}"
-        return rom.archive_path
-    return os.path.dirname(rom.file_path)
+    if not rom.archive_path and is_archive_extension(Path(rom.file_path).suffix):
+        return rom.file_path
+    return get_source_path(rom.file_path, rom.archive_path, rom.path_in_archive)
+
+
+def group_by_source(rom_set: ROMSet) -> list[tuple[str, list[ROM]]]:
+    """Group a ROMSet's ROMs by source.
+
+    Returns:
+        (source, ROMs) pairs. The ROMSet keeps the first one: the source it is
+        already labelled with if any ROM comes from there.
+    """
+    groups: dict[str, list[ROM]] = defaultdict(list)
+    for rom in rom_set.roms.all():
+        groups[get_rom_source(rom)].append(rom)
+    return sorted(groups.items(), key=lambda group: group[0] != rom_set.source_path)
+
+
+@transaction.atomic
+def split_rom_set(pk: int) -> int:
+    """Leave one source in a ROMSet and label it; move other ROMs to their own.
+
+    ROMs join the game's ROMSet for their source if there is one already.
+
+    Args:
+        pk: Primary key of the ROMSet
+
+    Returns:
+        Number of ROMSets created.
+    """
+    rom_set = ROMSet.objects.select_for_update().filter(pk=pk).first()
+    groups = group_by_source(rom_set) if rom_set else []
+    if not rom_set or not groups:
+        return 0  # Merged or deleted since the caller listed it
+
+    variant = {
+        "game_id": rom_set.game_id,
+        "region": rom_set.region,
+        "revision": rom_set.revision,
+    }
+    (kept_source, kept_roms), *others = groups
+    created_count = 0
+    for source, roms in others:
+        target, created = ROMSet.objects.get_or_create(**variant, source_path=source)
+        ROM.objects.filter(pk__in=[rom.pk for rom in roms]).update(rom_set=target)
+        created_count += created
+
+    if rom_set.source_path != kept_source:
+        existing = ROMSet.objects.filter(**variant, source_path=kept_source).first()
+        if existing:
+            ROM.objects.filter(pk__in=[rom.pk for rom in kept_roms]).update(
+                rom_set=existing
+            )
+            rom_set.delete()
+        else:
+            rom_set.source_path = kept_source
+            rom_set.save(update_fields=["source_path"])
+
+    recalculate_default_romset(Game.objects.get(pk=variant["game_id"]))
+    return created_count
 
 
 class Command(BaseCommand):
@@ -46,7 +103,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("DRY RUN - no changes will be made\n"))
 
         # Get all ROMSets, optionally filtered by system
-        romsets = ROMSet.objects.select_related("game__system").prefetch_related("roms")
+        romsets = ROMSet.objects.select_related("game").prefetch_related("roms")
         if system_slug:
             romsets = romsets.filter(game__system__slug=system_slug)
             self.stdout.write(f"Filtering by system: {system_slug}\n")
@@ -56,69 +113,26 @@ class Command(BaseCommand):
         total_new_romsets = 0
 
         for romset in romsets:
-            roms = list(romset.roms.all())
-            if not roms:
+            groups = group_by_source(romset)
+            if not groups:
                 continue
 
-            # Group ROMs by source
-            roms_by_source = defaultdict(list)
-            for rom in roms:
-                source = get_rom_source(rom)
-                roms_by_source[source].append(rom)
-
-            sources = list(roms_by_source.keys())
-
-            if len(sources) == 1:
-                # All ROMs from same source - just update source_path if needed
-                source = sources[0]
-                if romset.source_path != source:
-                    if not dry_run:
-                        romset.source_path = source
-                        romset.save(update_fields=["source_path"])
-                    total_updated += 1
-            else:
-                # Multiple sources - need to split
-                self.stdout.write(
-                    f"\nROMSet {romset.pk}: {romset.game.name} ({romset.region or 'no region'})"
-                )
-                self.stdout.write(
-                    f"  Has {len(roms)} ROMs from {len(sources)} sources:"
-                )
-
-                # Keep first source in original ROMSet, create new ones for others
-                primary_source = sources[0]
-                primary_roms = roms_by_source[primary_source]
-
-                self.stdout.write(
-                    f"  - Primary ({len(primary_roms)} ROMs): {primary_source}"
-                )
-
-                if not dry_run:
-                    romset.source_path = primary_source
-                    romset.save(update_fields=["source_path"])
-
-                # Create new ROMSets for other sources
-                for source in sources[1:]:
-                    source_roms = roms_by_source[source]
-                    self.stdout.write(
-                        f"  - New ROMSet ({len(source_roms)} ROMs): {source}"
-                    )
-
-                    if not dry_run:
-                        # Create new ROMSet
-                        new_romset = ROMSet.objects.create(
-                            game=romset.game,
-                            region=romset.region,
-                            revision=romset.revision,
-                            source_path=source,
-                        )
-                        # Move ROMs to new ROMSet
-                        ROM.objects.filter(pk__in=[r.pk for r in source_roms]).update(
-                            rom_set=new_romset
-                        )
-                        total_new_romsets += 1
-
+            if len(groups) > 1:
                 total_split += 1
+                self.stdout.write(
+                    f"\nROMSet {romset.pk}: {romset.game.name} "
+                    f"({romset.region or 'no region'}) "
+                    f"has ROMs from {len(groups)} sources:"
+                )
+                for source, roms in groups:
+                    self.stdout.write(f"  - {len(roms)} ROMs: {source}")
+            elif romset.source_path != groups[0][0]:
+                total_updated += 1
+            else:
+                continue
+
+            if not dry_run:
+                total_new_romsets += split_rom_set(romset.pk)
 
         # Summary
         self.stdout.write("")

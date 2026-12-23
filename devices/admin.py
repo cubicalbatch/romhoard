@@ -30,6 +30,7 @@ class DeviceAdminForm(forms.ModelForm):
     transfer_password = forms.CharField(
         widget=forms.PasswordInput(render_value=False),
         required=False,
+        strip=False,
         help_text="Leave blank to keep existing password",
     )
 
@@ -75,11 +76,23 @@ class DeviceAdmin(admin.ModelAdmin):
     prepopulated_fields = {"slug": ["name"]}
     list_filter = ["transfer_type", "has_wifi"]
     fieldsets = (
-        (None, {"fields": ("name", "slug", "description")}),
+        (None, {"fields": ("name", "slug", "description", "applied_preset")}),
         (
             "ROM Organization",
             {
                 "fields": ("root_path", "system_paths"),
+            },
+        ),
+        (
+            "Image Configuration",
+            {
+                "fields": (
+                    "include_images",
+                    "image_type",
+                    "image_path_template",
+                    "image_max_width",
+                ),
+                "classes": ("collapse",),
             },
         ),
         (
@@ -90,6 +103,7 @@ class DeviceAdmin(admin.ModelAdmin):
                     "transfer_type",
                     "transfer_host",
                     "transfer_port",
+                    "transfer_anonymous",
                     "transfer_user",
                     "transfer_password",
                     "transfer_path_prefix",

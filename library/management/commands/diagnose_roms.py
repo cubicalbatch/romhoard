@@ -23,8 +23,8 @@ from library.scanner import (
     build_extension_map,
     detect_system_details,
     is_bios_file,
+    plan_archive,
     resolve_folder_decision,
-    should_expand_archive,
 )
 from library.system_loader import get_systems_config
 
@@ -407,6 +407,22 @@ class Command(BaseCommand):
                                     kind="archive",
                                 )
                                 continue
+                            try:
+                                plan = plan_archive(
+                                    file_path, contents, systems, exclusive_map
+                                )
+                            except Exception:
+                                # The scanner reports the archive as failed
+                                # and keeps its stored ROMs.
+                                summary["archive_parse_errors"] += 1
+                                emit(
+                                    file_path,
+                                    extension,
+                                    None,
+                                    "archive_error",
+                                    kind="archive",
+                                )
+                                continue
                             emit(
                                 file_path,
                                 extension,
@@ -414,47 +430,19 @@ class Command(BaseCommand):
                                 "archive_contents",
                                 kind="archive",
                             )
-                            classified = [
-                                (item, None, "nested_archive")
-                                if archive.is_nested_archive(item.name)
-                                else (
-                                    item,
-                                    *detect_system_details(
-                                        file_path, systems, exclusive_map, item.name
-                                    ),
-                                )
-                                for item in contents
-                            ]
-                            valid = [
-                                item
-                                for item, item_system, _ in classified
-                                if item_system
-                            ]
-                            try:
-                                expanded = (
-                                    should_expand_archive(valid) if valid else False
-                                )
-                            except Exception:
-                                expanded = True
-                                summary["archive_parse_errors"] += 1
-                            first_valid = next(
-                                (
-                                    item.name
-                                    for item, item_system, _ in classified
-                                    if item_system
-                                ),
-                                None,
-                            )
-                            for item, item_system, item_reason in classified:
+                            imported = {id(member) for member in plan.imports}
+                            for member in plan.members:
                                 emit(
                                     file_path,
-                                    get_full_extension(item.name),
-                                    item_system,
-                                    item_reason,
+                                    get_full_extension(member.item.name),
+                                    member.system,
+                                    member.reason,
                                     kind="member",
-                                    member=item.name,
-                                    collapsed=not expanded and item.name != first_valid,
-                                    crc32=item.crc32,
+                                    member=member.item.name,
+                                    # Represented by another import: the
+                                    # archive's one ROM or a better dump
+                                    collapsed=id(member) not in imported,
+                                    crc32=member.item.crc32,
                                 )
                         else:
                             system, reason = detect_system_details(

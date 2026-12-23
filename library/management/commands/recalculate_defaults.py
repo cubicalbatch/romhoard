@@ -3,7 +3,7 @@
 from django.core.management.base import BaseCommand
 
 from library.models import Game
-from library.romset_scoring import get_best_romset, recalculate_default_romset
+from library.romset_scoring import get_best_romset
 
 
 class Command(BaseCommand):
@@ -31,7 +31,7 @@ class Command(BaseCommand):
         system_slug = options["system"]
         missing_only = options["missing_only"]
 
-        games = Game.objects.prefetch_related("rom_sets__roms")
+        games = Game.objects.select_related("system", "default_rom_set")
 
         if system_slug:
             games = games.filter(system__slug=system_slug)
@@ -50,16 +50,15 @@ class Command(BaseCommand):
         for game in games.iterator(chunk_size=100):
             total += 1
             best = get_best_romset(game)
+            if (best.pk if best else None) == game.default_rom_set_id:
+                continue
 
-            if best and best != game.default_rom_set:
-                if dry_run:
-                    old_name = (
-                        str(game.default_rom_set) if game.default_rom_set else "None"
-                    )
-                    self.stdout.write(f"{game.name}: {old_name} -> {best}")
-                else:
-                    recalculate_default_romset(game)
-                changed += 1
+            changed += 1
+            if dry_run:
+                self.stdout.write(f"{game.name}: {game.default_rom_set} -> {best}")
+            else:
+                game.default_rom_set = best
+                game.save(update_fields=["default_rom_set"])
 
         action = "Would update" if dry_run else "Updated"
         self.stdout.write("")

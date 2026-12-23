@@ -136,12 +136,28 @@ def fetch_json_from_url(url: str) -> dict:
         raise URLFetchError(f"Request failed: {e}") from e
 
 
+def _get_max_zip_size_bytes() -> int:
+    """Return the configured maximum ZIP size, defaulting to MAX_ZIP_SIZE_BYTES."""
+    from django.conf import settings
+
+    if settings.configured:
+        return getattr(settings, "COLLECTION_IMPORT_MAX_SIZE", MAX_ZIP_SIZE_BYTES)
+    return MAX_ZIP_SIZE_BYTES
+
+
+def _format_size_limit(max_bytes: int) -> str:
+    """Format a byte limit cleanly for error messages."""
+    if max_bytes >= 1024 * 1024:
+        return f"{max_bytes // 1024 // 1024}MB"
+    return f"{max_bytes} bytes"
+
+
 def fetch_zip_from_url(url: str, dest_path: str) -> None:
     """Fetch a ZIP file from a URL and save to a local path.
 
     Security measures:
     - Only http/https schemes allowed
-    - 200MB size limit
+    - Size limit from settings.COLLECTION_IMPORT_MAX_SIZE (fallback 200MB)
     - 10s connect timeout, 5 minute read timeout
     - Max 3 redirects
 
@@ -150,9 +166,10 @@ def fetch_zip_from_url(url: str, dest_path: str) -> None:
         dest_path: Local file path to save the ZIP to
 
     Raises:
-        URLFetchError: If fetching fails
+        URLFetchError: If fetching or writing the file fails
     """
     url = validate_url(url)
+    max_zip_size = _get_max_zip_size_bytes()
 
     temp_path = None
     try:
@@ -172,9 +189,9 @@ def fetch_zip_from_url(url: str, dest_path: str) -> None:
                 content_length = response.headers.get("content-length")
                 if content_length:
                     try:
-                        if int(content_length) > MAX_ZIP_SIZE_BYTES:
+                        if int(content_length) > max_zip_size:
                             raise URLFetchError(
-                                f"File too large (max {MAX_ZIP_SIZE_BYTES // 1024 // 1024}MB)"
+                                f"File too large (max {_format_size_limit(max_zip_size)})"
                             )
                     except ValueError:
                         pass
@@ -190,9 +207,9 @@ def fetch_zip_from_url(url: str, dest_path: str) -> None:
                     temp_path = f.name
                     for chunk in response.iter_bytes(chunk_size=8192):
                         total_size += len(chunk)
-                        if total_size > MAX_ZIP_SIZE_BYTES:
+                        if total_size > max_zip_size:
                             raise URLFetchError(
-                                f"File too large (max {MAX_ZIP_SIZE_BYTES // 1024 // 1024}MB)"
+                                f"File too large (max {_format_size_limit(max_zip_size)})"
                             )
                         f.write(chunk)
                 os.replace(temp_path, dest_path)
@@ -205,6 +222,11 @@ def fetch_zip_from_url(url: str, dest_path: str) -> None:
         raise URLFetchError(f"HTTP error {e.response.status_code}") from e
     except (httpx.RequestError, httpx.InvalidURL) as e:
         raise URLFetchError(f"Request failed: {e}") from e
+    except OSError as e:
+        raise URLFetchError(f"Failed to save downloaded file: {e}") from e
     finally:
         if temp_path is not None:
-            Path(temp_path).unlink(missing_ok=True)
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError:
+                pass

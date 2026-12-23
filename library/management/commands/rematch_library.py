@@ -14,21 +14,28 @@ from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
+from library.lookup.base import LookupResult
 from library.metadata.matcher import (
     _get_game_cache_path,
     _get_image_storage_path,
     _identify_game,
     apply_metadata_to_game,
-    save_metadata_cache,
 )
 from library.metadata.screenscraper import (
     ALLOWED_MEDIA_TYPES,
     ScreenScraperClient,
+    ScreenScraperRateLimited,
+    get_pause_until,
     screenscraper_available,
 )
 from library.models import Game, GameImage, ScreenScraperLookupCache, System
 
 logger = logging.getLogger(__name__)
+
+# Collection placeholders without ROMs; their IDs come from the collection.
+ROMLESS_COLLECTION_GAME = Q(
+    name_source=Game.SOURCE_COLLECTION, rom_sets__isnull=True
+)
 
 
 class Command(BaseCommand):
@@ -69,7 +76,12 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Run matching pipeline without modifying database records",
+            help=(
+                "Evaluate matching without changing games or images. Its "
+                "lookups still store ScreenScraper's CRC/romnom answers in "
+                "the lookup cache and update the quota/pause state, as every "
+                "lookup does"
+            ),
         )
         parser.add_argument(
             "--pending-only",
@@ -87,6 +99,12 @@ class Command(BaseCommand):
         dry_run = options.get("dry_run", False)
         pending_only = options.get("pending_only", False)
 
+        system = None
+        if system_slug:
+            system = System.objects.filter(slug=system_slug).first()
+            if system is None:
+                raise CommandError(f"Unknown system: {system_slug}")
+
         # Verify ScreenScraper credentials. API base defaults to the official
         # ScreenScraper endpoint; SCREENSCRAPER_API_BASE overrides it (e.g. to
         # point at the local development caching proxy).
@@ -101,10 +119,20 @@ class Command(BaseCommand):
         if baseline_only:
             return
 
+        # Unmatching and then being refused every lookup would lose all matches.
+        paused_until = get_pause_until()
+        if paused_until:
+            raise CommandError(
+                f"ScreenScraper is paused until {paused_until}; nothing was changed."
+            )
+
         # Snapshot individual game states for before/after comparison
         games_qs = Game.objects.select_related("system")
-        if system_slug:
-            games_qs = games_qs.filter(system__slug=system_slug)
+        if system:
+            games_qs = games_qs.filter(system=system)
+        if preserve_romless:
+            games_qs = games_qs.exclude(ROMLESS_COLLECTION_GAME)
+            self.stdout.write("Preserving curated collection IDs on placeholder entries without ROMs.")
         if pending_only:
             games_qs = games_qs.filter(
                 screenscraper_id__isnull=True,
@@ -125,15 +153,21 @@ class Command(BaseCommand):
         initial_images_count = GameImage.objects.count()
 
         if dry_run:
-            self.stdout.write(self.style.WARNING("\n[DRY RUN] Running match evaluation without modifying the database..."))
+            self.stdout.write(
+                self.style.WARNING(
+                    "\n[DRY RUN] Evaluating matches without changing games "
+                    "(lookups still fill the lookup cache)..."
+                )
+            )
             results = self._run_matching_pass(games_qs, workers, dry_run=True)
             self._print_dry_run_report(baseline, results)
+            self._check_complete(results)
             return
 
         # 2. Unmatch Phase
         if not skip_unmatch and not pending_only:
             self.stdout.write(self.style.WARNING("\n=== UNMATCHING GAMES ==="))
-            self._unmatch_games(system_slug, preserve_romless=preserve_romless)
+            self._unmatch_games(games_qs, system)
             # Verify images count after unmatching
             current_images = GameImage.objects.count()
             self.stdout.write(
@@ -166,6 +200,29 @@ class Command(BaseCommand):
         if report_path:
             self._write_markdown_report(report_path, baseline, final_stats, transitions, duration, initial_images_count, final_images_count)
             self.stdout.write(self.style.SUCCESS(f"Report saved to {report_path}"))
+
+        self._check_complete(results)
+
+    def _check_complete(self, results: dict) -> None:
+        """Report games the matching pass reached no verdict on.
+
+        Raises:
+            CommandError: When a ScreenScraper pause cut the pass short.
+        """
+        if results.get("errors"):
+            self.stdout.write(
+                self.style.WARNING(
+                    f"{results['errors']} games failed with an error (see the log) "
+                    "and stay pending."
+                )
+            )
+        if results.get("paused_until"):
+            unprocessed = results["total"] - results["processed"]
+            raise CommandError(
+                f"ScreenScraper is paused until {results['paused_until']}; "
+                f"{unprocessed} games were not processed. "
+                "Continue later with --pending-only."
+            )
 
     def _collect_stats(self, system_slug: str | None = None) -> dict:
         """Gather current matching statistics for library or system."""
@@ -249,31 +306,26 @@ class Command(BaseCommand):
             self.stdout.write(f"    {mt}: {count}")
         self.stdout.write("=" * 80 + "\n")
 
-    def _unmatch_games(self, system_slug: str | None = None, preserve_romless: bool = False):
-        """Unmatch games by clearing matching flags and clearing app-level lookup cache."""
+    def _unmatch_games(self, games_qs, system: System | None = None):
+        """Clear the matching fields of games and the app-level lookup cache.
+
+        Args:
+            games_qs: Games to unmatch
+            system: System whose cached lookups to clear; None clears all
+        """
         with transaction.atomic():
             # 1. Clear ScreenScraperLookupCache in PostgreSQL so 30-day misses and stale entries don't block
-            if system_slug:
-                sys_obj = System.objects.get(slug=system_slug)
-                sids = sys_obj.all_screenscraper_ids
+            if system:
+                sids = system.all_screenscraper_ids
                 ScreenScraperLookupCache.objects.filter(system_id__in=sids).delete()
-                self.stdout.write(f"Cleared ScreenScraperLookupCache for system '{system_slug}' (IDs: {sids})")
+                self.stdout.write(f"Cleared ScreenScraperLookupCache for system '{system.slug}' (IDs: {sids})")
             else:
                 ScreenScraperLookupCache.objects.all().delete()
                 self.stdout.write("Cleared all ScreenScraperLookupCache entries in PostgreSQL.")
 
-            # 2. Reset Game matching fields (screenscraper_id, metadata_updated_at, metadata_match_failed)
-            qs = Game.objects.all()
-            if system_slug:
-                qs = qs.filter(system__slug=system_slug)
-            if preserve_romless:
-                qs = qs.exclude(name_source=Game.SOURCE_COLLECTION, rom_sets__isnull=True)
-                self.stdout.write("Preserving curated collection IDs on placeholder entries without ROMs.")
-
-            count = qs.count()
-            # Reset screenscraper-named titles back to filename source so renaming logic applies cleanly
-            qs.filter(name_source=Game.SOURCE_SCREENSCRAPER).update(name_source=Game.SOURCE_FILENAME)
-            qs.update(
+            # 2. Reset screenscraper-named titles back to filename source so renaming logic applies cleanly
+            games_qs.filter(name_source=Game.SOURCE_SCREENSCRAPER).update(name_source=Game.SOURCE_FILENAME)
+            count = games_qs.update(
                 screenscraper_id=None,
                 metadata_updated_at=None,
                 metadata_match_failed=False,
@@ -281,7 +333,16 @@ class Command(BaseCommand):
             self.stdout.write(f"Reset matching status for {count} games (images remain completely untouched).")
 
     def _run_matching_pass(self, games_qs, workers: int, dry_run: bool = False) -> dict:
-        """Run the matching pipeline concurrently across games."""
+        """Run the matching pipeline concurrently across games.
+
+        Only a lookup that completed without a match marks a game as failed.
+        When ScreenScraper pauses calls, or the user interrupts, running
+        lookups finish and queued games are dropped untouched.
+
+        Returns:
+            Counters: total, processed (any verdict), matched, failed, merged,
+            errors, match_types, and paused_until if a pause ended the pass.
+        """
         game_ids = list(games_qs.values_list("pk", flat=True))
         total_games = len(game_ids)
         self.stdout.write(f"Processing {total_games} games...")
@@ -289,120 +350,121 @@ class Command(BaseCommand):
         client = ScreenScraperClient()
         write_lock = threading.Lock()
         counter_lock = threading.Lock()
+        stop = threading.Event()
 
         stats = {
+            "total": total_games,
             "processed": 0,
             "matched": 0,
             "failed": 0,
             "merged": 0,
+            "errors": 0,
             "match_types": defaultdict(int),
+            "paused_until": None,
         }
 
         start_time = time.time()
 
-        def process_game(game_id: int):
+        def record(outcome: str, match_type: str = "") -> None:
+            """Count one game's verdict."""
+            with counter_lock:
+                stats["processed"] += 1
+                stats[outcome] += 1
+                if match_type:
+                    stats["match_types"][match_type] += 1
+
+        def save_match(game_id: int, result: LookupResult, metadata: dict | None) -> bool:
+            """Store a match; False when the game was merged away meanwhile."""
+            with write_lock:
+                game = Game.objects.select_related("system").filter(pk=game_id).first()
+                if game is None:
+                    return False
+
+                if not metadata or not metadata.get("id"):
+                    game.screenscraper_id = result.screenscraper_id
+                    game.metadata_updated_at = timezone.now()
+                    game.metadata_match_failed = False
+                    game.save(
+                        update_fields=[
+                            "screenscraper_id",
+                            "metadata_updated_at",
+                            "metadata_match_failed",
+                        ]
+                    )
+                    return True
+
+                metadata["_match_type"] = result.match_type
+                metadata["_matched_system_id"] = (
+                    result.matched_system_id or game.system.screenscraper_id
+                )
+                if result.match_type in ("crc32", "romnom") and result.name:
+                    metadata["_screenscraper_name"] = result.raw_name
+
+                # Merges the game into another one that already has this ID,
+                # and caches metadata.json for the game that remains
+                if not apply_metadata_to_game(game, metadata):
+                    return False
+                Game.objects.filter(
+                    system=game.system, screenscraper_id=metadata["id"]
+                ).update(metadata_match_failed=False)
+                return True
+
+        def save_failure(game_id: int) -> None:
+            """Flag a game ScreenScraper does not know."""
+            with write_lock:
+                game = Game.objects.select_related("system").filter(pk=game_id).first()
+                if game is None:
+                    return
+                game.metadata_match_failed = True
+                game.save(update_fields=["metadata_match_failed"])
+                # Remove stale metadata.json so future lookups don't resurrect failed match
+                _get_game_cache_path(game, _get_image_storage_path()).unlink(missing_ok=True)
+
+        def match_game(game_id: int) -> None:
+            """Look up one game, store the verdict and count it."""
+            game = Game.objects.select_related("system").filter(pk=game_id).first()
+            if game is None:
+                record("merged")
+                return
+            if not game.system.all_screenscraper_ids:
+                record("failed")
+                return
+
+            result = _identify_game(game, client)
+            if not result or not result.screenscraper_id:
+                if not dry_run:
+                    save_failure(game_id)
+                record("failed")
+                return
+
+            if not dry_run:
+                metadata = client.get_game_info(
+                    result.screenscraper_id,
+                    media_types=ALLOWED_MEDIA_TYPES,
+                    game_name=result.name or game.name,
+                    system_id=result.matched_system_id or game.system.screenscraper_id,
+                )
+                if not save_match(game_id, result, metadata):
+                    record("merged")
+                    return
+            record("matched", result.match_type)
+
+        def process_game(game_id: int) -> None:
+            """Match one game, retrying transient network errors."""
+            max_retries = 3
             try:
-                max_retries = 3
                 for attempt in range(max_retries):
+                    if stop.is_set():
+                        return
                     try:
-                        try:
-                            game = Game.objects.select_related("system").get(pk=game_id)
-                        except Game.DoesNotExist:
-                            with counter_lock:
-                                stats["merged"] += 1
-                                stats["processed"] += 1
-                            return {"game_id": game_id, "status": "merged_away"}
-
-                        if not game.system.all_screenscraper_ids:
-                            with counter_lock:
-                                stats["failed"] += 1
-                                stats["processed"] += 1
-                            return {"game_id": game_id, "status": "no_system_mapping"}
-
-                        result = _identify_game(game, client)
-
-                        if result and result.screenscraper_id:
-                            matched_id = result.screenscraper_id
-                            matched_sys_id = result.matched_system_id or game.system.screenscraper_id
-                            match_type = result.match_type
-
-                            if not dry_run:
-                                # Fetch full metadata from proxy
-                                metadata = client.get_game_info(
-                                    matched_id,
-                                    media_types=ALLOWED_MEDIA_TYPES,
-                                    game_name=result.name or game.name,
-                                    system_id=matched_sys_id,
-                                )
-
-                                with write_lock:
-                                    try:
-                                        g = Game.objects.select_related("system").get(pk=game_id)
-                                    except Game.DoesNotExist:
-                                        with counter_lock:
-                                            stats["merged"] += 1
-                                            stats["processed"] += 1
-                                        return {"game_id": game_id, "status": "merged_away"}
-
-                                    if metadata and metadata.get("id"):
-                                        metadata["_match_type"] = match_type
-                                        metadata["_matched_system_id"] = matched_sys_id
-                                        if match_type in ("crc32", "romnom") and result.name:
-                                            metadata["_screenscraper_name"] = result.raw_name
-
-                                        # apply_metadata_to_game will handle duplicate merge and metadata update
-                                        apply_metadata_to_game(g, metadata)
-                                        if Game.objects.filter(pk=g.pk).exists():
-                                            save_metadata_cache(g, metadata)
-                                    else:
-                                        g.screenscraper_id = matched_id
-                                        g.metadata_updated_at = timezone.now()
-                                        g.save(update_fields=["screenscraper_id", "metadata_updated_at"])
-
-                            with counter_lock:
-                                stats["matched"] += 1
-                                stats["match_types"][match_type] += 1
-                                stats["processed"] += 1
-
-                            return {
-                                "game_id": game_id,
-                                "status": "matched",
-                                "screenscraper_id": matched_id,
-                                "match_type": match_type,
-                            }
-                        else:
-                            if not dry_run:
-                                with write_lock:
-                                    try:
-                                        g = Game.objects.get(pk=game_id)
-                                        g.metadata_match_failed = True
-                                        g.save(update_fields=["metadata_match_failed"])
-                                        # Remove stale metadata.json so future lookups don't resurrect failed match
-                                        cache_file = _get_game_cache_path(g, _get_image_storage_path())
-                                        if cache_file.exists():
-                                            cache_file.unlink()
-                                    except Game.DoesNotExist:
-                                        pass
-
-                            with counter_lock:
-                                stats["failed"] += 1
-                                stats["processed"] += 1
-
-                            return {"game_id": game_id, "status": "failed"}
-
+                        match_game(game_id)
+                        return
+                    except ScreenScraperRateLimited as e:
+                        stats["paused_until"] = e.retry_after
+                        stop.set()
+                        return
                     except (requests.exceptions.RequestException, ConnectionError) as e:
-                        if attempt < max_retries - 1:
-                            backoff = 2 ** attempt
-                            logger.warning(
-                                "Transient network error matching game %s (attempt %d/%d): %s. Retrying in %ds...",
-                                game_id,
-                                attempt + 1,
-                                max_retries,
-                                e,
-                                backoff,
-                            )
-                            time.sleep(backoff)
-                        else:
+                        if attempt == max_retries - 1:
                             logger.error(
                                 "Failed matching game %s after %d attempts due to network error: %s",
                                 game_id,
@@ -410,31 +472,46 @@ class Command(BaseCommand):
                                 e,
                             )
                             raise
-
+                        backoff = 2 ** attempt
+                        logger.warning(
+                            "Transient network error matching game %s (attempt %d/%d): %s. Retrying in %ds...",
+                            game_id,
+                            attempt + 1,
+                            max_retries,
+                            e,
+                            backoff,
+                        )
+                        time.sleep(backoff)
             finally:
                 connection.close()
 
-        # Run with ThreadPoolExecutor
         last_report = time.time()
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(process_game, gid) for gid in game_ids]
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    logger.exception("Unexpected error processing game: %s", e)
-                now = time.time()
-                if now - last_report > 2.0 or stats["processed"] == total_games:
-                    elapsed = now - start_time
-                    rate = (stats["matched"] / stats["processed"] * 100) if stats["processed"] else 0.0
-                    speed = stats["processed"] / elapsed if elapsed > 0 else 0
-                    sys.stdout.write(
-                        f"\rProgress: {stats['processed']}/{total_games} ({stats['processed']/total_games*100:5.1f}%) | "
-                        f"Matched: {stats['matched']} ({rate:5.1f}%) | Failed: {stats['failed']} | "
-                        f"Merged: {stats['merged']} | {speed:.1f} games/s"
-                    )
-                    sys.stdout.flush()
-                    last_report = now
+            try:
+                futures = [executor.submit(process_game, gid) for gid in game_ids]
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as e:
+                        stats["errors"] += 1
+                        logger.exception("Unexpected error processing game: %s", e)
+                    now = time.time()
+                    if now - last_report > 2.0 or stats["processed"] == total_games:
+                        elapsed = now - start_time
+                        rate = (stats["matched"] / stats["processed"] * 100) if stats["processed"] else 0.0
+                        speed = stats["processed"] / elapsed if elapsed > 0 else 0
+                        sys.stdout.write(
+                            f"\rProgress: {stats['processed']}/{total_games} ({stats['processed']/total_games*100:5.1f}%) | "
+                            f"Matched: {stats['matched']} ({rate:5.1f}%) | Failed: {stats['failed']} | "
+                            f"Merged: {stats['merged']} | {speed:.1f} games/s"
+                        )
+                        sys.stdout.flush()
+                        last_report = now
+            except BaseException:
+                # Ctrl+C: leaving the executor waits for its threads, so make
+                # the queued games return at once.
+                stop.set()
+                raise
 
         sys.stdout.write("\n")
         return stats
@@ -454,6 +531,7 @@ class Command(BaseCommand):
 
         newly_matched = []
         newly_failed = []
+        left_pending = []
         id_changed = []
         merged_games = []
 
@@ -466,13 +544,16 @@ class Command(BaseCommand):
             if not old["matched"] and new["matched"]:
                 newly_matched.append({"pk": pk, "old": old, "new": new})
             elif old["matched"] and not new["matched"]:
-                newly_failed.append({"pk": pk, "old": old, "new": new})
+                # Games the pass never judged are not regressions
+                group = newly_failed if new["failed"] else left_pending
+                group.append({"pk": pk, "old": old, "new": new})
             elif old["matched"] and new["matched"] and old["screenscraper_id"] != new["screenscraper_id"]:
                 id_changed.append({"pk": pk, "old": old, "new": new})
 
         return {
             "newly_matched": newly_matched,
             "newly_failed": newly_failed,
+            "left_pending": left_pending,
             "id_changed": id_changed,
             "merged_games": merged_games,
         }
@@ -525,6 +606,7 @@ class Command(BaseCommand):
         self.stdout.write("\nTransition Highlights:")
         self.stdout.write(f"  Newly Matched Games: {len(transitions['newly_matched'])}")
         self.stdout.write(f"  Newly Failed Games:  {len(transitions['newly_failed'])}")
+        self.stdout.write(f"  Left Pending:        {len(transitions['left_pending'])}")
         self.stdout.write(f"  Changed Match IDs:   {len(transitions['id_changed'])}")
         self.stdout.write(f"  Merged Duplicates:   {len(transitions['merged_games'])}")
 
@@ -572,6 +654,7 @@ class Command(BaseCommand):
             f"- **Final Library Match Rate:**   **{f_ov['matched']} / {f_ov['total']} ({f_ov['rate']:.2f}%)** ({delta_str})",
             f"- **Newly Matched Games:** {len(transitions['newly_matched'])}",
             f"- **Newly Failed (Regressions):** {len(transitions['newly_failed'])}",
+            f"- **Left Pending (not processed):** {len(transitions['left_pending'])}",
             f"- **Consolidated Duplicates (Merged):** {len(transitions['merged_games'])}",
             f"- **Image Integrity:** Baseline {img_before} images -> Final {img_after} images (100% preserved)",
             "",

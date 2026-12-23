@@ -10,7 +10,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from django.conf import settings
 from django.db import DatabaseError, IntegrityError, models, transaction
@@ -46,10 +46,17 @@ logger = logging.getLogger(__name__)
 # a cancelled scan keeps going beyond the file it is working on.
 PROGRESS_INTERVAL_SECONDS = 1.0
 
-# BIOS file names: emulator names start with "bios" plus a non-letter
-# ("bios.bin", "bios7.bin", "bios_CD_U.bin"), No-Intro names with a "[BIOS]"
-# tag. A following letter means a title such as "BioShock" or "Biosphere".
-BIOS_FILENAME_PATTERN = re.compile(r"bios(?![a-z])|\[bios\]", re.IGNORECASE)
+# BIOS file names: the word "bios" in the title, before the first tag
+# ("bios7.bin", "gba_bios.bin", "GBA BIOS.zip"; a neighbouring letter means a
+# title such as "BioShock" or "Symbiosis"), or an exact "[BIOS]"/"(BIOS)" tag
+# (No-Intro's "[BIOS] Game Boy Advance (World).gba"). A tag that merely
+# mentions a BIOS describes a game: "[req BS-X bios]", "(No BIOS)",
+# "(Uni-BIOS)". So does a title combining a game with its BIOS: only the part
+# before a " + " counts (GoodSNES's "Poi Poi Ninja + ST BIOS"; some tools turn
+# the "+" into a run of spaces).
+BIOS_TITLE_PATTERN = re.compile(r"(?<![a-z])bios(?![a-z])", re.IGNORECASE)
+BIOS_TAG_PATTERN = re.compile(r"\[bios\]|\(bios\)", re.IGNORECASE)
+TITLE_COMBINATION_PATTERN = re.compile(r"\s\+\s|\s{3,}")
 
 # Version of the scanner's classification code: which files are imported as
 # ROMs, and under which system. Bump it when a change to this module or to
@@ -58,7 +65,7 @@ BIOS_FILENAME_PATTERN = re.compile(r"bios(?![a-z])|\[bios\]", re.IGNORECASE)
 # classification_rules_fingerprint() with the one last applied and, when they
 # differ, rescans every saved path (manage.py rescan_if_rules_changed).
 # Edits to systems.json and non_rom_extensions.json need no bump.
-SCANNER_RULES_VERSION = 1
+SCANNER_RULES_VERSION = 2
 
 # systems.json fields the scanner classifies with, and the value an entry
 # that omits one gets (as sync_systems fills it in). The name counts because
@@ -166,28 +173,6 @@ def get_library_root() -> str:
     return getattr(settings, "ROM_LIBRARY_ROOT", "")
 
 
-def to_storage_path(absolute_path: str) -> str:
-    """Convert an absolute path to a storage path.
-
-    If ROM_LIBRARY_ROOT is set, returns a relative path.
-    Otherwise returns the absolute path unchanged.
-    """
-    library_root = get_library_root()
-    if not library_root:
-        return absolute_path
-
-    # Normalize the library root
-    library_root = os.path.abspath(library_root)
-    if not library_root.endswith(os.sep):
-        library_root += os.sep
-
-    # Convert to relative if under library root
-    if absolute_path.startswith(library_root):
-        return absolute_path[len(library_root) :]
-
-    return absolute_path
-
-
 def to_absolute_path(storage_path: str) -> str:
     """Convert a storage path to an absolute path.
 
@@ -208,8 +193,11 @@ def is_bios_file(filename: str, file_path: str) -> bool:
     """
     Check if a file is a BIOS file based on filename or path.
 
-    A file is BIOS when its name matches BIOS_FILENAME_PATTERN (so
-    "BioShock (USA).iso" is a game) or any folder in its path is "bios".
+    A file is BIOS when its title (the name before the first tag, up to a
+    " + " naming what it is combined with) holds the word "bios", when it has
+    a "[BIOS]" or "(BIOS)" tag, or when any folder in its path is "bios".
+    "BioShock (USA).iso", "Game (No BIOS).chd" and "Game + ST BIOS (ST).smc"
+    are games.
 
     Args:
         filename: The file name (e.g., "bios.bin")
@@ -218,7 +206,9 @@ def is_bios_file(filename: str, file_path: str) -> bool:
     Returns:
         True if the file is a BIOS file, False otherwise
     """
-    if BIOS_FILENAME_PATTERN.match(filename):
+    title = re.split(r"[(\[]", filename, maxsplit=1)[0]
+    title = TITLE_COMBINATION_PATTERN.split(title, maxsplit=1)[0]
+    if BIOS_TITLE_PATTERN.search(title) or BIOS_TAG_PATTERN.search(filename):
         return True
 
     # Check if any directory component in the path is "bios" (case-insensitive)
@@ -230,15 +220,23 @@ def is_bios_file(filename: str, file_path: str) -> bool:
     return False
 
 
+def _has_image_word(path_lower: str, *words: str) -> bool:
+    """Whether a word starts somewhere in the path ("boxart", "_box", not
+    "xbox")."""
+    return any(re.search(rf"(?<![a-z]){word}", path_lower) for word in words)
+
+
 def detect_image_type(file_path: str) -> str:
-    """Detect image type from filepath patterns."""
+    """Detect image type from words in its path ("box", "cover", "mix",
+    "screenshot"); pass the path below the scan root, so where the library
+    is mounted says nothing."""
     path_lower = file_path.lower()
 
-    if "mix" in path_lower:
+    if _has_image_word(path_lower, "mix"):
         return "mix"
 
-    has_cover = "box" in path_lower or "cover" in path_lower
-    has_screenshot = "screenshot" in path_lower
+    has_cover = _has_image_word(path_lower, "box", "cover")
+    has_screenshot = _has_image_word(path_lower, "screenshot")
 
     if has_cover and has_screenshot:
         return "mix"
@@ -248,6 +246,32 @@ def detect_image_type(file_path: str) -> str:
         return "screenshot"
 
     return ""
+
+
+def scanned_image_type(relative_path: str, game: Game) -> str:
+    """Type of a scanned image of a game.
+
+    Words in its path decide (detect_image_type). An image without one,
+    named exactly like one of the game's ROM files ("Game (USA).png" next to
+    "Game (USA).nes", case aside), is the game's cover unless it already has
+    one.
+
+    Args:
+        relative_path: Image path below the scan root
+        game: Game the image was matched to
+
+    Returns:
+        A GameImage.image_type value; "" when unknown.
+    """
+    image_type = detect_image_type(relative_path)
+    if image_type or game.images.filter(image_type="cover").exists():
+        return image_type
+    stem = Path(relative_path).stem.casefold()
+    rom_names = ROM.objects.filter(rom_set__game=game).values_list(
+        "file_name", flat=True
+    )
+    named_like_a_rom = any(Path(name).stem.casefold() == stem for name in rom_names)
+    return "cover" if named_like_a_rom else ""
 
 
 def build_extension_map(systems: list) -> dict:
@@ -338,7 +362,7 @@ def detect_system_details(
         # The blocklist yields only to the claimant's own folder context, or
         # to a binary file on disk: text formats never contain NUL bytes.
         if exclusive_system is not None and (
-            exclusive_system is folder_system
+            exclusive_system == folder_system
             or (not internal_path and is_binary_file(file_path))
         ):
             return exclusive_system, "exclusive_extension"
@@ -347,7 +371,7 @@ def detect_system_details(
     if folder_system is not None:
         if is_acceptable_extension(extension, folder_system):
             # Keep the common same-system exclusive reason stable.
-            if exclusive_system is folder_system:
+            if exclusive_system == folder_system:
                 return folder_system, "exclusive_extension"
             return folder_system, folder_reason
         if exclusive_system is not None:
@@ -403,7 +427,11 @@ def normalize_name_for_matching(name: str) -> str:
     return name
 
 
-def match_image_to_game(image_name: str, system: System) -> Optional[Game]:
+def match_image_to_game(
+    image_name: str,
+    system: System,
+    games_with_normalized: list[tuple[Game, str]] | None = None,
+) -> Optional[Game]:
     """
     Find a game matching the image filename using smart matching.
 
@@ -421,24 +449,34 @@ def match_image_to_game(image_name: str, system: System) -> Optional[Game]:
     Args:
         image_name: Image filename without extension (e.g., "Wario Land 4")
         system: System to search within
+        games_with_normalized: Optional preloaded list of (Game, normalized_name)
+            pairs for this system to avoid repeated DB queries during scans
 
     Returns:
         Game instance or None if no match
     """
     normalized_image = normalize_name_for_matching(image_name)
-    games = list(Game.objects.filter(system=system))
+    if not normalized_image:
+        return None
+
+    if games_with_normalized is None:
+        games_with_normalized = [
+            (game, normalize_name_for_matching(game.name))
+            for game in Game.objects.filter(system=system)
+        ]
 
     # Strategy 1: Exact normalized match (highest priority)
-    for game in games:
-        if normalize_name_for_matching(game.name) == normalized_image:
+    for game, game_norm in games_with_normalized:
+        if game_norm == normalized_image:
             return game
 
     # Strategy 2 & 3: Prefix matching with scoring
     # Find all matches and pick the best one
     matches = []
 
-    for game in games:
-        game_norm = normalize_name_for_matching(game.name)
+    for game, game_norm in games_with_normalized:
+        if not game_norm:
+            continue
 
         # Check if game name starts with image name
         if game_norm.startswith(normalized_image):
@@ -610,46 +648,313 @@ def filter_rom_files_in_archive(
     Returns:
         List of ArchiveInfo objects that are valid ROM files
     """
+    raw_exclusive = getattr(system, "exclusive_extensions", None)
+    exclusive_exts = (
+        {e.lower() for e in raw_exclusive}
+        if isinstance(raw_exclusive, (list, tuple, set))
+        else set()
+    )
+
     valid = []
     for item in contents:
         # Skip nested archives - treat them as opaque files
         if archive_utils.is_nested_archive(item.name):
             continue
 
-        # Check if extension is valid for this system
         ext = get_full_extension(item.name)
-        if ext in system.extensions:
+        if not ext:
+            continue
+
+        # Skip blocklisted non-ROM extensions unless exclusively claimed by
+        # this system (e.g. Genesis .md).
+        if is_non_rom_extension(ext) and ext not in exclusive_exts:
+            continue
+
+        # Check if extension is valid for this system (case-insensitive)
+        if is_acceptable_extension(ext, system):
             valid.append(item)
 
     return valid
 
 
-def should_expand_archive(
-    rom_files: list[archive_utils.ArchiveInfo], arcade: bool = False
-) -> bool:
-    """Determine whether an archive should be expanded into individual games.
+# Disc sheets and playlists name the other files of their game; an archive
+# holding one is a single disc game, whatever its members' tags say.
+DISC_SHEET_EXTENSIONS = {".cue", ".gdi", ".m3u", ".ccd", ".toc", ".mds"}
 
-    Archives containing multiple ROMs with different parsed game names are
-    expanded; files sharing one game name are treated as a single game
-    (e.g., multi-disc).
+# Tags numbering a game's floppy disks or tape sides: "(Disk 1 of 2)",
+# "(Disk B)", "[Side A]". Like disc numbers, they mark files that only work
+# together.
+MEDIA_NUMBER_TAG = re.compile(r"[(\[](?:disk|side)\s*(?:\d+|[a-z])\b", re.IGNORECASE)
+
+# GoodTools dump flags and their rank (lower is better). A plain dump, with
+# none of these flags, ranks PLAIN_DUMP_RANK. Translations rank with hacks:
+# they are modified dumps, not another release.
+VERIFIED_DUMP_FLAG = "!"
+PLAIN_DUMP_RANK = 1
+DUMP_FLAG_RANKS = (
+    (re.compile(r"a\d*"), 2),  # alternate
+    (re.compile(r"f\d*|BF"), 3),  # fixed
+    (re.compile(r"o\d*"), 4),  # overdump
+    (re.compile(r"T[+-].*"), 5),  # translation
+    (re.compile(r"h(?:\d.*|[A-Z].*)?"), 6),  # hack
+    (re.compile(r"p\d*"), 7),  # pirate
+    (re.compile(r"t\d*(?:\+\d*)?"), 8),  # trainer
+    (re.compile(r"b\d*"), 9),  # bad dump
+)
+
+
+@dataclass(frozen=True)
+class ArchiveMember:
+    """A member of a regular archive and the scanner's verdict on it.
+
+    Attributes:
+        item: The member as listed in the archive
+        system: System it would be imported under, or None when skipped
+        reason: Why: "nested_archive", "bios", or a detect_system_details()
+            reason
+    """
+
+    item: archive_utils.ArchiveInfo
+    system: Optional[System]
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ArchivePlan:
+    """What a scan imports from a regular (not archive-as-ROM) archive.
+
+    Attributes:
+        members: Every member, in archive order
+        imports: The ROM members that get a ROM record
+        expanded: True when each import is its own ROM; False when the one
+            import stands for the whole archive
+    """
+
+    members: list[ArchiveMember]
+    imports: list[ArchiveMember]
+    expanded: bool
+
+
+def is_disc_set(member_names: Iterable[str]) -> bool:
+    """Whether archive members are the files of one multi-file disc game.
+
+    True for two or more names when one of them is a disc sheet or playlist
+    (DISC_SHEET_EXTENSIONS: .cue, .gdi, .m3u, .ccd, .toc, .mds) or carries a
+    disc number: a disc or track the parser reads ("(Disc 2)", "(Track 01)",
+    " - CD1"), or a floppy disk or tape side ("(Disk 1 of 2)", "(Side B)").
+    Such files only work together: the archive is never split by release,
+    and a ROM standing for it is delivered as all of them. Copies of one
+    game that differ in region or dump flags (a GoodMerge pack) are not a
+    disc set. Only base names count, and whether the members are one game
+    at all is the caller's question (should_expand_archive compares parsed
+    names first).
+
+    Args:
+        member_names: Names (or paths) of the archive's game files
+
+    Returns:
+        True when the members form a disc set.
+    """
+    names = [Path(name).name for name in member_names]
+    return len(names) > 1 and any(
+        get_full_extension(name) in DISC_SHEET_EXTENSIONS
+        or parse_rom_filename(name)["disc"] is not None
+        or MEDIA_NUMBER_TAG.search(name)
+        for name in names
+    )
+
+
+def should_expand_archive(
+    rom_files: list[archive_utils.ArchiveInfo],
+    arcade: bool = False,
+    systems: list[System] | None = None,
+) -> bool:
+    """Determine whether an archive should be expanded into individual ROMs.
+
+    An archive expands when its ROMs belong to several systems or parse to
+    several game names, or when it holds several releases of one game
+    (a GoodMerge pack: "(USA)" and "(Japan)", or "(USA)" and "(USA) (Rev 1)").
+    A member without a region tells nothing about its release ("Wild
+    Arms.bin" next to "Wild Arms (USA).cue"). A disc game (is_disc_set)
+    never expands on releases: a download of one of its files alone would
+    be unplayable.
 
     Args:
         rom_files: List of ArchiveInfo objects for ROM files
         arcade: Passed through to parse_rom_filename (VS-cabinet synthesis)
+        systems: Optional parallel list of detected System objects for each item
 
     Returns:
-        True if archive should be expanded (multiple unique game names),
-        False if single game (keep archive as one ROM)
+        True if archive should be expanded, False if it holds one release
     """
-    game_names = set()
-    for item in rom_files:
-        # Parse just the filename, not the full path within archive
-        filename = Path(item.name).name
-        parsed = parse_rom_filename(filename, arcade=arcade)
-        game_names.add(parsed["name"].lower().strip())
+    if len(rom_files) <= 1:
+        return False
 
-    # Multiple unique names = expand archive
-    return len(game_names) > 1
+    if systems is not None and len(set(systems)) > 1:
+        return True
+
+    names = [Path(item.name).name for item in rom_files]
+    parsed = [parse_rom_filename(name, arcade=arcade) for name in names]
+    if len({p["name"].lower().strip() for p in parsed}) > 1:
+        return True
+
+    if is_disc_set(names):
+        return False
+
+    releases = {
+        (p["region"].lower().strip(), p["revision"].lower().strip())
+        for p in parsed
+        if p["region"]
+    }
+    return len(releases) > 1
+
+
+def dump_rank(tags: list[str]) -> tuple[int, list[str]]:
+    """Rank a dump by its GoodTools flags.
+
+    Args:
+        tags: Tags from parse_rom_filename
+
+    Returns:
+        (rank, remaining tags): 0 for a verified "[!]" dump, PLAIN_DUMP_RANK
+        without flags, else the rank of the worst flag; then the tags that
+        are not dump flags.
+    """
+    ranks: list[int] = []
+    other: list[str] = []
+    for tag in tags:
+        if tag == VERIFIED_DUMP_FLAG:
+            continue
+        rank = next(
+            (rank for flag, rank in DUMP_FLAG_RANKS if flag.fullmatch(tag)), None
+        )
+        if rank is None:
+            other.append(tag)
+        else:
+            ranks.append(rank)
+    if ranks:
+        return max(ranks), other
+    return (0 if VERIFIED_DUMP_FLAG in tags else PLAIN_DUMP_RANK), other
+
+
+def select_preferred_dumps(roms: list[ArchiveMember]) -> list[ArchiveMember]:
+    """Keep the best dump among members that differ only in dump flags.
+
+    A GoodMerge pack holds "Contra (U) [!]" next to "[b1]", "[h1]" and "[t1]"
+    copies. They would all land in the USA ROMSet, so a download would
+    bundle every copy; only the best-ranked one is imported. A release whose
+    dumps all carry flags keeps its best one, so no release is dropped.
+
+    Args:
+        roms: ROM members of one archive, in archive order
+
+    Returns:
+        The kept members, in archive order.
+    """
+    best: dict[tuple, tuple[int, int]] = {}
+    for index, member in enumerate(roms):
+        assert member.system is not None
+        name = Path(member.item.name).name
+        parsed = parse_rom_filename(name, arcade=member.system.archive_as_rom)
+        rank, other_tags = dump_rank(parsed["tags"])
+        key = (
+            member.system.pk,
+            os.path.dirname(member.item.name),
+            parsed["name"].lower(),
+            parsed["region"],
+            parsed["revision"],
+            parsed["disc"],
+            get_full_extension(name),
+            tuple(other_tags),
+        )
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, index)
+    kept = {index for _, index in best.values()}
+    return [member for index, member in enumerate(roms) if index in kept]
+
+
+def _member_dump_rank(member: ArchiveMember) -> int:
+    """Rank an archive member's dump by its GoodTools flags (see dump_rank)."""
+    assert member.system is not None
+    name = Path(member.item.name).name
+    return dump_rank(
+        parse_rom_filename(name, arcade=member.system.archive_as_rom)["tags"]
+    )[0]
+
+
+def select_archive_imports(
+    roms: list[ArchiveMember],
+) -> tuple[list[ArchiveMember], bool]:
+    """Choose which ROM members of an archive get ROM records.
+
+    Args:
+        roms: The archive's ROM members (system set), in archive order
+
+    Returns:
+        (imports, expanded): every preferred dump with expanded=True when the
+        archive expands (should_expand_archive). Otherwise one member stands
+        for the whole archive: the first of a disc set (is_disc_set), else
+        the best of its preferred dumps, so a single-release GoodMerge pack
+        is stored as its verified dump, CRC and all, not as whichever copy
+        comes first.
+    """
+    if not roms:
+        return [], False
+    systems = [member.system for member in roms if member.system is not None]
+    arcade = len(set(systems)) == 1 and systems[0].archive_as_rom
+    if should_expand_archive([m.item for m in roms], arcade=arcade, systems=systems):
+        return select_preferred_dumps(roms), True
+    if is_disc_set(member.item.name for member in roms):
+        return roms[:1], False
+    return [min(select_preferred_dumps(roms), key=_member_dump_rank)], False
+
+
+def classify_archive_member(
+    archive_path: str, member: str, systems_cache: list, exclusive_map: dict
+) -> tuple[Optional[System], str]:
+    """Classify one archive member as (system, reason), as a scan does.
+
+    Nested archives and BIOS files are skipped; everything else follows
+    detect_system_details().
+    """
+    if archive_utils.is_nested_archive(member):
+        return None, "nested_archive"
+    if is_bios_file(Path(member).name, member):
+        return None, "bios"
+    return detect_system_details(archive_path, systems_cache, exclusive_map, member)
+
+
+def plan_archive(
+    archive_path: str,
+    contents: list[archive_utils.ArchiveInfo],
+    systems_cache: list,
+    exclusive_map: dict,
+) -> ArchivePlan:
+    """Decide what a scan imports from a regular archive, without the DB.
+
+    process_archive() imports exactly plan.imports; diagnose_roms reports
+    from the same plan.
+
+    Args:
+        archive_path: Path to the archive file
+        contents: The archive's members
+        systems_cache: List of all System objects
+        exclusive_map: Map of exclusive extensions to systems
+
+    Returns:
+        The ArchivePlan.
+    """
+    members = [
+        ArchiveMember(
+            item,
+            *classify_archive_member(
+                archive_path, item.name, systems_cache, exclusive_map
+            ),
+        )
+        for item in contents
+    ]
+    imports, expanded = select_archive_imports([m for m in members if m.system])
+    return ArchivePlan(members=members, imports=imports, expanded=expanded)
 
 
 def delete_rom_and_orphans(rom: ROM) -> tuple[int, int]:
@@ -665,6 +970,10 @@ def delete_rom_and_orphans(rom: ROM) -> tuple[int, int]:
         return 0, 0
     rom_set.delete()
     if game.rom_sets.exists():
+        from .romset_scoring import recalculate_default_romset
+
+        game.refresh_from_db(fields=["default_rom_set"])
+        recalculate_default_romset(game)
         return 1, 0
     game.delete()
     return 1, 1
@@ -712,6 +1021,34 @@ def stored_rom_matches_system(system: System, **lookup) -> bool:
         )
         .exists()
     )
+
+
+def stored_archive_rom(archive_path: str, system: System) -> ROM | None:
+    """Return the one stored ROM of an archive, when it can stand for it.
+
+    A collapsed archive has a single ROM record, standing for the whole
+    archive. It qualifies when it is the archive's only record and stays
+    under the detected system (or the user's), as stored_rom_matches_system
+    requires.
+
+    Args:
+        archive_path: Path to the archive
+        system: System the scan detects for the archive's representative
+
+    Returns:
+        The stored ROM, or None.
+    """
+    roms = list(
+        ROM.objects.filter(archive_path=archive_path).select_related(
+            "rom_set__game"
+        )[:2]
+    )
+    if len(roms) != 1:
+        return None
+    game = roms[0].rom_set.game
+    if game.system_id == system.pk or game.name_source == Game.SOURCE_MANUAL:
+        return roms[0]
+    return None
 
 
 def keep_stored_archive_roms(archive_path: str, seen_paths: set) -> None:
@@ -825,19 +1162,27 @@ def create_archived_rom(
     """
     Create a ROM record for a file inside an archive.
 
+    When the ROM stands for its whole archive (use_archive_as_filename) and
+    the archive already has its one record for another member, that record
+    is moved to this member in place: a rescan that picks the archive's
+    verified dump instead of its first member keeps the game, its ROMSet,
+    metadata and collection entries, even after the game was renamed.
+
     Args:
         archive_path: Path to the archive file
         path_in_archive: Path to ROM within archive
         file_size: Uncompressed size of the ROM
         system: System instance
         seen_paths: Set of paths seen in scan (for deduplication)
-        use_archive_as_filename: If True, display archive name instead of internal filename
+        use_archive_as_filename: If True, the ROM stands for the whole
+            archive and displays the archive's name
         display_filename: If provided, override computed filename with this value
         crc32: Pre-computed CRC32 hash (from archive header if available)
         parsing_filename: If provided, use this exact filename for parsing instead of deriving from path_in_archive
 
     Returns:
-        dict with keys: added (0 or 1), skipped (0 or 1)
+        dict with keys: added (0 or 1), skipped (0 or 1), reclassified (0 or
+        1), game_ids (games needing follow-up jobs)
     """
     # Composite path for uniqueness checking
     composite_path = f"{archive_path}!{path_in_archive}"
@@ -871,12 +1216,50 @@ def create_archived_rom(
     else:
         final_display_filename = internal_filename
 
-    # Compute CRC32 if not already provided
-    if not crc32:
+    # Compute CRC32 if not already provided (skip re-opening for 0-byte members)
+    if not crc32 and file_size > 0:
         crc32 = (
             archive_utils.compute_archived_file_crc32(archive_path, path_in_archive)
             or ""
         )
+
+    # Extract Switch content type if applicable
+    switch_title_id, content_type = (
+        get_switch_content_info(internal_filename)
+        if system.slug == "switch"
+        else ("", "")
+    )
+    member_fields = {
+        "file_path": composite_path,  # Logical path for display
+        "file_name": final_display_filename,
+        "file_size": file_size,
+        "path_in_archive": path_in_archive,
+        "crc32": crc32,
+        "tags": parsed["tags"],
+        "rom_number": parsed["rom_number"],
+        "disc": parsed["disc"],
+        "content_type": content_type,
+        "switch_title_id": switch_title_id,
+    }
+    from .romset_scoring import recalculate_default_romset
+
+    stored_rom = (
+        stored_archive_rom(archive_path, system)
+        if use_archive_as_filename and stored == "absent"
+        else None
+    )
+    if stored_rom is not None:
+        logger.info(
+            "Archive %s now stands for %s (was %s)",
+            archive_path,
+            path_in_archive,
+            stored_rom.path_in_archive,
+        )
+        for name, value in member_fields.items():
+            setattr(stored_rom, name, value)
+        stored_rom.save(update_fields=list(member_fields))
+        recalculate_default_romset(stored_rom.rom_set.game)
+        return {"added": 0, "skipped": 1, "reclassified": 0, "game_ids": []}
 
     rom_set, followup_needed = get_or_create_rom_set(
         parsed["name"],
@@ -887,32 +1270,10 @@ def create_archived_rom(
         crc32=crc32,
     )
 
-    # Extract Switch content type if applicable
-    switch_title_id, content_type = (
-        get_switch_content_info(internal_filename)
-        if system.slug == "switch"
-        else ("", "")
-    )
-
     # Create ROM record with archive info
-    ROM.objects.create(
-        rom_set=rom_set,
-        file_path=composite_path,  # Logical path for display
-        file_name=final_display_filename,
-        file_size=file_size,
-        archive_path=archive_path,
-        path_in_archive=path_in_archive,
-        crc32=crc32,
-        tags=parsed["tags"],
-        rom_number=parsed["rom_number"],
-        disc=parsed["disc"],
-        content_type=content_type,
-        switch_title_id=switch_title_id,
-    )
+    ROM.objects.create(rom_set=rom_set, archive_path=archive_path, **member_fields)
 
     # Recalculate default ROMSet now that a ROM exists
-    from .romset_scoring import recalculate_default_romset
-
     recalculate_default_romset(rom_set.game)
 
     logger.debug(
@@ -946,9 +1307,9 @@ def process_archive(
     Strategy:
     1. Check if archive should be treated as ROM (e.g., Arcade/MAME)
     2. List archive contents first (always open archives now)
-    3. Filter contents with per-file system detection (skip nested archives)
-    4. If all ROMs are same game -> treat archive as single ROM
-    5. If ROMs are different games -> import each individually
+    3. Plan the import (plan_archive): classify each member, then either
+       keep one ROM standing for the archive (one release of one game) or
+       import each preferred dump on its own
 
     Args:
         archive_path: Path to archive file
@@ -1003,63 +1364,31 @@ def process_archive(
         keep_stored_archive_roms(archive_path, seen_paths)
         return results
 
-    # Filter to valid ROM files, skipping nested archives
-    regular_files = []
-    for item in contents:
-        # Skip nested archives (zip-in-zip) - too expensive to extract
-        if archive_utils.is_nested_archive(item.name):
-            continue
-
-        # Check if this is a valid ROM file
-        system = detect_system_for_archived_file(
-            archive_path, item.name, systems_cache, exclusive_map
-        )
-        if system:
-            regular_files.append((item, system))
-
-    # Process regular ROM files
-    if not regular_files:
-        return results
-
-    # Extract just the ArchiveInfo objects for should_expand_archive check
-    rom_files = [item for item, _ in regular_files]
-
-    # Check if we should expand the archive (multiple games)
-    if should_expand_archive(rom_files):
-        # Multiple games - create individual ROM entries
-        for item, system in regular_files:
+    plan = plan_archive(archive_path, contents, systems_cache, exclusive_map)
+    # Members represented by an import still count as processed files.
+    for member in plan.members:
+        if member.system and member not in plan.imports:
             progress.file_seen()
+            if plan.expanded:
+                logger.info(
+                    "Skipped %s!%s: a better dump of the same release is imported",
+                    archive_path,
+                    member.item.name,
+                )
 
-            result = create_archived_rom(
-                archive_path=archive_path,
-                path_in_archive=item.name,
-                file_size=item.size,  # Uncompressed size
-                system=system,
-                seen_paths=seen_paths,
-                crc32=item.crc32,  # Use CRC32 from archive header if available
-                parsing_filename=item.name,
-            )
-            results["added"] += result["added"]
-            results["skipped"] += result["skipped"]
-            results["reclassified"] += result["reclassified"]
-            results["game_ids"].extend(result.get("game_ids", []))
-            progress.roms_found += result["added"]
-    else:
-        # Single game - create one ROM entry using the first file
-        # Still count all files in archive as processed for accurate progress
-        for _ in regular_files:
-            progress.file_seen()
-
-        first_item, first_system = regular_files[0]
+    for member in plan.imports:
+        progress.file_seen()
+        assert member.system is not None
         result = create_archived_rom(
             archive_path=archive_path,
-            path_in_archive=first_item.name,
-            file_size=first_item.size,  # Uncompressed size
-            system=first_system,
+            path_in_archive=member.item.name,
+            file_size=member.item.size,  # Uncompressed size
+            system=member.system,
             seen_paths=seen_paths,
-            use_archive_as_filename=True,  # Display archive name instead of internal filename
-            crc32=first_item.crc32,  # Use CRC32 from archive header if available
-            parsing_filename=first_item.name,
+            # A collapsed archive's one ROM stands for the whole archive
+            use_archive_as_filename=not plan.expanded,
+            crc32=member.item.crc32,  # From the archive header if available
+            parsing_filename=member.item.name,
         )
         results["added"] += result["added"]
         results["skipped"] += result["skipped"]
@@ -1323,15 +1652,41 @@ def scan_directory(
                 hash_info,
             )
 
-    # Process collected images - match to games
+    # Process collected images - match to games using a per-system cache
     progress.roms_found = added
     progress.images_found = len(collected_images)
     progress.current_directory = "(matching images)"
+    games_by_system: dict[int, list[tuple[Game, str]]] = {}
+    if collected_images:
+        image_system_ids = {img_system.pk for _, _, img_system in collected_images}
+        for sys_id in image_system_ids:
+            games_by_system[sys_id] = []
+        for game in Game.objects.filter(system_id__in=image_system_ids):
+            games_by_system[game.system_id].append(
+                (game, normalize_name_for_matching(game.name))
+            )
+
+    # Images whose path names their type first, so a bare image named like
+    # the ROM becomes the cover only when nothing else claims it.
+    collected_images.sort(
+        key=lambda image: not detect_image_type(os.path.relpath(image[0], base_path))
+    )
     for img_path, img_filename, img_system in collected_images:
         progress.report()  # Matching can take long; let a cancel stop it
+        relative_path = os.path.relpath(img_path, base_path)
 
-        # Skip if already in database
-        if GameImage.objects.filter(file_path=img_path).exists():
+        # Skip if already in database; a bare image stored before it could
+        # be typed becomes its game's cover when the rule now says so.
+        stored_image = (
+            GameImage.objects.filter(file_path=img_path).select_related("game").first()
+        )
+        if stored_image is not None:
+            if (
+                not stored_image.image_type
+                and scanned_image_type(relative_path, stored_image.game) == "cover"
+            ):
+                stored_image.image_type = "cover"
+                stored_image.save(update_fields=["image_type"])
             images_skipped += 1
             continue
 
@@ -1339,7 +1694,9 @@ def scan_directory(
         image_name = Path(img_filename).stem
 
         # Try to match to a game (fuzzy match)
-        game = match_image_to_game(image_name, img_system)
+        game = match_image_to_game(
+            image_name, img_system, games_by_system.get(img_system.pk, [])
+        )
         if not game:
             # No matching game found, skip silently
             images_skipped += 1
@@ -1358,7 +1715,7 @@ def scan_directory(
                     file_path=img_path,
                     file_name=img_filename,
                     file_size=file_size,
-                    image_type=detect_image_type(img_path),
+                    image_type=scanned_image_type(relative_path, game),
                 )
         except Exception as e:
             logger.error("Failed to process %s: %s", img_path, e)

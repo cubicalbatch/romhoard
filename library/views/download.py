@@ -1,30 +1,55 @@
 """File serving and download views."""
 
-import json
+import logging
 import shutil
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
-from django.http import FileResponse, HttpResponse, JsonResponse
+from django.db import transaction
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
+from django.http.response import HttpResponseBase
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
-from ._common import TempFileResponse
+from romcollections.models import Collection
+from romcollections.search import prefetch_matched_games_for_entries
+
+from ._common import (
+    TempFileResponse,
+    json_error,
+    parse_id,
+    parse_ids,
+    parse_json_object,
+)
 from ..download import (
+    create_rom_bundle,
     create_romset_bundle,
     get_rom_file,
     get_rom_file_as_stored,
+    rom_parts,
 )
-from ..queues import enqueue_job
 from ..models import DownloadJob, Game, GameImage, ROM, ROMSet, System
+from ..multidownload import get_default_romset
+from ..queues import PRIORITY_CRITICAL, enqueue_job
+from ..selection import estimate_games_size
 from ..tasks import create_download_bundle
+
+logger = logging.getLogger(__name__)
+
+
+def _serve_file(path: str, **kwargs) -> FileResponse:
+    """Stream a file, or answer 404 when it is gone or unreadable."""
+    try:
+        return FileResponse(open(path, "rb"), **kwargs)
+    except OSError as e:
+        raise Http404("File not found") from e
 
 
 def serve_image(request, pk):
     """Serve a game image from disk."""
-    image = get_object_or_404(GameImage, pk=pk)
-    return FileResponse(open(image.file_path, "rb"))
+    return _serve_file(get_object_or_404(GameImage, pk=pk).file_path)
 
 
 def serve_system_icon(request, slug):
@@ -32,13 +57,10 @@ def serve_system_icon(request, slug):
     system = get_object_or_404(System, slug=slug)
     if not system.icon_path:
         return HttpResponse(status=404)
-    icon_path = Path(system.icon_path)
-    if not icon_path.exists():
-        return HttpResponse(status=404)
-    return FileResponse(open(icon_path, "rb"))
+    return _serve_file(system.icon_path)
 
 
-def _serve_rom_file(rom: ROM, context_manager) -> HttpResponse:
+def _serve_rom_file(rom: ROM, context_manager) -> HttpResponseBase:
     """Serve a ROM file using the provided context manager.
 
     Args:
@@ -46,42 +68,69 @@ def _serve_rom_file(rom: ROM, context_manager) -> HttpResponse:
         context_manager: Context manager that yields (file_path, filename)
 
     Returns:
-        TempFileResponse or FileResponse for the file
+        TempFileResponse or FileResponse for the file, or a 404 when the ROM
+        is gone, unreadable, or cannot be extracted from its archive
+    """
+    with ExitStack() as cleanup:
+        try:
+            file_path, filename = cleanup.enter_context(context_manager)
+            source = open(file_path, "rb")
+        except OSError as e:
+            logger.warning("Cannot serve ROM %s: %s", rom, e)
+            return HttpResponse("ROM file not found", status=404)
+
+        # Loose files and archives served whole need no temp cleanup
+        if file_path == rom.file_path or (
+            rom.is_archived and file_path == rom.archive_path
+        ):
+            return FileResponse(source, as_attachment=True, filename=filename)
+
+        # An extracted file is removed on leaving its context: serve a copy
+        temp_path = None
+        try:
+            with source, tempfile.NamedTemporaryFile(delete=False) as temp_file:
+                temp_path = temp_file.name
+                shutil.copyfileobj(source, temp_file, length=1024 * 1024)
+
+            return TempFileResponse(
+                open(temp_path, "rb"),
+                as_attachment=True,
+                filename=filename,
+                temp_path=temp_path,
+            )
+        except Exception:
+            if temp_path is not None:
+                Path(temp_path).unlink(missing_ok=True)
+            raise
+
+
+def _serve_bundle(create_bundle, *args) -> HttpResponseBase:
+    """Serve a temp ZIP bundle, or 404 when none of its files can be read.
+
+    Args:
+        create_bundle: `create_romset_bundle` or `create_rom_bundle`
+        *args: Its arguments
+
+    Returns:
+        A TempFileResponse that removes the ZIP once sent, or a 404
     """
     try:
-        with context_manager as (file_path, filename):
-            # For loose files or archive files served directly, no temp cleanup needed
-            if file_path == rom.file_path or (
-                rom.is_archived and file_path == rom.archive_path
-            ):
-                return FileResponse(
-                    open(file_path, "rb"), as_attachment=True, filename=filename
-                )
-
-            # For extracted files, copy to a new temp file and serve with cleanup
-            temp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-                    temp_path = temp_file.name
-                    with open(file_path, "rb") as src:
-                        shutil.copyfileobj(src, temp_file, length=1024 * 1024)
-
-                return TempFileResponse(
-                    open(temp_path, "rb"),
-                    as_attachment=True,
-                    filename=filename,
-                    temp_path=temp_path,
-                )
-            except Exception:
-                if temp_path is not None:
-                    Path(temp_path).unlink(missing_ok=True)
-                raise
+        temp_path, filename = create_bundle(*args)
     except FileNotFoundError:
-        return HttpResponse("ROM file not found", status=404)
+        return HttpResponse("No available ROMs", status=404)
+    return TempFileResponse(
+        open(temp_path, "rb"),
+        as_attachment=True,
+        filename=filename,
+        temp_path=temp_path,
+    )
 
 
 def download_rom(request, pk: int):
     """Download a single ROM file.
+
+    A ROM delivered as several files (a disc's sheet and tracks) extracts
+    to a ZIP of them all.
 
     Query params:
         mode: 'extract' to extract ROM from archive, default serves as-stored
@@ -90,6 +139,8 @@ def download_rom(request, pk: int):
     mode = request.GET.get("mode", "stored") if request else "stored"
 
     if mode == "extract":
+        if len(rom_parts(rom)) > 1:
+            return _serve_bundle(create_rom_bundle, rom)
         return _serve_rom_file(rom, get_rom_file(rom))
     return _serve_rom_file(rom, get_rom_file_as_stored(rom))
 
@@ -101,26 +152,17 @@ def download_romset(request, pk: int):
         mode: 'extract' to extract ROM from archive, default serves as-stored
     """
     rom_set = get_object_or_404(ROMSet, pk=pk)
-    available_roms = rom_set.roms.all()
+    roms = list(rom_set.roms.all())
 
-    if not available_roms.exists():
+    if not roms:
         return HttpResponse("No available ROMs", status=404)
 
-    if available_roms.count() == 1:
+    if len(roms) == 1:
         # Forward the mode parameter to download_rom
-        return download_rom(request, available_roms.first().pk)
+        return download_rom(request, roms[0].pk)
 
     # Multi-disc: create ZIP bundle (always extracts ROMs for bundling)
-    try:
-        temp_path, filename = create_romset_bundle(rom_set)
-        return TempFileResponse(
-            open(temp_path, "rb"),
-            as_attachment=True,
-            filename=filename,
-            temp_path=temp_path,
-        )
-    except FileNotFoundError:
-        return HttpResponse("No available ROMs", status=404)
+    return _serve_bundle(create_romset_bundle, rom_set)
 
 
 def romset_download_picker(request, pk: int):
@@ -147,40 +189,41 @@ def start_romset_download(request, pk: int):
     Creates a background job to bundle the ROMSet files into a ZIP.
     Returns job_id for status polling.
     """
-    from ..queues import PRIORITY_CRITICAL
+    rom_set = get_object_or_404(ROMSet.objects.select_related("game__system"), pk=pk)
+    rom_pks = list(rom_set.roms.values_list("pk", flat=True))
 
-    rom_set = get_object_or_404(ROMSet, pk=pk)
-    game = rom_set.game
-    available_roms = rom_set.roms.all()
-
-    if not available_roms.exists():
-        return HttpResponse("No available ROMs", status=404)
+    if not rom_pks:
+        return json_error("No available ROMs", status=404)
 
     # Single ROM: redirect directly (no bundling needed)
-    if available_roms.count() == 1:
+    if len(rom_pks) == 1:
         return JsonResponse(
-            {
-                "redirect_url": reverse(
-                    "library:download_rom", args=[available_roms.first().pk]
-                )
-            }
+            {"redirect_url": reverse("library:download_rom", args=rom_pks)}
         )
 
-    # Multiple ROMs: create background job
-    job = DownloadJob.objects.create(
-        game_ids=[game.pk],
-        system_slug=game.system.slug,
-        games_total=1,
-        task_id=None,
+    job = _queue_bundle(
+        game_ids=[rom_set.game_id],
+        system_slug=rom_set.game.system.slug,
+        rom_set=rom_set,
     )
-
-    enqueue_job(
-        job,
-        create_download_bundle.configure(priority=PRIORITY_CRITICAL),
-        download_job_id=job.pk,
-    )
-
     return JsonResponse({"job_id": job.pk})
+
+
+def _queue_bundle(game_ids: list[int], **job_fields) -> DownloadJob:
+    """Create a bundle job and publish its task: both, or neither.
+
+    The task gets the highest priority, as the user is waiting for it.
+    """
+    with transaction.atomic():
+        job = DownloadJob.objects.create(
+            game_ids=game_ids, games_total=len(game_ids), task_id=None, **job_fields
+        )
+        enqueue_job(
+            job,
+            create_download_bundle.configure(priority=PRIORITY_CRITICAL),
+            download_job_id=job.pk,
+        )
+    return job
 
 
 def download_game(request, pk: int):
@@ -190,10 +233,7 @@ def download_game(request, pk: int):
         mode: 'extract' to extract ROM from archive, default serves as-stored
     """
     game = get_object_or_404(Game, pk=pk)
-
-    rom_set = game.default_rom_set
-    if not rom_set:
-        rom_set = game.rom_sets.filter(roms__isnull=False).distinct().first()
+    rom_set = get_default_romset(game)
 
     if not rom_set:
         return HttpResponse("No available ROMs", status=404)
@@ -219,49 +259,36 @@ def start_multi_download(request, slug):
     Returns:
         - Single game: { "redirect_url": "/download/game/123/" }
         - Multiple games: { "job_id": 123 }
+        - Invalid request: { "error": "..." } with status 400
     """
-    from ..queues import PRIORITY_CRITICAL
-
     try:
-        data = json.loads(request.body)
-        game_ids = data.get("game_ids", [])
-        device_id = data.get("device_id")
-    except json.JSONDecodeError:
-        return HttpResponse("Invalid JSON", status=400)
+        data = parse_json_object(request)
+        game_ids = parse_ids(data.get("game_ids", []), "game IDs")
+        device_id = data.get("device_id") or None
+        if device_id is not None:
+            device_id = parse_id(device_id, "device ID")
+    except ValueError as e:
+        return json_error(str(e))
 
     if not game_ids:
-        return HttpResponse("No games selected", status=400)
+        return json_error("No games selected")
 
-    # Validate game IDs exist and belong to the system
+    # Keep the games that exist and belong to the system
     system = get_object_or_404(System, slug=slug)
-    valid_games = Game.objects.filter(pk__in=game_ids, system=system)
+    valid_ids = list(
+        Game.objects.filter(pk__in=game_ids, system=system).values_list("pk", flat=True)
+    )
 
-    if not valid_games.exists():
-        return HttpResponse("No valid games found", status=400)
+    if not valid_ids:
+        return json_error("No valid games found")
 
     # Single game: redirect directly to download_game (no archive needed)
-    if valid_games.count() == 1:
-        game = valid_games.first()
+    if len(valid_ids) == 1:
         return JsonResponse(
-            {"redirect_url": reverse("library:download_game", args=[game.pk])}
+            {"redirect_url": reverse("library:download_game", args=valid_ids)}
         )
 
-    # Multiple games: create background job
-    job = DownloadJob.objects.create(
-        game_ids=list(valid_games.values_list("pk", flat=True)),
-        system_slug=slug,
-        games_total=valid_games.count(),
-        task_id=None,
-        device_id=device_id,
-    )
-
-    # Enqueue background task with high priority (user is waiting)
-    enqueue_job(
-        job,
-        create_download_bundle.configure(priority=PRIORITY_CRITICAL),
-        download_job_id=job.pk,
-    )
-
+    job = _queue_bundle(valid_ids, system_slug=slug, device_id=device_id)
     return JsonResponse({"job_id": job.pk})
 
 
@@ -273,16 +300,15 @@ def estimate_selection_size(request):
     Returns: { "total_bytes": <int> }
     """
     try:
-        data = json.loads(request.body)
-    except (json.JSONDecodeError, ValueError):
-        return HttpResponse("Invalid JSON", status=400)
+        data = parse_json_object(request)
+        game_ids = parse_ids(data.get("ids", []), "IDs")
+    except ValueError as e:
+        return json_error(str(e))
 
     if data.get("item_type") != "game":
-        return HttpResponse("Unknown item_type", status=400)
+        return json_error("Unknown item_type")
 
-    from ..selection import estimate_games_size
-
-    return JsonResponse({"total_bytes": estimate_games_size(data.get("ids", []))})
+    return JsonResponse({"total_bytes": estimate_games_size(game_ids)})
 
 
 def download_status(request, job_id):
@@ -301,25 +327,27 @@ def preview_games(request):
     """Return a list of games for download/send preview modal.
 
     Accepts POST with either:
-    - collection_slug: fetch matched games from a collection
+    - collection_creator and collection_slug: the collection's matched games
     - game_ids: list of game IDs (for multi-select)
     """
     try:
-        data = json.loads(request.body)
-    except json.JSONDecodeError:
-        return HttpResponse("Invalid JSON", status=400)
+        data = parse_json_object(request)
+        game_ids = parse_ids(data.get("game_ids", []), "game IDs")
+    except ValueError as e:
+        return json_error(str(e))
 
     if "collection_slug" in data:
-        from romcollections.models import Collection
-
-        collection = get_object_or_404(Collection, slug=data["collection_slug"])
-        games = []
-        for entry in collection.entries.all():
-            game = entry.get_matched_game()
-            if game and game.rom_sets.exists():
-                games.append(game)
+        # Slugs are unique per creator only
+        collection = get_object_or_404(
+            Collection,
+            creator=str(data.get("collection_creator", "")),
+            slug=str(data["collection_slug"]),
+        )
+        entries = list(collection.entries.all())
+        matches = prefetch_matched_games_for_entries(entries, require_roms=True)
+        keys = [(entry.game_name.lower(), entry.system_slug) for entry in entries]
+        games = [matches[key] for key in dict.fromkeys(keys) if key in matches]
     else:
-        game_ids = data.get("game_ids", [])
         games = list(Game.objects.filter(pk__in=game_ids).select_related("system"))
 
     return render(request, "library/_games_preview.html", {"games": games})
@@ -338,8 +366,4 @@ def serve_download_bundle(request, job_id):
     if job.is_expired:
         return HttpResponse("Download has expired", status=410)
 
-    return FileResponse(
-        open(job.file_path, "rb"),
-        as_attachment=True,
-        filename=job.file_name,
-    )
+    return _serve_file(job.file_path, as_attachment=True, filename=job.file_name)

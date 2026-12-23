@@ -1,7 +1,7 @@
 {# Genre multi-select dropdown for collection #}
-<div class="relative" x-data="{ searchQuery: '', genresLoaded: false }">
+<div class="relative" x-data="{ searchQuery: '' }">
     {# Trigger button #}
-    <button @click="genreDropdownOpen = !genreDropdownOpen; if(genreDropdownOpen) { $nextTick(() => { $refs.genreSearch?.focus(); genresLoaded = false; htmx.ajax('GET', '{% url 'romcollections:collection_filter_genres' collection.creator collection.slug %}?system=' + $store.searchFilters.systems.map(s => s.slug).join(','), {target: '#collection-genre-options', swap: 'innerHTML'}); genresLoaded = true; }) }"
+    <button @click="genreDropdownOpen = !genreDropdownOpen; if (genreDropdownOpen) $nextTick(() => { $refs.genreSearch?.focus(); $store.searchFilters.loadOptions('genres', searchQuery, '#collection-genre-options'); })"
             type="button"
             class="retro-select-trigger w-full"
             :aria-expanded="genreDropdownOpen">
@@ -36,7 +36,8 @@
             <input type="text"
                    x-ref="genreSearch"
                    x-model="searchQuery"
-                   @input.debounce.200ms="htmx.ajax('GET', '{% url 'romcollections:collection_filter_genres' collection.creator collection.slug %}?q=' + searchQuery + '&system=' + $store.searchFilters.systems.map(s => s.slug).join(','), {target: '#collection-genre-options', swap: 'innerHTML'})"
+                   @input.debounce.200ms="$store.searchFilters.loadOptions('genres', searchQuery, '#collection-genre-options')"
+                   aria-label="Search genres"
                    placeholder="Search genres..."
                    class="retro-input w-full text-base py-1">
         </div>

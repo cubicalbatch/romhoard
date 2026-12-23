@@ -4,6 +4,7 @@ import io
 from unittest.mock import MagicMock
 
 import pytest
+from django.db import IntegrityError, transaction
 from PIL import Image
 
 from library.models import Game, GameImage, ROMSet, System
@@ -224,7 +225,7 @@ class TestCoverJob:
 class TestCoverUtils:
     """Test cover utility functions."""
 
-    def test_get_collection_cover_dir_creates_directory(self, tmp_path, settings):
+    def test_get_collection_cover_dir_creates_directory(self, db, tmp_path, settings):
         """Test get_collection_cover_dir creates the directory."""
         settings.ROM_LIBRARY_ROOT = str(tmp_path)
 
@@ -235,7 +236,7 @@ class TestCoverUtils:
         assert "collections" in str(cover_dir)
         assert "test-collection" in str(cover_dir)
 
-    def test_get_collection_cover_path(self, tmp_path, settings):
+    def test_get_collection_cover_path(self, db, tmp_path, settings):
         """Test get_collection_cover_path returns correct path."""
         settings.ROM_LIBRARY_ROOT = str(tmp_path)
 
@@ -543,24 +544,38 @@ class TestGetSampleGameImages:
 
 
 class TestCoverSignal:
-    """Test the pre_delete signal for cover cleanup."""
+    """The cover file goes once the collection's delete commits."""
 
-    def test_cover_file_deleted_on_collection_delete(self, collection, tmp_path):
+    @pytest.fixture
+    def cover_path(self, collection, tmp_path):
+        cover_path = tmp_path / "covers" / "cover.png"
+        cover_path.parent.mkdir()
+        Image.new("RGB", (100, 100), color="purple").save(cover_path, "PNG")
+        collection.set_cover(str(cover_path), Collection.COVER_SOURCE_UPLOADED)
+        return cover_path
+
+    def test_cover_file_deleted_on_collection_delete(
+        self, collection, cover_path, django_capture_on_commit_callbacks
+    ):
         """Test cover file is deleted when collection is deleted."""
-        cover_path = tmp_path / "cover.png"
-        img = Image.new("RGB", (100, 100), color="purple")
-        img.save(cover_path, "PNG")
-
-        collection.cover_image_path = str(cover_path)
-        collection.has_cover = True
-        collection.cover_source = Collection.COVER_SOURCE_UPLOADED
-        collection.save()
-
-        assert cover_path.exists()
-
-        collection.delete()
+        with django_capture_on_commit_callbacks(execute=True):
+            collection.delete()
 
         assert not cover_path.exists()
+        assert not cover_path.parent.exists()
+
+    def test_rolled_back_delete_keeps_the_cover(
+        self, collection, cover_path, django_capture_on_commit_callbacks
+    ):
+        """A delete that fails later in its transaction leaves the cover in place."""
+        pk = collection.pk
+        with django_capture_on_commit_callbacks(execute=True):
+            with pytest.raises(IntegrityError), transaction.atomic():
+                collection.delete()
+                raise IntegrityError("e.g. a scan added a ROM set meanwhile")
+
+        assert Collection.objects.filter(pk=pk).exists()
+        assert cover_path.exists()
 
     def test_collection_delete_handles_missing_cover(self, collection, tmp_path):
         """Test collection deletion handles missing cover file gracefully."""
@@ -580,22 +595,24 @@ class TestCoverSignal:
 class TestGenerateCoversCommand:
     """Test the generate_covers management command."""
 
-    def test_stores_the_published_task_id(self, collection):
+    def test_stores_the_published_task_id(self, collection, game_with_image):
         """The job's task_id must be the Procrastinate job it publishes.
 
         The orphan sweep fails a RUNNING CoverJob whose task_id no live
         worker runs, so a made-up ID would fail every running cover.
         """
         from io import StringIO
-        from unittest.mock import patch
 
         from django.core.management import call_command
         from django.db import connection
 
-        with patch.object(
-            Collection, "get_sample_covers", return_value=[{"game": None}]
-        ):
-            call_command("generate_covers", stdout=StringIO())
+        CollectionEntry.objects.create(
+            collection=collection,
+            game_name=game_with_image.name,
+            system_slug=game_with_image.system.slug,
+        )
+
+        call_command("generate_covers", stdout=StringIO())
 
         job = CoverJob.objects.get(collection=collection)
         with connection.cursor() as cursor:

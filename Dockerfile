@@ -60,7 +60,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     supervisor \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -s /bin/bash romhoard
+    && useradd -m -s /bin/bash --uid 1000 --user-group romhoard
 
 WORKDIR /app
 
@@ -108,7 +108,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     # Supervisor process defaults
     GUNICORN_WORKERS=2 \
     GUNICORN_THREADS=4 \
-    WORKER_USER_CONCURRENCY=1 \
+    WORKER_USER_CONCURRENCY=2 \
     WORKER_BG_CONCURRENCY=8 \
     WORKER_IDENT_CONCURRENCY=1
 

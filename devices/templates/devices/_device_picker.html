@@ -1,6 +1,23 @@
+{# Device dropdown of the send modal (transfer_only: Wi-Fi devices) or the download #}
+{# modal (every device, or none). Each keeps its own choice in $store.downloadManager.deviceIds. #}
 <div x-data="{
     open: false,
     menuStyle: {},
+    action: '{{ transfer_only|yesno:"send,download" }}',
+    validIds: [{% for device in devices %}'{{ device.id }}'{% if not forloop.last %}, {% endif %}{% endfor %}],
+    get deviceId() { return $store.downloadManager.deviceIds[this.action]; },
+    set deviceId(id) { $store.downloadManager.deviceIds[this.action] = id; },
+    loadTransferConfig(id) {
+        if (!id || !this.$refs.transferConfig) return;
+        htmx.ajax('GET', `/devices/${id}/transfer-config/`, { target: this.$refs.transferConfig });
+    },
+    syncPicker() {
+        const id = $store.downloadManager.syncDevice(this.action, this.validIds, '{{ default_device_id|default_if_none:'' }}');
+        {% if transfer_only %}
+        if (id) this.loadTransferConfig(id);
+        else if (this.$refs.transferConfig) this.$refs.transferConfig.innerHTML = '';
+        {% endif %}
+    },
     updateMenuPosition() {
         const trigger = this.$refs.trigger;
         if (!trigger) return;
@@ -13,7 +30,8 @@
         };
     }
 }"
-x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.deviceId === '') { {% if default_device_id %}$store.downloadManager.deviceId = '{{ default_device_id }}';{% if transfer_only %}htmx.ajax('GET', '/devices/{{ default_device_id }}/transfer-config/', { target: '#transfer-config-container' });{% endif %}{% elif not transfer_only %}$store.downloadManager.deviceId = '';{% endif %} }"
+x-init="syncPicker()"
+{% if transfer_only %}@modal-opened.window="if ($el.closest('[data-modal]')?.dataset.modal === $event.detail.id) syncPicker()"{% endif %}
 @click.outside="open = false">
     <label class="block text-base font-medium text-[var(--color-text)] mb-3">
         {% if transfer_only %}Select Device (for transfer){% else %}Device Configuration{% endif %}
@@ -31,7 +49,7 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
             <div class="trigger-content">
                 <!-- No device selected (only when not transfer_only) -->
                 {% if not transfer_only %}
-                <template x-if="$store.downloadManager.deviceId === ''">
+                <template x-if="!deviceId">
                     <div>
                         <span class="font-medium text-[var(--color-text)]">No device</span>
                         <p class="text-base text-[var(--color-text-muted)]">Use default folder structure</p>
@@ -41,14 +59,14 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
 
                 <!-- Placeholder when no selection (transfer_only mode) -->
                 {% if transfer_only %}
-                <template x-if="$store.downloadManager.deviceId === ''">
+                <template x-if="!validIds.includes(String(deviceId))">
                     <span class="retro-select-placeholder">Select a device...</span>
                 </template>
                 {% endif %}
 
                 <!-- Show selected device -->
                 {% for device in devices %}
-                <template x-if="$store.downloadManager.deviceId === '{{ device.id }}'">
+                <template x-if="deviceId === '{{ device.id }}'">
                     <div class="flex-1 min-w-0">
                         <div class="flex items-center gap-2">
                             <svg class="w-4 h-4 text-[var(--color-gold)] flex-shrink-0" fill="currentColor" viewBox="0 0 24 24">
@@ -61,7 +79,7 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
                         </div>
                         <div class="flex items-center gap-2 mt-1">
                             <code class="retro-code-inline text-base truncate">{{ device.root_path }}</code>
-                            {% if device.transfer_type %}
+                            {% if device.has_transfer_config %}
                             <span class="retro-badge retro-badge-teal text-base flex-shrink-0">{{ device.transfer_type|upper }}</span>
                             {% endif %}
                         </div>
@@ -88,8 +106,8 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
 
             <!-- "No device" option (only when not transfer_only) -->
             {% if not transfer_only %}
-            <div @click="$store.downloadManager.deviceId = ''; open = false"
-                 :class="{ 'selected': $store.downloadManager.deviceId === '' }"
+            <div @click="deviceId = ''; open = false"
+                 :class="{ 'selected': !deviceId }"
                  class="retro-select-option">
                 <div class="flex-1">
                     <span class="font-medium text-[var(--color-text)]">No device</span>
@@ -100,8 +118,8 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
 
             <!-- Device options -->
             {% for device in devices %}
-            <div @click="$store.downloadManager.deviceId = '{{ device.id }}'; open = false; {% if transfer_only %}htmx.ajax('GET', '/devices/{{ device.id }}/transfer-config/', { target: '#transfer-config-container' }){% endif %}"
-                 :class="{ 'selected': $store.downloadManager.deviceId === '{{ device.id }}' }"
+            <div @click="deviceId = '{{ device.id }}'; open = false; {% if transfer_only %}loadTransferConfig('{{ device.id }}'){% endif %}"
+                 :class="{ 'selected': deviceId === '{{ device.id }}' }"
                  class="retro-select-option">
                 <div class="flex-1 min-w-0">
                     <div class="flex items-center gap-2">
@@ -115,7 +133,7 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
                     </div>
                     <div class="flex items-center gap-2 mt-1">
                         <code class="retro-code-inline text-base truncate">{{ device.root_path }}</code>
-                        {% if device.transfer_type %}
+                        {% if device.has_transfer_config %}
                         <span class="retro-badge retro-badge-teal text-base flex-shrink-0">{{ device.transfer_type|upper }}</span>
                         {% endif %}
                     </div>
@@ -135,14 +153,14 @@ x-init="if ($store.downloadManager.deviceId === null || $store.downloadManager.d
     {% endif %}
 
     {% if transfer_only %}
-    <div id="transfer-config-container"></div>
+    <div x-ref="transferConfig"></div>
     {% endif %}
 
     <!-- Save as Default -->
     {% if devices %}
     <div class="flex items-center justify-between pt-3 border-t-2 border-[var(--color-border)]">
         <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" id="save-as-default" x-model="$store.downloadManager.saveAsDefault" class="retro-checkbox">
+            <input type="checkbox" x-model="$store.downloadManager.saveAsDefault" class="retro-checkbox">
             <span class="text-base text-[var(--color-text)]">Save as default</span>
         </label>
         <a href="{% url 'devices:device_list' %}" target="_blank" class="text-[var(--color-primary)] hover:underline text-base">

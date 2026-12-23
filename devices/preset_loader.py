@@ -12,7 +12,7 @@ def get_presets_config() -> list[dict]:
 
     presets = []
     for json_file in sorted(presets_dir.glob("*.json")):
-        with open(json_file) as f:
+        with open(json_file, encoding="utf-8") as f:
             preset_data = json.load(f)
             presets.append(preset_data)
 
@@ -28,10 +28,13 @@ def sync_presets() -> int:
     from .models import DevicePreset
 
     presets = get_presets_config()
+    synced_slugs: list[str] = []
 
     for preset_data in presets:
+        slug = preset_data["slug"]
+        synced_slugs.append(slug)
         DevicePreset.objects.update_or_create(
-            slug=preset_data["slug"],
+            slug=slug,
             defaults={
                 "name": preset_data["name"],
                 "description": preset_data.get("description", ""),
@@ -42,5 +45,9 @@ def sync_presets() -> int:
                 "transfer_config": preset_data.get("transfer"),
             },
         )
+
+    DevicePreset.objects.filter(is_builtin=True).exclude(
+        slug__in=synced_slugs
+    ).delete()
 
     return len(presets)

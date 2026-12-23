@@ -41,6 +41,12 @@ def _validate_archive_path(internal_path: str, dest_dir: str) -> Path:
     # Using Path.joinpath ensures proper path handling
     target = (dest / internal_path).resolve()
 
+    if target == dest:
+        raise ZipSlipError(
+            f"Invalid archive member path: '{internal_path}' "
+            f"resolves to destination '{dest_dir}'"
+        )
+
     # Check if the resolved path is within the destination
     try:
         target.relative_to(dest)
@@ -207,12 +213,6 @@ def extract_file_from_archive(
         ValueError: If archive format is unsupported
         IOError: If archive cannot be read or extraction fails
     """
-    # First check if the file exists in the archive
-    if not file_exists_in_archive(archive_path, internal_path):
-        raise FileNotFoundError(
-            f"File '{internal_path}' not found in archive '{archive_path}'"
-        )
-
     ext = Path(archive_path).suffix.lower()
 
     if ext == ".zip":
@@ -235,19 +235,27 @@ def _extract_from_zip(archive_path: str, internal_path: str, dest_path: str) -> 
         with zipfile.ZipFile(archive_path, "r") as zf:
             # If dest_path is a directory, extract to that directory
             dest = Path(dest_path)
-            if dest.is_dir():
+            is_dir_dest = dest.is_dir()
+            if is_dir_dest:
                 # Validate path to prevent ZIP slip
                 dest = _validate_archive_path(internal_path, dest_path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
             else:
                 # Extract to parent directory - validate against parent
-                parent_dir = dest.parent
-                _validate_archive_path(internal_path, str(parent_dir))
+                _validate_archive_path(internal_path, str(dest.parent))
+
+            info = zf.getinfo(internal_path)
+            if info.is_dir():
+                raise FileNotFoundError(
+                    f"File '{internal_path}' not found in archive '{archive_path}'"
+                )
+
+            if is_dir_dest:
+                dest.parent.mkdir(parents=True, exist_ok=True)
 
             # Stream large ROMs into a sibling temporary file. Only replace the
             # destination after decompression and CRC validation have succeeded.
             with (
-                zf.open(internal_path) as source,
+                zf.open(info) as source,
                 tempfile.NamedTemporaryFile(
                     dir=dest.parent, prefix=".romhoard-extract-", delete=False
                 ) as target,
@@ -255,13 +263,11 @@ def _extract_from_zip(archive_path: str, internal_path: str, dest_path: str) -> 
                 temp_path = Path(target.name)
                 shutil.copyfileobj(source, target, length=1024 * 1024)
             os.replace(temp_path, dest)
-    except ZipSlipError:
-        raise  # Re-raise our security exception
+    except (ZipSlipError, FileNotFoundError):
+        raise
     except KeyError:
-        # This should not happen as we check file_exists_in_archive first,
-        # but keeping it as a safety measure
         raise FileNotFoundError(
-            f"File '{internal_path}' not found in ZIP archive"
+            f"File '{internal_path}' not found in archive '{archive_path}'"
         ) from None
     except Exception as e:
         logger.error("Failed to extract from ZIP archive %s: %s", archive_path, e)
@@ -272,46 +278,55 @@ def _extract_from_zip(archive_path: str, internal_path: str, dest_path: str) -> 
 
 
 def _extract_from_7z(archive_path: str, internal_path: str, dest_path: str) -> None:
-    """Extract a file from a 7z archive.
+    """Extract a file from a 7z archive atomically.
 
-    Validates paths to prevent ZIP slip attacks.
+    Stages extraction inside a sibling temporary directory, rejects symlinks
+    and path traversal, verifies a regular file was extracted, and moves it
+    into place via os.replace so destinations are never partially written.
     """
     try:
         dest = Path(dest_path)
         if dest.is_dir():
-            # Validate path to prevent ZIP slip before extraction
-            _validate_archive_path(internal_path, dest_path)
-            # Extract directly to directory
-            with py7zr.SevenZipFile(archive_path, "r") as szf:
-                szf.extract(targets=[internal_path], path=dest_path)
+            target_dest = _validate_archive_path(internal_path, dest_path)
+            target_dest.parent.mkdir(parents=True, exist_ok=True)
         else:
-            # py7zr only extracts to directories, so use a temp dir
-            # then copy the file to the destination path
-            with tempfile.TemporaryDirectory() as temp_dir:
-                # Validate path even for temp extraction
-                _validate_archive_path(internal_path, temp_dir)
+            _validate_archive_path(internal_path, str(dest.parent))
+            target_dest = dest
 
-                with py7zr.SevenZipFile(archive_path, "r") as szf:
-                    szf.extract(targets=[internal_path], path=temp_dir)
+        with tempfile.TemporaryDirectory(
+            dir=target_dest.parent, prefix=".romhoard-7z-"
+        ) as temp_dir:
+            _validate_archive_path(internal_path, temp_dir)
 
-                # The extracted file path is already validated above
-                extracted_file = Path(temp_dir) / internal_path
-                # Double-check the resolved path is within temp_dir
-                resolved = extracted_file.resolve()
-                if not resolved.is_relative_to(Path(temp_dir).resolve()):
-                    raise ZipSlipError(
-                        f"Extracted file escaped temp directory: {internal_path}"
-                    )
+            with py7zr.SevenZipFile(archive_path, "r") as szf:
+                szf.extract(targets=[internal_path], path=temp_dir)
 
-                if not resolved.exists():
-                    raise FileNotFoundError(
-                        f"File '{internal_path}' not found after extraction"
-                    )
+            temp_dir_resolved = Path(temp_dir).resolve()
+            extracted = Path(temp_dir) / internal_path
+            if extracted.is_symlink():
+                raise ZipSlipError(
+                    f"Refusing to extract symlink from archive: '{internal_path}'"
+                )
 
-                # Copy to destination (overwrites if exists)
-                shutil.copy2(resolved, dest_path)
-    except ZipSlipError:
-        raise  # Re-raise our security exception
+            resolved = extracted.resolve()
+            if not resolved.is_relative_to(temp_dir_resolved):
+                raise ZipSlipError(
+                    f"Extracted file escaped temp directory: '{internal_path}'"
+                )
+
+            if not resolved.exists():
+                raise FileNotFoundError(
+                    f"File '{internal_path}' not found in archive '{archive_path}'"
+                )
+
+            if not resolved.is_file():
+                raise IOError(
+                    f"Extracted member '{internal_path}' is not a regular file"
+                )
+
+            os.replace(resolved, target_dest)
+    except (ZipSlipError, FileNotFoundError):
+        raise
     except Exception as e:
         logger.error("Failed to extract from 7z archive %s: %s", archive_path, e)
         raise IOError(f"Failed to extract from 7z archive: {e}") from e

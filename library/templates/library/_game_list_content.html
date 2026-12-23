@@ -1,16 +1,19 @@
+{# One system's games: full page and the game_search fragment. Sort and page links #}
+{# keep the active filters and load in place through $store.searchFilters. #}
+{% url 'library:game_list' system.slug as page_url %}
 {# Desktop: Table layout #}
 <div class="hidden sm:block retro-card overflow-hidden">
     <table class="min-w-full divide-y divide-[var(--color-border)]">
-        <thead class="retro-table-header retro-header-teal">
+        <thead class="retro-table-header retro-header-teal" x-data @click="$store.searchFilters.followLink($event)">
             <tr>
                 <th scope="col" class="w-12 px-4 py-3">
-                    <!-- Checkbox column header -->
+                    <span class="sr-only">Select</span>
                 </th>
                 <th scope="col" class="w-32 px-2 py-3">
-                    <!-- Wheel image column header -->
+                    <span class="sr-only">Image</span>
                 </th>
                 <th scope="col" class="px-6 py-3 text-left">
-                    <a href="?sort=name&order={% if current_sort == 'name' and current_order == 'asc' %}desc{% else %}asc{% endif %}&page_size={{ current_page_size }}"
+                    <a href="{{ page_url }}{% if current_sort == 'name' and current_order == 'asc' %}{% querystring sort='name' order='desc' page=None %}{% else %}{% querystring sort='name' order='asc' page=None %}{% endif %}"
                        class="flex items-center gap-1">
                         Game
                         {% if current_sort == 'name' %}
@@ -28,7 +31,7 @@
                     Genre
                 </th>
                 <th scope="col" class="px-4 py-3 text-center w-20">
-                    <a href="?sort=rating&order={% if current_sort == 'rating' and current_order == 'desc' %}asc{% else %}desc{% endif %}&page_size={{ current_page_size }}"
+                    <a href="{{ page_url }}{% if current_sort == 'rating' and current_order == 'desc' %}{% querystring sort='rating' order='asc' page=None %}{% else %}{% querystring sort='rating' order='desc' page=None %}{% endif %}"
                        class="flex items-center justify-center gap-1">
                         Rating
                         {% if current_sort == 'rating' %}
@@ -43,6 +46,7 @@
                     </a>
                 </th>
                 <th scope="col" class="px-6 py-3 text-right w-16">
+                    <span class="sr-only">Actions</span>
                 </th>
             </tr>
         </thead>
@@ -62,3 +66,8 @@
     </div>
     {% endfor %}
 </div>
+
+{# Both layouts #}
+{% if not search_mode %}
+{% include "components/_pagination.html" %}
+{% endif %}

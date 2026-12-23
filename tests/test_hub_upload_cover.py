@@ -2,7 +2,7 @@
 
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -276,7 +276,8 @@ class TestTriggerCoverAfterMetadata:
         game = _make_game_without_image("DK", system)
         collection = _make_collection("trig-col2", [("DK", "trig-sys2")])
 
-        # No pending jobs for this game → looks like all done
+        _make_metadata_job(game, MetadataJob.STATUS_COMPLETED)
+
         _trigger_cover_for_collections_if_done(game)
 
         assert not CoverJob.objects.filter(collection=collection).exists()

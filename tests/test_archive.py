@@ -424,6 +424,12 @@ class TestValidateArchivePath:
         result = _validate_archive_path("game..gba", str(tmp_path))
         assert result == tmp_path / "game..gba"
 
+    @pytest.mark.parametrize("bad_member", ["", ".", "./", "folder/.."])
+    def test_blocks_empty_and_dot_paths(self, tmp_path, bad_member):
+        """Empty or '.' paths resolving to dest itself must raise ZipSlipError."""
+        with pytest.raises(ZipSlipError):
+            _validate_archive_path(bad_member, str(tmp_path))
+
 
 # -----------------------------------------------------------------------------
 # Tests for ZipSlipError
@@ -521,3 +527,166 @@ class TestExtractionIntegrity:
 
         assert not destination.exists()
         assert private_file.read_bytes() == b"private data"
+
+    def test_extract_unsupported_format_raises_value_error_without_mock(self, tmp_path):
+        """Unsupported format raises ValueError directly, not FileNotFoundError."""
+        rar = tmp_path / "game.rar"
+        rar.write_bytes(b"Rar!")
+        with pytest.raises(ValueError, match="Unsupported archive format"):
+            extract_file_from_archive(str(rar), "game.gba", str(tmp_path))
+
+    def test_extract_corrupt_zip_raises_ioerror_not_file_not_found(self, tmp_path):
+        """Corrupt ZIP raises IOError, not FileNotFoundError."""
+        corrupt = tmp_path / "corrupt.zip"
+        corrupt.write_bytes(b"not a zip archive")
+        with pytest.raises(IOError) as exc_info:
+            extract_file_from_archive(str(corrupt), "game.gba", str(tmp_path))
+        assert not isinstance(exc_info.value, FileNotFoundError)
+
+    def test_extract_corrupt_7z_raises_ioerror_not_file_not_found(self, tmp_path):
+        """Corrupt 7z raises IOError, not FileNotFoundError."""
+        corrupt = tmp_path / "corrupt.7z"
+        corrupt.write_bytes(b"not a 7z archive")
+        with pytest.raises(IOError) as exc_info:
+            extract_file_from_archive(str(corrupt), "game.gba", str(tmp_path))
+        assert not isinstance(exc_info.value, FileNotFoundError)
+
+    def test_extract_zip_opens_archive_once(self, tmp_path):
+        """extract_file_from_archive must not double-open the archive."""
+        archive = tmp_path / "single.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("game.gba", b"ROM")
+        output = tmp_path / "out.gba"
+
+        real_zipfile = zipfile.ZipFile
+        open_count = 0
+
+        def counting_zipfile(*args, **kwargs):
+            nonlocal open_count
+            open_count += 1
+            return real_zipfile(*args, **kwargs)
+
+        with patch("library.archive.zipfile.ZipFile", side_effect=counting_zipfile):
+            extract_file_from_archive(str(archive), "game.gba", str(output))
+
+        assert open_count == 1
+        assert output.read_bytes() == b"ROM"
+
+    def test_extract_7z_missing_member_raises_file_not_found(self, tmp_path):
+        """Missing member in a valid 7z raises FileNotFoundError (not IOError)."""
+        import py7zr
+
+        src = tmp_path / "src.gba"
+        src.write_bytes(b"ROM DATA")
+        archive = tmp_path / "valid.7z"
+        with py7zr.SevenZipFile(archive, "w") as szf:
+            szf.write(src, "game.gba")
+
+        with pytest.raises(FileNotFoundError, match="not found in archive"):
+            extract_file_from_archive(str(archive), "missing.gba", str(tmp_path / "out.gba"))
+
+    def test_extract_7z_real_file_and_dir_modes_atomic(self, tmp_path):
+        """Real 7z extraction works atomically in both file-path and directory modes."""
+        import py7zr
+
+        src = tmp_path / "src.gba"
+        src.write_bytes(b"REAL 7Z ROM")
+        archive = tmp_path / "real.7z"
+        with py7zr.SevenZipFile(archive, "w") as szf:
+            szf.write(src, "sub/game.gba")
+
+        # File-path mode (atomic replacement of existing destination)
+        dest_file = tmp_path / "existing.gba"
+        dest_file.write_bytes(b"old")
+        extract_file_from_archive(str(archive), "sub/game.gba", str(dest_file))
+        assert dest_file.read_bytes() == b"REAL 7Z ROM"
+
+        # Directory mode (nested member path)
+        out_dir = tmp_path / "outdir"
+        out_dir.mkdir()
+        extract_file_from_archive(str(archive), "sub/game.gba", str(out_dir))
+        assert (out_dir / "sub" / "game.gba").read_bytes() == b"REAL 7Z ROM"
+        # No lingering temp directories
+        assert not list(out_dir.rglob(".romhoard-7z-*"))
+        assert not list(tmp_path.glob(".romhoard-7z-*"))
+
+    def test_7z_dir_mode_blocks_symlink_and_preserves_destination(self, tmp_path):
+        """Directory-mode 7z extraction must stage in temp dir, reject symlinks, and preserve destination."""
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        existing = out_dir / "game.gba"
+        existing.write_bytes(b"original")
+        secret = tmp_path / "secret.txt"
+        secret.write_bytes(b"secret")
+
+        def extract_symlink(targets, path):
+            assert Path(path) != out_dir
+            assert Path(path).parent == out_dir
+            assert Path(path).name.startswith(".romhoard-7z-")
+            (Path(path) / targets[0]).symlink_to(secret)
+
+        with patch("library.archive.py7zr.SevenZipFile") as mock_szf:
+            mock_szf.return_value.__enter__.return_value.extract.side_effect = extract_symlink
+            with pytest.raises(ZipSlipError):
+                extract_file_from_archive("evil.7z", "game.gba", str(out_dir))
+
+        assert existing.read_bytes() == b"original"
+        assert not list(out_dir.glob(".romhoard-7z-*"))
+
+    def test_7z_file_mode_stages_in_sibling_temp_dir(self, tmp_path):
+        """File-mode 7z extraction stages in target parent for zero-copy os.replace."""
+        out_dir = tmp_path / "dest"
+        out_dir.mkdir()
+        dest_file = out_dir / "game.gba"
+        dest_file.write_bytes(b"old")
+        seen_paths: list[Path] = []
+
+        def extract_file(targets, path):
+            seen_paths.append(Path(path))
+            (Path(path) / targets[0]).write_bytes(b"new rom")
+
+        with patch("library.archive.py7zr.SevenZipFile") as mock_szf:
+            mock_szf.return_value.__enter__.return_value.extract.side_effect = extract_file
+            extract_file_from_archive("ok.7z", "game.gba", str(dest_file))
+
+        assert len(seen_paths) == 1
+        assert seen_paths[0].parent == out_dir
+        assert seen_paths[0].name.startswith(".romhoard-7z-")
+        assert dest_file.read_bytes() == b"new rom"
+        assert not list(out_dir.glob(".romhoard-7z-*"))
+
+    def test_7z_dir_mode_failure_preserves_existing_file(self, tmp_path):
+        """A failed mid-stream 7z extraction in dir mode must never corrupt existing destination."""
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        existing = out_dir / "game.gba"
+        existing.write_bytes(b"good rom")
+
+        def failing_extract(targets, path):
+            (Path(path) / targets[0]).write_bytes(b"partial")
+            raise RuntimeError("CRC mismatch")
+
+        with patch("library.archive.py7zr.SevenZipFile") as mock_szf:
+            mock_szf.return_value.__enter__.return_value.extract.side_effect = failing_extract
+            with pytest.raises(IOError) as exc_info:
+                extract_file_from_archive("broken.7z", "game.gba", str(out_dir))
+
+        assert not isinstance(exc_info.value, FileNotFoundError)
+        assert mock_szf.return_value.__enter__.return_value.extract.called
+        assert existing.read_bytes() == b"good rom"
+        assert not list(out_dir.glob(".romhoard-7z-*"))
+
+    def test_7z_rejects_non_regular_file_member(self, tmp_path):
+        """A 7z member extracting to a directory rather than a regular file must fail."""
+        dest_file = tmp_path / "game.gba"
+
+        def extract_dir(targets, path):
+            (Path(path) / targets[0]).mkdir(parents=True)
+
+        with patch("library.archive.py7zr.SevenZipFile") as mock_szf:
+            mock_szf.return_value.__enter__.return_value.extract.side_effect = extract_dir
+            with pytest.raises(IOError) as exc_info:
+                extract_file_from_archive("dir.7z", "game.gba", str(dest_file))
+
+        assert not isinstance(exc_info.value, FileNotFoundError)
+        assert not dest_file.exists()

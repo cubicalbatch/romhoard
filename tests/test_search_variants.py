@@ -414,3 +414,36 @@ class TestAuditVariantGaps:
         """Pathological titles stay bounded (~40 variants)."""
         variants = _get_search_variants("Ae-Buer-Coe-Due-Eva-Fae-Gru-Ho-Id-Jeu Kai")
         assert len(variants) <= 40
+
+    @pytest.mark.parametrize("title", ["Ys", "D2", "F1", "XI", "Up"])
+    def test_two_character_titles_preserved(self, title):
+        """Alphanumeric 2-character full titles must not be dropped."""
+        variants = _get_search_variants(title)
+        assert variants[0] == title
+
+    @pytest.mark.parametrize(
+        "title,truncated",
+        [
+            ("Kingdom Hearts HD 1.5 ReMIX", "Kingdom Hearts HD"),
+            ("Bomberman B1 Grand Prix", "Bomberman"),
+            ("Grand Prix V8 Challenge", "Grand Prix"),
+            ("Micro Machines V3 Turbo", "Micro Machines"),
+        ],
+    )
+    def test_retail_version_like_titles_not_truncated(self, title, truncated):
+        """Retail titles with 1.5/B1/V8/V3 must not be stripped by VERSION_AUTHOR_PATTERN."""
+        variants = _get_search_variants(title)
+        assert title in variants
+        assert truncated not in variants
+
+
+class TestStage3AShortVariants:
+    def test_two_letter_stopword_fragments_are_not_queries(self):
+        """Short titles are kept, but 2-letter stopword fragments are not."""
+        assert "No" not in _get_search_variants("Ninja Gaiden - No Shadow")
+        assert "Ys" in _get_search_variants("Ys - The Vanished Omens")
+
+    def test_bare_version_suffix_follows_parser(self):
+        """Variants strip versions exactly like the filename parser does."""
+        assert "Batter Up" in _get_search_variants("Batter Up v0.1 Revo")
+        assert "Alien" in _get_search_variants("Alien 1.02 Final")

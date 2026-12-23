@@ -1,6 +1,8 @@
 """Management command to scan directories for ROMs."""
 
-from django.core.management.base import BaseCommand
+import os
+
+from django.core.management.base import BaseCommand, CommandError
 
 from library.scanner import scan_directory
 
@@ -17,6 +19,8 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         path = options["path"]
+        if not os.path.isdir(path):
+            raise CommandError(f"Directory does not exist: {path}")
 
         self.stdout.write(f"Scanning: {path}")
         self.stdout.write("")

@@ -11,7 +11,7 @@
     </div>
 
     {% if rom_count > 0 %}
-    <div class="bg-[var(--color-warning)]/10 border border-[var(--color-warning)] p-3 mb-4">
+    <div class="bg-[var(--color-warning-bg)] border border-[var(--color-warning)] p-3 mb-4">
         <p class="font-semibold text-[var(--color-warning)] mb-2">The following will be deleted from the database:</p>
         <ul class="list-disc list-inside text-base text-[var(--color-text)] space-y-1">
             <li>{{ rom_count }} ROM{{ rom_count|pluralize }}</li>

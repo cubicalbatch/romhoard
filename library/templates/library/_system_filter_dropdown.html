@@ -1,7 +1,7 @@
 {# System multi-select dropdown #}
-<div class="relative" x-data="{ searchQuery: '', systemsLoaded: false }">
+<div class="relative" x-data="{ searchQuery: '' }">
     {# Trigger button #}
-    <button @click="systemDropdownOpen = !systemDropdownOpen; if(systemDropdownOpen) { $nextTick(() => { $refs.systemSearch?.focus(); systemsLoaded = false; htmx.ajax('GET', '{% url 'library:filter_systems' %}?search_query=' + encodeURIComponent($store.searchFilters.query || '') + '&genre=' + $store.searchFilters.genres.map(g => g.slug).join(',') + '&rating_op=' + ($store.searchFilters.ratingOp || '') + '&rating_min=' + ($store.searchFilters.ratingMin || '') + '&rating_max=' + ($store.searchFilters.ratingMax || ''), {target: '#system-options', swap: 'innerHTML'}); systemsLoaded = true; }) }"
+    <button @click="systemDropdownOpen = !systemDropdownOpen; if (systemDropdownOpen) $nextTick(() => { $refs.systemSearch?.focus(); $store.searchFilters.loadOptions('systems', searchQuery, '#system-options'); })"
             type="button"
             class="retro-select-trigger w-full"
             :aria-expanded="systemDropdownOpen">
@@ -36,7 +36,8 @@
             <input type="text"
                    x-ref="systemSearch"
                    x-model="searchQuery"
-                   @input.debounce.200ms="htmx.ajax('GET', '{% url 'library:filter_systems' %}?q=' + searchQuery + '&search_query=' + encodeURIComponent($store.searchFilters.query || '') + '&selected=' + $store.searchFilters.systems.map(s => s.slug).join(',') + '&genre=' + $store.searchFilters.genres.map(g => g.slug).join(',') + '&rating_op=' + ($store.searchFilters.ratingOp || '') + '&rating_min=' + ($store.searchFilters.ratingMin || '') + '&rating_max=' + ($store.searchFilters.ratingMax || ''), {target: '#system-options', swap: 'innerHTML'})"
+                   @input.debounce.200ms="$store.searchFilters.loadOptions('systems', searchQuery, '#system-options')"
+                   aria-label="Search systems"
                    placeholder="Search systems..."
                    class="retro-input w-full text-base py-1">
         </div>

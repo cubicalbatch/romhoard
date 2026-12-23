@@ -29,7 +29,7 @@
     <link rel="stylesheet" href="{% static 'vendor/css/glightbox.min.css' %}">
     <script src="{% static 'vendor/js/htmx-1.9.10.min.js' %}"></script>
     <script src="{% static 'vendor/js/glightbox.min.js' %}"></script>
-    <script src="{% static 'js/alpine-app.js' %}?v=5"></script>
+    <script src="{% static 'js/alpine-app.js' %}?v=7"></script>
     <script defer src="{% static 'vendor/js/alpine-3.15.0.min.js' %}"></script>
     {% else %}
     <!-- CDN assets (development mode) -->
@@ -41,17 +41,18 @@
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/glightbox/dist/css/glightbox.min.css">
     <script src="https://cdn.jsdelivr.net/npm/glightbox/dist/js/glightbox.min.js"></script>
-    <script src="{% static 'js/alpine-app.js' %}?v=5"></script>
+    <script src="{% static 'js/alpine-app.js' %}?v=7"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.15.0/dist/cdn.min.js"></script>
     {% endif %}
 
     <!-- RomHoard Shared Utilities -->
-    <script src="{% static 'js/romhoard-utils.js' %}"></script>
+    <script src="{% static 'js/romhoard-utils.js' %}?v=7"></script>
 
     {% block extra_head %}{% endblock %}
 </head>
 <body class="min-h-screen flex flex-col">
-    <nav class="retro-nav" x-data="{ mobileOpen: false, searchQuery: new URLSearchParams(window.location.search).get('q') || '', toggleTheme() { RomHoard.theme.toggle(); } }">
+    <nav class="retro-nav" x-data="{ mobileOpen: false, searchQuery: new URLSearchParams(window.location.search).get('q') || '', toggleTheme() { RomHoard.theme.toggle(); } }"
+         x-effect="if ($store.searchFilters.onLibraryPage) searchQuery = $store.searchFilters.query">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="flex items-center h-16 gap-2 sm:gap-4">
                 <!-- Brand -->
@@ -61,9 +62,12 @@
 
                 <!-- Global Search Bar (always visible) -->
                 <div class="flex-1 flex items-center max-w-[180px] sm:max-w-xs lg:max-w-sm">
-                    <form id="nav-search-form" action="{% url 'library:system_list' %}" method="GET" class="w-full relative">
+                    {# On the library page the box searches in place, keeping the other filters #}
+                    <form id="nav-search-form" action="{% url 'library:global_search' %}" method="GET" class="w-full relative"
+                          @submit="if ($store.searchFilters.onLibraryPage) { $event.preventDefault(); $store.searchFilters.searchFor(searchQuery); }">
                         <input type="text" name="q" id="nav-search"
                                x-model="searchQuery"
+                               @input.debounce.300ms="if ($store.searchFilters.onLibraryPage) $store.searchFilters.searchFor(searchQuery)"
                                placeholder="Search..."
                                class="retro-search-input"
                                autocomplete="off">
@@ -195,6 +199,7 @@
 
     <main class="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-8">
         {% if screenscraper_pause %}{% include "components/_screenscraper_pause_banner.html" with pause=screenscraper_pause %}{% endif %}
+        {% if messages %}{% include "components/_messages.html" %}{% endif %}
         {% block content %}{% endblock %}
     </main>
 

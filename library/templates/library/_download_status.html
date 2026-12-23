@@ -35,8 +35,8 @@
 </div>
 
 {% elif job.status == 'completed' %}
-<!-- Complete - show download link and auto-trigger -->
-<div>
+<!-- Complete - show download link and auto-trigger; Escape may close the modal again -->
+<div x-data x-init="$store.modals.unlock('download-progress')">
     <div class="text-center">
         <svg class="h-12 w-12 text-[var(--color-success)] mx-auto mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -53,7 +53,7 @@
         </p>
 
         {% if job.games_failed > 0 %}
-        <p class="text-base text-yellow-600 mb-4">
+        <p class="text-base text-[var(--color-warning)] mb-4">
             {{ job.games_failed }} game{{ job.games_failed|pluralize }} could not be included
         </p>
         {% endif %}
@@ -68,7 +68,7 @@
             Download Now
         </a>
 
-        <button x-data @click="$store.modals.close('download-progress')" class="retro-btn retro-btn-secondary w-full mt-4">
+        <button @click="$store.modals.close('download-progress')" class="retro-btn retro-btn-secondary w-full mt-4">
             Close
         </button>
     </div>
@@ -79,7 +79,7 @@
 
 {% elif job.status == 'failed' %}
 <!-- Failed -->
-<div class="text-center">
+<div class="text-center" x-data x-init="$store.modals.unlock('download-progress')">
     <svg class="h-12 w-12 text-[var(--color-danger)] mx-auto mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
               d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>

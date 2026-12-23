@@ -10,11 +10,11 @@ from django.urls import reverse
 
 from library.models import DownloadJob, Game, GameImage, ROM, ROMSet, System
 from library.multidownload import (
-    _sanitize_filename,
     create_multi_game_bundle,
     get_default_romset,
 )
 from library.scanner import scan_directory
+from library.slugs import sanitize_filename
 from library.system_loader import sync_systems
 
 
@@ -100,14 +100,14 @@ class TestMultiDownloadCore(TestCase):
         self.assertTrue(result.roms.exists())
 
     def test_sanitize_filename(self):
-        """Test filename sanitization."""
+        """Test shared filename sanitization."""
         self.assertEqual(
-            _sanitize_filename("Game: Special Edition"), "Game - Special Edition"
+            sanitize_filename("Game: Special Edition"), "Game_ Special Edition"
         )
-        self.assertEqual(_sanitize_filename("Game/Sequel"), "Game-Sequel")
-        self.assertEqual(_sanitize_filename("  Test  "), "Test")
-        self.assertEqual(_sanitize_filename("Game*With?Symbols"), "GameWithSymbols")
-        self.assertEqual(_sanitize_filename("...Test..."), "Test")
+        self.assertEqual(sanitize_filename("Game/Sequel"), "Game_Sequel")
+        self.assertEqual(sanitize_filename("  Test  "), "Test")
+        self.assertEqual(sanitize_filename("Game*With?Symbols"), "Game_With_Symbols")
+        self.assertEqual(sanitize_filename("...Test..."), "Test")
 
     def test_bundle_progress_callback(self):
         """Test that progress callback is called during bundling."""
@@ -505,3 +505,408 @@ class TestCreateDownloadBundleTask(TestCase):
 
         self.assertEqual(job.status, DownloadJob.STATUS_FAILED)
         self.assertGreater(len(job.errors), 0)
+
+
+class TestMultiDownloadAuditFixes(TestCase):
+    """Regression tests for multidownload and create_download_bundle fixes."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.tmp_path = Path(self.tmpdir.name)
+        bundle_dir = self.tmp_path / "bundles"
+        bundle_dir.mkdir()
+        self.enterContext(override_settings(DOWNLOAD_BUNDLE_DIR=str(bundle_dir)))
+        self.bundle_dir = bundle_dir
+
+        self.gba = System.objects.create(
+            name="GBA Test",
+            slug="gba-md",
+            extensions=[".gba", ".p8.png"],
+            folder_names=["GBA"],
+        )
+        self.snes = System.objects.create(
+            name="SNES Test",
+            slug="snes-md",
+            extensions=[".sfc"],
+            folder_names=["SNES"],
+        )
+
+    def _make_game(
+        self, system, name, filename, content=b"romdata", region="USA", disc=None
+    ):
+        game = Game.objects.create(name=name, system=system)
+        rs = ROMSet.objects.create(game=game, region=region)
+        rom_path = self.tmp_path / f"{game.pk}_{filename}"
+        if content is not None:
+            rom_path.write_bytes(content)
+        ROM.objects.create(
+            rom_set=rs,
+            file_path=str(rom_path),
+            file_name=filename,
+            file_size=len(content) if content is not None else 10,
+            disc=disc,
+        )
+        game.default_rom_set = rs
+        game.save(update_fields=["default_rom_set"])
+        return game, rs, rom_path
+
+    def test_download_job_respects_explicit_rom_set(self):
+        from library.tasks import create_download_bundle
+
+        game = Game.objects.create(name="Chrono", system=self.gba)
+        rs_usa = ROMSet.objects.create(game=game, region="USA")
+        f_usa = self.tmp_path / "Chrono (USA).gba"
+        f_usa.write_bytes(b"usa")
+        ROM.objects.create(
+            rom_set=rs_usa, file_path=str(f_usa), file_name=f_usa.name, file_size=3
+        )
+        rs_jp = ROMSet.objects.create(game=game, region="Japan")
+        f_jp = self.tmp_path / "Chrono (Japan).gba"
+        f_jp.write_bytes(b"japan")
+        ROM.objects.create(
+            rom_set=rs_jp, file_path=str(f_jp), file_name=f_jp.name, file_size=5
+        )
+        game.default_rom_set = rs_usa
+        game.save(update_fields=["default_rom_set"])
+
+        job = DownloadJob.objects.create(
+            task_id="romset-job",
+            game_ids=[game.pk],
+            system_slug=self.gba.slug,
+            rom_set=rs_jp,
+        )
+        create_download_bundle.func(job.pk)
+        job.refresh_from_db()
+
+        assert job.status == DownloadJob.STATUS_COMPLETED
+        assert job.games_included == 1
+        assert job.games_failed == 0
+        with zipfile.ZipFile(job.file_path) as zf:
+            assert zf.namelist() == ["Chrono/Chrono (Japan).gba"]
+            assert zf.read("Chrono/Chrono (Japan).gba") == b"japan"
+
+    def test_missing_file_sets_exact_games_included_failed_and_errors(self):
+        from library.tasks import create_download_bundle
+
+        g_ok, _, _ = self._make_game(self.gba, "Good Game", "good.gba", b"good")
+        g_missing, _, _ = self._make_game(
+            self.gba, "Missing Game", "missing.gba", content=None
+        )
+
+        job = DownloadJob.objects.create(
+            task_id="missing-job",
+            game_ids=[g_ok.pk, g_missing.pk],
+            system_slug=self.gba.slug,
+        )
+        create_download_bundle.func(job.pk)
+        job.refresh_from_db()
+
+        assert job.status == DownloadJob.STATUS_COMPLETED
+        assert job.games_included == 1
+        assert job.games_failed == 1
+        assert len(job.errors) == 1
+        assert "Missing Game" in job.errors[0]
+
+    def test_download_bundle_failure_preserves_progress_counters(self):
+        from unittest.mock import patch
+        from library.tasks import create_download_bundle
+
+        g1, _, _ = self._make_game(self.gba, "Game 1", "g1.gba", b"12345")
+        job = DownloadJob.objects.create(
+            task_id="fail-progress",
+            game_ids=[g1.pk],
+            system_slug=self.gba.slug,
+        )
+
+        def fail_after_progress(games, zip_path, progress_callback=None, **kwargs):
+            from library.multidownload import BundleProgress
+
+            if progress_callback:
+                progress_callback(
+                    BundleProgress(
+                        total_games=1,
+                        games_processed=1,
+                        current_game="Game 1",
+                        bytes_written=999,
+                    )
+                )
+            raise RuntimeError("disk full")
+
+        with patch(
+            "library.tasks.create_multi_game_bundle", side_effect=fail_after_progress
+        ):
+            with self.assertRaises(RuntimeError):
+                create_download_bundle.func(job.pk)
+
+        job.refresh_from_db()
+        assert job.status == DownloadJob.STATUS_FAILED
+        assert job.games_processed == 1
+        assert job.bytes_written == 999
+
+    def test_iter_romset_files_avoids_disc_duplication_and_handles_compound_ext(
+        self,
+    ):
+        from library.multidownload import iter_romset_files
+
+        _, rs1, _ = self._make_game(
+            self.gba, "FF7", "FF7 (USA) (Disc 1).gba", b"d1", disc=1
+        )
+        _, rs2, _ = self._make_game(self.gba, "Pico", "Cart.p8.png", b"p8", disc=1)
+
+        assert [name for name, _ in iter_romset_files(rs1)] == [
+            "FF7 (USA) (Disc 1).gba"
+        ]
+        assert [name for name, _ in iter_romset_files(rs2)] == ["Cart (Disc 1).p8.png"]
+
+    def test_multi_system_bundle_includes_system_slug_folder(self):
+        g_gba, _, _ = self._make_game(self.gba, "Mario", "mario.gba", b"gba-mario")
+        g_snes, _, _ = self._make_game(self.snes, "Mario", "mario.sfc", b"snes-mario")
+        zip_path = self.tmp_path / "multi_sys.zip"
+
+        create_multi_game_bundle([g_gba, g_snes], zip_path)
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            assert "gba-md/Mario/mario.gba" in names
+            assert "snes-md/Mario/mario.sfc" in names
+
+    def test_multi_game_bundle_deduplicates_colliding_paths_and_converts_jpg_to_png(
+        self,
+    ):
+        import io
+        import warnings
+        from PIL import Image
+        from devices.models import Device
+
+        device = Device.objects.create(
+            name="RG35XX",
+            slug="rg35xx-md",
+            root_path="Roms/",
+            include_images=True,
+            image_type="cover",
+            image_path_template="Imgs/{system}/{romname}.png",
+            image_max_width=64,
+        )
+        g1, _, _ = self._make_game(self.gba, "Game: One", "same:name.gba", b"one")
+        g2, _, _ = self._make_game(self.gba, "Game: Two", "same:name.gba", b"two")
+
+        # Give g1 a JPEG cover while device template expects .png
+        jpg_path = self.tmp_path / "cover.jpg"
+        buf = io.BytesIO()
+        Image.new("RGB", (100, 100), color="blue").save(buf, format="JPEG")
+        jpg_path.write_bytes(buf.getvalue())
+        GameImage.objects.create(
+            game=g1,
+            file_path=str(jpg_path),
+            file_name="cover.jpg",
+            image_type="cover",
+        )
+
+        zip_path = self.tmp_path / "device_bundle.zip"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            create_multi_game_bundle([g1, g2], zip_path, device_id=device.pk)
+
+        dup_warnings = [w for w in caught if "Duplicate name" in str(w.message)]
+        assert dup_warnings == []
+
+        with zipfile.ZipFile(zip_path) as zf:
+            names = zf.namelist()
+            assert len(names) == len(set(names))
+            rom_names = [n for n in names if n.startswith("Roms/")]
+            assert len(rom_names) == 2
+            assert {zf.read(n) for n in rom_names} == {b"one", b"two"}
+            # Sanitized ROM name matches sanitized image path, and bytes are PNG!
+            assert "Roms/GBA-MD/same_name.gba" in rom_names
+            img_name = "Imgs/GBA-MD/same_name.png"
+            assert img_name in names
+            img = Image.open(io.BytesIO(zf.read(img_name)))
+            assert img.format == "PNG"
+            assert img.width == 64
+
+    def test_get_default_romset_uses_explicit_default_and_bundle_calls_once_per_game(
+        self,
+    ):
+        from unittest.mock import patch
+        from library import multidownload
+
+        game = Game.objects.create(name="Multi Region", system=self.gba)
+        rs_usa = ROMSet.objects.create(game=game, region="USA")
+        f_usa = self.tmp_path / "usa.gba"
+        f_usa.write_bytes(b"usa")
+        ROM.objects.create(
+            rom_set=rs_usa, file_path=str(f_usa), file_name="usa.gba", file_size=3
+        )
+        rs_jp = ROMSet.objects.create(game=game, region="Japan")
+        f_jp = self.tmp_path / "jp.gba"
+        f_jp.write_bytes(b"jp")
+        ROM.objects.create(
+            rom_set=rs_jp, file_path=str(f_jp), file_name="jp.gba", file_size=2
+        )
+        # Explicitly choose lower-scoring Japan ROMSet as default
+        game.default_rom_set = rs_jp
+        game.save(update_fields=["default_rom_set"])
+
+        with patch("library.romset_scoring.get_best_romset") as mock_best:
+            chosen = get_default_romset(game)
+        assert chosen == rs_jp
+        mock_best.assert_not_called()
+
+        zip_path = self.tmp_path / "once.zip"
+        with patch(
+            "library.multidownload.get_default_romset",
+            wraps=multidownload.get_default_romset,
+        ) as spy:
+            create_multi_game_bundle([game], zip_path)
+        assert spy.call_count == 1
+
+    def test_sweep_download_bundles_ignores_non_ascii_digit_filename(self):
+        from library.multidownload import sweep_download_bundles
+
+        weird = (
+            self.bundle_dir / "\u00b2.zip"
+        )  # superscript 2: isdigit() True, int() fails
+        weird.write_bytes(b"not a job")
+
+        deleted = sweep_download_bundles()
+        assert deleted == 0
+        assert weird.exists()
+
+
+class TestBundleSurvivesUnsafeArchiveMember(TestCase):
+    def test_unsafe_member_fails_only_its_game(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        from library.archive import ZipSlipError
+        from library.download import get_rom_file
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp = Path(tmpdir.name)
+        system = System.objects.create(
+            name="GBA Slip", slug="gba-slip", extensions=[".gba"], folder_names=[]
+        )
+        games = []
+        for name in ("Bad", "Good"):
+            game = Game.objects.create(name=name, system=system)
+            rom_set = ROMSet.objects.create(game=game)
+            path = tmp / f"{name}.gba"
+            path.write_bytes(name.encode())
+            ROM.objects.create(
+                rom_set=rom_set, file_path=str(path), file_name=path.name, file_size=3
+            )
+            games.append(game)
+
+        @contextmanager
+        def unsafe_for_bad(rom, member=None, temp_dir=None):
+            if rom.file_name == "Bad.gba":
+                raise ZipSlipError("../escape.gba leaves the archive")
+            with get_rom_file(rom, member, temp_dir) as result:
+                yield result
+
+        with patch("library.multidownload.get_rom_file", unsafe_for_bad):
+            progress = create_multi_game_bundle(games, tmp / "bundle.zip")
+
+        assert (progress.games_included, progress.games_failed) == (1, 1)
+        with zipfile.ZipFile(tmp / "bundle.zip") as zf:
+            assert "Good/Good.gba" in zf.namelist()
+
+
+class TestExtractionFolders(TestCase):
+    """Jobs extract archived ROMs into folders named after them, which the
+    bundle sweep removes once their job no longer runs (a killed worker)."""
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmp_path = Path(tmpdir.name)
+        self.bundle_dir = self.tmp_path / "bundles"
+        self.enterContext(override_settings(DOWNLOAD_BUNDLE_DIR=str(self.bundle_dir)))
+
+    def make_archived_game(self) -> Game:
+        system = System.objects.create(
+            name="GBA Zip", slug="gba-zip", extensions=[".gba"], folder_names=[]
+        )
+        game = Game.objects.create(name="Zipped", system=system)
+        game.default_rom_set = ROMSet.objects.create(game=game)
+        game.save()
+        archive = self.tmp_path / "Zipped.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("Zipped.gba", b"\x00zipped")
+        ROM.objects.create(
+            rom_set=game.default_rom_set,
+            file_path=str(archive),
+            file_name=archive.name,
+            file_size=7,
+            archive_path=str(archive),
+            path_in_archive="Zipped.gba",
+        )
+        return game
+
+    def test_bundle_extracts_into_the_folder_named_after_it(self):
+        from unittest.mock import patch
+
+        from library import download
+        from library.multidownload import get_bundle_path
+
+        zip_path = get_bundle_path(7)
+        folders = []
+
+        def recording(rom, member=None, temp_dir=None):
+            folders.append(temp_dir)
+            assert Path(temp_dir).is_dir()
+            return download.get_rom_file(rom, member, temp_dir)
+
+        with patch("library.multidownload.get_rom_file", recording):
+            create_multi_game_bundle([self.make_archived_game()], zip_path)
+
+        assert folders == [self.bundle_dir / "7"]
+        assert not (self.bundle_dir / "7").exists()
+        with zipfile.ZipFile(zip_path) as zf:
+            assert zf.read("Zipped/Zipped.gba") == b"\x00zipped"
+
+    def test_sweep_removes_folders_of_jobs_that_no_longer_run(self):
+        from library.models import SendJob
+        from library.multidownload import get_send_temp_dir, sweep_download_bundles
+
+        def folder(name: str) -> Path:
+            path = self.bundle_dir / name
+            path.mkdir(parents=True)
+            (path / "Zipped.gba").write_bytes(b"\x00partial")
+            return path
+
+        def download(status: str) -> Path:
+            job = DownloadJob.objects.create(
+                game_ids=[1], system_slug="gba", status=status
+            )
+            return folder(str(job.pk))
+
+        def send(status: str) -> Path:
+            job = SendJob.objects.create(status=status)
+            path = get_send_temp_dir(job.pk)
+            assert path.parent == self.bundle_dir
+            return folder(path.name)
+
+        kept = [
+            download(DownloadJob.STATUS_PENDING),
+            download(DownloadJob.STATUS_RUNNING),
+            send(SendJob.STATUS_PENDING),
+            send(SendJob.STATUS_TESTING),
+            send(SendJob.STATUS_RUNNING),
+        ]
+        removed = [
+            download(DownloadJob.STATUS_FAILED),
+            download(DownloadJob.STATUS_COMPLETED),
+            send(SendJob.STATUS_FAILED),
+            send(SendJob.STATUS_COMPLETED),
+            folder("99999"),  # its job was deleted
+            folder("send-99999"),
+        ]
+        foreign = folder("not-a-job")
+
+        assert sweep_download_bundles() == len(removed)
+
+        assert all(path.exists() for path in kept)
+        assert not any(path.exists() for path in removed)
+        assert foreign.exists()
