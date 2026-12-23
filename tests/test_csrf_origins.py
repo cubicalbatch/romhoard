@@ -13,11 +13,11 @@ class TestCsrfTrustedOrigins(TestCase):
     def test_post_with_untrusted_origin_is_rejected(self):
         """A POST request with an untrusted Origin header should be rejected (403)."""
         client = Client(enforce_csrf_checks=True)
-        # Without trusting romhoard.loki.onoz.cc, origin check should fail on HTTPS origin
+        # Without trusting romhoard.example.com, origin check should fail on HTTPS origin
         response = client.post(
             "/upload/check-duplicates/",
-            HTTP_ORIGIN="https://romhoard.loki.onoz.cc",
-            headers={"origin": "https://romhoard.loki.onoz.cc"},
+            HTTP_ORIGIN="https://romhoard.example.com",
+            headers={"origin": "https://romhoard.example.com"},
         )
         assert response.status_code == 403
         assert b"Origin checking failed" in response.content or response.status_code == 403
@@ -25,7 +25,7 @@ class TestCsrfTrustedOrigins(TestCase):
     def test_post_with_trusted_origin_passes_origin_check(self):
         """A POST request with a trusted Origin header should pass origin checking."""
         client = Client(enforce_csrf_checks=True)
-        with self.settings(CSRF_TRUSTED_ORIGINS=["https://romhoard.loki.onoz.cc"]):
+        with self.settings(CSRF_TRUSTED_ORIGINS=["https://romhoard.example.com"]):
             response_get = client.get("/upload/")
             csrf_token = response_get.cookies.get("csrftoken")
             token_val = csrf_token.value if csrf_token else ""
@@ -34,9 +34,9 @@ class TestCsrfTrustedOrigins(TestCase):
                 "/upload/check-duplicates/",
                 data="[]",
                 content_type="application/json",
-                HTTP_ORIGIN="https://romhoard.loki.onoz.cc",
+                HTTP_ORIGIN="https://romhoard.example.com",
                 HTTP_X_CSRFTOKEN=token_val,
-                headers={"origin": "https://romhoard.loki.onoz.cc"},
+                headers={"origin": "https://romhoard.example.com"},
             )
             # Should NOT be 403 Forbidden due to origin check
             assert response.status_code != 403
@@ -47,11 +47,11 @@ class TestCsrfTrustedOrigins(TestCase):
 
         with patch.dict(
             os.environ,
-            {"CSRF_TRUSTED_ORIGINS": "https://romhoard.loki.onoz.cc, http://example.com, unadorned.org"},
+            {"CSRF_TRUSTED_ORIGINS": "https://romhoard.example.com, http://example.com, unadorned.org"},
         ):
             try:
                 importlib.reload(rh_settings)
-                assert "https://romhoard.loki.onoz.cc" in rh_settings.CSRF_TRUSTED_ORIGINS
+                assert "https://romhoard.example.com" in rh_settings.CSRF_TRUSTED_ORIGINS
                 assert "http://example.com" in rh_settings.CSRF_TRUSTED_ORIGINS
                 assert "https://unadorned.org" in rh_settings.CSRF_TRUSTED_ORIGINS
                 assert "http://unadorned.org" in rh_settings.CSRF_TRUSTED_ORIGINS
@@ -64,11 +64,11 @@ class TestCsrfTrustedOrigins(TestCase):
 
         with patch.dict(
             os.environ,
-            {"ALLOWED_HOSTS": "romhoard.loki.onoz.cc", "CSRF_TRUSTED_ORIGINS": ""},
+            {"ALLOWED_HOSTS": "romhoard.example.com", "CSRF_TRUSTED_ORIGINS": ""},
         ):
             try:
                 importlib.reload(rh_settings)
-                assert "https://romhoard.loki.onoz.cc" in rh_settings.CSRF_TRUSTED_ORIGINS
-                assert "http://romhoard.loki.onoz.cc" in rh_settings.CSRF_TRUSTED_ORIGINS
+                assert "https://romhoard.example.com" in rh_settings.CSRF_TRUSTED_ORIGINS
+                assert "http://romhoard.example.com" in rh_settings.CSRF_TRUSTED_ORIGINS
             finally:
                 importlib.reload(rh_settings)

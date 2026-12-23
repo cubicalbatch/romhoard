@@ -96,7 +96,7 @@ _env_hosts = os.environ.get("ALLOWED_HOSTS", "")
 ALLOWED_HOSTS = [h.strip() for h in _env_hosts.split(",") if h.strip()] or ["*"]
 
 # CSRF_TRUSTED_ORIGINS can be set via environment variable (comma-separated)
-# Example: CSRF_TRUSTED_ORIGINS=https://romhoard.loki.onoz.cc,http://localhost:4567
+# Example: CSRF_TRUSTED_ORIGINS=https://romhoard.example.com,http://localhost:4567
 _env_csrf = os.environ.get("CSRF_TRUSTED_ORIGINS", "")
 CSRF_TRUSTED_ORIGINS = []
 for origin in _env_csrf.split(","):
@@ -124,6 +124,11 @@ for host in ALLOWED_HOSTS:
 # Reverse proxy support (headers from nginx, caddy, traefik, etc.)
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 USE_X_FORWARDED_HOST = True
+
+# Optional HTTPS-only session/CSRF cookies (opt-in so local HTTP installs keep working)
+if os.environ.get("SECURE_COOKIES", "").lower() in ("true", "1", "yes"):
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 
 # Application definition
@@ -270,7 +275,7 @@ LOGGING = {
     },
     "loggers": {
         "django": {
-            "handlers": ["console"],
+            "handlers": handlers,
             "level": "INFO",  # Keep Django logs quiet even in debug mode
             "propagate": False,
         },
@@ -333,6 +338,6 @@ COLLECTION_IMPORT_MAX_SIZE = 1 * 1024 * 1024 * 1024  # 1GB in bytes
 # Prevents zip bomb attacks where a small ZIP expands to massive size
 COLLECTION_IMPORT_MAX_UNCOMPRESSED_SIZE = 2 * 1024 * 1024 * 1024  # 2GB in bytes
 
-# Django upload settings - allow large file uploads
-# DATA_UPLOAD_MAX_MEMORY_SIZE must be large enough to accept the request
-DATA_UPLOAD_MAX_MEMORY_SIZE = 1 * 1024 * 1024 * 1024  # 1GB
+# Non-file request body memory limit (uploaded files stream to disk via
+# FILE_UPLOAD_MAX_MEMORY_SIZE and are not capped by this setting)
+DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024  # 50MB
